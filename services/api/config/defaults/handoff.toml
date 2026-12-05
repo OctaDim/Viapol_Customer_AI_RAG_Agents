@@ -11,3 +11,5 @@ quoted_wait_minutes = 60
 after_hours_extra_wait_minutes = 60
 # При оставленном контакте, от последнего ответа AI.
 tourist_inactivity_minutes = 60
+# Максимум сообщений в одном фрагменте истории для ведущего сотрудника в Telegram.
+staff_history_page_size = 10
