@@ -1,0 +1,10 @@
+# Предлагаемые значения для испытаний MVP. Уточнить по результатам замеров.
+# Верхняя граница ожидания одного запроса, в секундах.
+[timeouts]
+llm_primary_seconds = 30
+llm_fallback_seconds = 30
+llm_privacy_controller_seconds = 10
+viapol_website_seconds = 10
+exchange_rates_seconds = 5
+telegram_api_seconds = 10
+airflow_api_seconds = 10

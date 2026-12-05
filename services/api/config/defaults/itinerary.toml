@@ -1,0 +1,6 @@
+[itinerary]
+recommended_options = 3
+allow_same_day = false
+# Предложения для тестирования после включения режима поездок в один день.
+minimum_connection_minutes = 60
+allow_change_of_location = false

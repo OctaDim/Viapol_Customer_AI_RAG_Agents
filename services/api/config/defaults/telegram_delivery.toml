@@ -1,0 +1,7 @@
+[telegram_delivery]
+# От последней неудачной попытки для конкретного получателя.
+first_retry_minutes = 1
+second_retry_minutes = 5
+subsequent_retry_minutes = 15
+# От первой неудачной отправки, если ни один чат не подтвердил доставку.
+attention_minutes = 55
