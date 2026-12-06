@@ -1,0 +1,287 @@
+import os
+import uuid
+
+import pytest
+from fastapi.testclient import TestClient
+from psycopg import sql
+
+from services.api.viapol import store
+from services.api.viapol.app import app
+
+
+@pytest.fixture
+def panel(monkeypatch):
+    dsn = os.environ.get("VIAPOL_TEST_DATABASE_URL")
+    if not dsn:
+        pytest.skip("An isolated PostgreSQL test database is required")
+    monkeypatch.setenv("VIAPOL_DATABASE_URL", dsn)
+    schema = sql.Identifier("admin_test_" + uuid.uuid4().hex)
+    with store.connect() as conn:
+        conn.execute(sql.SQL("CREATE SCHEMA {}").format(schema))
+    try:
+        with monkeypatch.context() as local:
+            local.setenv("PGOPTIONS", "-c search_path=" + schema.as_string())
+            with TestClient(app) as client:
+                with store.connect() as db:
+                    db.execute("INSERT INTO accounts(login,password,role) VALUES ('chief',%s,'super')",
+                               (store.password_hash("fixture-chief"),))
+                    db.execute("INSERT INTO accounts(login,password,role) VALUES ('operator',%s,'admin')",
+                               (store.password_hash("fixture-operator"),))
+                yield client
+    finally:
+        with store.connect() as conn:
+            conn.execute(sql.SQL("DROP SCHEMA {} CASCADE").format(schema))
+
+
+CHIEF = ("chief", "fixture-chief")
+OPERATOR = ("operator", "fixture-operator")
+
+
+def test_knowledge_probe_uses_current_settings(panel, monkeypatch):
+    from psycopg.types.json import Jsonb
+    from services.api.viapol import knowledge
+
+    calls = []
+
+    def search(cfg, query):
+        calls.append(query)
+        return [{'document_id':'sample','title':'Document','text':'Fragment'}]
+
+    monkeypatch.setattr(knowledge, 'search', search)
+    assert panel.post('/admin/knowledge/probe', auth=OPERATOR).json() == {'enabled':False}
+    assert calls == []
+    with store.connect() as db:
+        cfg = store.config(db)
+        cfg['knowledge_base'].update(enabled=True, recovery_probe_query='Check sample',
+                                     recovery_probe_document_id='sample')
+        db.execute('UPDATE settings SET value=%s', (Jsonb(cfg),))
+    assert panel.post('/admin/knowledge/probe', auth=OPERATOR).json() == {'enabled':True,'matching_fragments':1}
+    assert calls == [{'question':'Check sample'}]
+
+
+def test_import_preview_requires_password_and_tracks_versions(panel):
+    config = panel.get("/admin/config", auth=CHIEF).json()
+    assert panel.get("/admin/export", auth=CHIEF).status_code == 200
+    text = ('[handoff]\nalert_before_closing = true\n'
+            '[work_calendar.exceptions."2027-01-04"]\nkind = "closed"\nhours = []\n')
+    body = {"text": text, "revision": config["revision"], "replace": False}
+    pre = panel.post("/admin/preview", auth=CHIEF, json=body)
+    assert pre.status_code == 200
+    assert all("reason" not in c for c in pre.json()["changes"] if c["action"] != "conflict")
+    wrong = dict(body, preview=pre.json()["preview"], password="wrong")
+    assert panel.post("/admin/apply", auth=CHIEF, json=wrong).status_code == 403
+    body.update(preview=pre.json()["preview"], password=CHIEF[1])
+    applied = panel.post("/admin/apply", auth=CHIEF, json=body)
+    assert applied.status_code == 200
+    history = panel.get("/admin/settings-history", auth=OPERATOR).json()
+    assert [v["actor"] for v in history][:2] == ["chief", "system"]
+    assert {"handoff.alert_before_closing", "work_calendar.exceptions.2027-01-04.kind"} <= {
+        c["key"] for c in history[0]["changes"]
+    }
+    result = panel.post("/admin/apply", auth=CHIEF, json=body)
+    assert result.status_code == 409 and result.json()["detail"]["revision"] == applied.json()["revision"]
+
+
+def test_personal_roles_restore_and_soft_delete(panel):
+    accounts = panel.get("/admin/accounts", auth=CHIEF).json()
+    admin_id = next(a["id"] for a in accounts if a["login"] == OPERATOR[0])
+    chief_id = next(a["id"] for a in accounts if a["login"] == CHIEF[0])
+    assert panel.get("/admin/accounts", auth=OPERATOR).status_code == 403
+    assert panel.patch(f"/admin/accounts/{admin_id}", auth=CHIEF, json={"can_restore": True}).status_code == 200
+    current = panel.get("/admin/config", auth=OPERATOR).json()
+    assert current["can_restore"] and not current["can_replace"]
+    assert panel.delete(f"/admin/accounts/{chief_id}", auth=CHIEF).status_code == 403
+    result = panel.delete(f"/admin/accounts/{admin_id}", auth=CHIEF)
+    assert result.status_code == 200
+    row = result.json()
+    assert row["enabled"] and row["deleted"] and row["disabled_at"] == row["deleted_at"]
+    assert panel.get("/admin/config", auth=OPERATOR).status_code == 401
+
+
+def test_setting_history_restore_uses_personal_permissions_and_keeps_staff(panel):
+    from psycopg.types.json import Jsonb
+
+    def config(auth=CHIEF):
+        return panel.get("/admin/config", auth=auth).json()
+
+    def compare(payload, auth=CHIEF):
+        response = panel.post("/admin/preview", auth=auth, json=payload)
+        assert response.status_code == 200
+        return response.json()
+
+    def apply(payload, preview, auth=CHIEF):
+        return panel.post("/admin/apply", auth=auth, json={
+            **payload, "revision": preview["revision"], "preview": preview["preview"], "password": auth[1],
+        })
+
+    old = config()
+    payload = {"revision": old["revision"], "patch": {"handoff": {"quoted_wait_minutes": 45},
+                                                      "staff": {"telegram_ids": [101]}}}
+    assert apply(payload, compare(payload)).status_code == 200
+    restore = {"revision": config()["revision"], "restore_revision": old["revision"]}
+    assert not compare(restore, OPERATOR)["can_apply"]
+
+    row = next(a for a in panel.get("/admin/accounts", auth=CHIEF).json() if a["role"] == "admin")
+    url = f"/admin/accounts/{row['id']}"
+    assert panel.patch(url, auth=CHIEF, json={"can_restore": True}).status_code == 200
+    pending = compare(restore, OPERATOR)
+    assert pending["can_apply"]
+    assert panel.patch(url, auth=CHIEF, json={"can_restore": False}).status_code == 200
+    assert apply(restore, pending, OPERATOR).status_code == 403
+    assert panel.patch(url, auth=CHIEF, json={"can_restore": True}).status_code == 200
+    assert apply(restore, compare(restore, OPERATOR), OPERATOR).status_code == 200
+    saved = config()["values"]
+    assert saved["handoff"]["quoted_wait_minutes"] == old["values"]["handoff"]["quoted_wait_minutes"]
+    assert saved["staff"]["telegram_ids"] == [101]
+    history = panel.get("/admin/settings-history", auth=OPERATOR).json()
+    assert history[0]["restored_from"] == old["revision"]
+
+    # A full import can intentionally omit a row and a later restart keeps this deletion.
+    saved["company_facts"].pop("guides")
+    payload = {"revision": config()["revision"], "replace": True, "patch": saved}
+    pre = compare(payload)
+    assert pre["can_apply"]
+    assert any(c["key"].startswith("company_facts.guides.") and c["action"] == "delete" for c in pre["changes"])
+    assert apply(payload, pre).status_code == 200
+    store.setup()
+    assert "guides" not in config()["values"]["company_facts"]
+
+    # A legacy configuration can contain an operator-supplied secret. Public output is clean.
+    saved = config()["values"]
+    saved["models"]["primary"]["api_key"] = "synthetic-private-fixture"
+    with store.connect() as db:
+        db.execute("UPDATE settings SET value=%s,revision=revision+1 WHERE id", (Jsonb(saved),))
+    for route in ("config", "export", "settings-history"):
+        assert "synthetic-private-fixture" not in panel.get("/admin/" + route, auth=CHIEF).text
+    blocked = compare({"revision": config()["revision"], "text": '[models.primary]\napi_key="changed-private"'})
+    assert not blocked["can_apply"]
+    assert "synthetic-private-fixture" not in str(blocked)
+    assert "changed-private" not in str(blocked)
+
+
+def test_airflow_active_run_is_reused_then_same_click_replays(panel, monkeypatch):
+    from services.api.viapol import admin
+
+    calls = []
+    live = [True]
+
+    def request(method, path, body=None, conflict_ok=False, *, missing_ok=False):
+        calls.append((method, path))
+        if method == "POST":
+            return {"dag_run_id": body["dag_run_id"], "state": "queued"}
+        if "?state=" in path:
+            return {"dag_runs": [{"dag_run_id": "scheduled-17", "state": "running"}]} if live[0] else {"dag_runs": []}
+        if path.endswith("/scheduled-17"):
+            return {"dag_run_id": "scheduled-17", "state": "running" if live[0] else "success"}
+        if "/manual__viapol_" in path:
+            return None if missing_ok else {"dag_run_id": path.rsplit("/", 1)[-1], "state": "running"}
+        raise AssertionError((method, path))
+
+    monkeypatch.setattr(admin, "airflow_request", request)
+    route = "/admin/jobs/viapol_catalog"
+    key = {"Idempotency-Key": "first-click"}
+    first = panel.post(route, headers=key, auth=OPERATOR)
+    assert first.status_code == 200 and first.json()["dag_run_id"] == "scheduled-17"
+    live[0] = False
+    second = panel.post(route, headers=key, auth=OPERATOR)
+    assert second.status_code == 200 and second.json()["dag_run_id"] == "scheduled-17"
+    assert not any(call[0] == "POST" for call in calls)
+    new = panel.post(route, auth=OPERATOR, headers={"Idempotency-Key": "another-click"})
+    assert new.status_code == 200 and new.json()["dag_run_id"].startswith("manual__viapol_")
+
+
+def test_admin_import_browser_round_trip(panel):
+    executable = os.environ.get("VIAPOL_TEST_CHROMIUM")
+    if not executable:
+        pytest.skip("Set VIAPOL_TEST_CHROMIUM to the local Chromium executable")
+    from playwright.sync_api import expect, sync_playwright
+
+    with sync_playwright() as playwright:
+        browser = playwright.chromium.launch(executable_path=executable)
+        page = browser.new_page(viewport={"width": 390, "height": 740})
+        page_errors = []
+        page.on("pageerror", lambda error: page_errors.append(str(error)))
+
+        def serve(route):
+            url = route.request.url.removeprefix("http://admin.test")
+            response = panel.request(route.request.method, url, content=route.request.post_data_buffer,
+                                     auth=CHIEF, headers=route.request.headers)
+            route.fulfill(status=response.status_code, headers=dict(response.headers), body=response.content)
+
+        page.route("http://admin.test/**", serve)
+        page.goto("http://admin.test/admin/")
+        page.get_by_role("button", name="Импорт и экспорт").click()
+        page.get_by_role("textbox", name="Текст файла для импорта").fill(
+            "[handoff]\nquoted_wait_minutes = 52\n"
+        )
+        page.get_by_role("button", name="Сравнить с базой").click()
+        preview = page.get_by_role("dialog", name="Сравнение настроек")
+        expect(preview.get_by_text("handoff.quoted_wait_minutes")).to_be_visible()
+        expect(preview.get_by_text("52", exact=True)).to_be_visible()
+        preview.get_by_label("Подтвердите пароль").fill(CHIEF[1])
+        preview.get_by_role("button", name="Применить").click()
+        expect(page.get_by_role("status").filter(has_text="Сохранена версия")).to_be_visible()
+        page.get_by_role("button", name="История версий").click()
+        expect(page.get_by_text("chief", exact=False)).to_be_visible()
+        assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
+        assert not page_errors
+        browser.close()
+
+
+def test_reports_keep_counts_when_identifying_data_expires(panel):
+    from services.api.viapol.delivery import expire_cases
+    from psycopg.types.json import Jsonb
+
+    with store.connect() as db:
+        case = db.execute("""
+            INSERT INTO cases(lang,last_tourist,state,escalated,escalation_reason)
+            VALUES ('ru', now()-interval '400 days', %s, true, 'Вне рабочего времени')
+            RETURNING id
+        """, (Jsonb({"phone": "synthetic-contact"}),)).fetchone()["id"]
+        db.execute("""
+            INSERT INTO transfers(id,case_id,requested,opened,due_at,answered,outcome,revision)
+            VALUES (%s,%s,'private-message',now()-interval '400 days',now(),now(),'text',1)
+        """, (uuid.uuid4(), case))
+    route = "/admin/reports/cases"
+    before = panel.get(route, auth=OPERATOR).json()
+    assert len(before) == 1 and before[0]["outcome"] == "text_on_time" and before[0]["total"] == 1
+    with store.connect() as db:
+        assert expire_cases(db, store.config(db)) == 1
+    after = panel.get(route, auth=OPERATOR).json()
+    assert after == before
+    assert "synthetic-contact" not in str(after) and "private-message" not in str(after)
+    assert panel.get(f"/admin/cases/{case}", auth=OPERATOR).status_code == 404
+
+
+def test_disabled_linked_administrator_loses_telegram_rights(panel, monkeypatch):
+    from services.api.viapol import staff_access
+    from psycopg.types.json import Jsonb
+
+    chat = 9003
+    account = next(r for r in panel.get("/admin/accounts", auth=CHIEF).json() if r["role"] == "admin")
+    person = "/admin/accounts/" + str(account["id"])
+    assert panel.patch(person, auth=CHIEF, json={"telegram_chat": chat}).status_code == 200
+    with store.connect() as db:
+        cfg = store.config(db)
+        assert chat in staff_access.administrator_chats(db, cfg)
+        assert db.execute("SELECT chat FROM staff WHERE chat=%s", (chat,)).fetchone()
+        case = db.execute("INSERT INTO cases(lang,mode) VALUES ('ru','waiting') RETURNING id").fetchone()["id"]
+        db.execute("INSERT INTO topics(staff_id,case_id,thread) VALUES (%s,%s,77)", (chat, case))
+        cfg["team"]["administrator_telegram_ids"] = [chat]
+        db.execute("UPDATE settings SET value=%s,revision=revision+1 WHERE id", (Jsonb(cfg),))
+    monkeypatch.setenv("VIAPOL_STAFF_SERVICE_TOKEN", "fixture-telegram-service")
+
+    def add(seq, text):
+        return panel.post("/internal/telegram/staff/updates", json={
+            "update_id": seq,
+            "message": {"chat": {"type": "private", "id": chat}, "from": {"id": chat},
+                        "message_thread_id": 77, "text": text},
+        }, headers={"Authorization": "Bearer fixture-telegram-service"})
+
+    assert add(1, "/add Комментарий действующего администратора").status_code == 200
+    assert panel.patch(person, auth=CHIEF, json={"enabled": False}).status_code == 200
+    assert add(2, "/add Комментарий отключённого администратора").status_code == 200
+    with store.connect() as db:
+        assert chat not in staff_access.administrator_chats(db, store.config(db))
+        rows = db.execute("SELECT body FROM messages WHERE case_id=%s AND public AND author='admin'", (case,)).fetchall()
+        assert len(rows) == 1 and "действующего" in rows[0]["body"]

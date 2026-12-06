@@ -1,4 +1,4 @@
 #!/bin/sh
 set -eu
 cd "$(dirname "$0")"
-exec docker compose up --build -d --wait "$@"
+exec docker compose up --build -d --wait --wait-timeout "${VIAPOL_AIRFLOW_STARTUP_TIMEOUT_SECONDS:-180}" "$@"

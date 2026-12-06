@@ -85,3 +85,38 @@ def test_seasonal_schedule_reads_second_price_cell():
     row, = parse_page(schedule, "https://viapol.by/crush_newyear.htm")
     assert (row["route"], row["date"], row["price"], row["seats"]) == (
         "Minsk and Nesvizh", "2032-12-31", "400 BYN", "5")
+
+
+def test_program_reads_only_published_program_blocks():
+    from services.api.viapol.programs import meal_included, parse_program
+
+    page = b"""<td class='psubtitle'>Route</td>
+    <td class='ptourtextbr'>Two castles</td>
+    <td class='ptextcostinclude'>Cost includes: bus &#8226; lunch</td>
+    <nav>Private details outside the program</nav>"""
+    result = parse_program(page)
+    assert result["description"] == ["Two castles"]
+    assert meal_included(result)
+    assert not meal_included({"included": ["lunch costs extra"]})
+
+
+def test_itinerary_waits_until_the_day_after_multiday_return():
+    from services.api.viapol.itinerary import compatible
+
+    first = {"date": "2032-04-01", "duration_days": 2}
+    same_return_day = {"date": "2032-04-02"}
+    following_day = {"date": "2032-04-03"}
+    assert not compatible(first, same_return_day, {"allow_same_day": False})
+    assert compatible(first, following_day, {"allow_same_day": False})
+
+
+def test_moving_a_booking_asks_for_a_date_and_offers_nearest_available(monkeypatch):
+    original = row('2031-01-01')
+    profile = {'people':4,'route':'Несвиж','start':original['date'],'chosen':original,'manual':True}
+    request = graph_turn(monkeypatch, [], profile, 'Нужно перенести бронирование')
+    assert not request.get('handoff') and 'даты' in request['reply']
+    offered = graph_turn(monkeypatch, [row(START,'2'),row(NEXT)], request['profile'], START)
+    assert [card['date'] for card in offered['cards']] == [NEXT]
+    assert offered['profile']['chosen'] == original
+    picked = graph_turn(monkeypatch, [row(START,'2'),row(NEXT)], offered['profile'], 'pick:' + offered['cards'][0]['key'])
+    assert picked['handoff'] and 'Исходная бронь сохраняется' in picked['reply']

@@ -6,6 +6,7 @@ from pathlib import Path
 from zoneinfo import ZoneInfo
 from . import catalog, routing
 from .store import config
+from .staff_access import administrator_chats
 
 
 def run(db,name,scheduled=False,*,operation=None):
@@ -26,34 +27,80 @@ def run(db,name,scheduled=False,*,operation=None):
         db.execute('INSERT INTO job_ticks VALUES(%s,%s) ON CONFLICT(name) DO UPDATE SET finished=excluded.finished',(name,now))
     if name == 'backup-application':
         return backup_application(cfg['backup']['application'], operation)
-    if name=='escalations':
-        pending=db.execute('SELECT * FROM transfers WHERE answered IS NULL AND alerted IS NULL AND alert_at<=now() FOR UPDATE SKIP LOCKED').fetchall()
-        for transfer in pending:
-            c=db.execute('UPDATE cases SET escalated=true WHERE id=%s RETURNING *',(transfer['case_id'],)).fetchone()
-            for chat in cfg['team']['administrator_telegram_ids']:
-                routing.ensure_topic(db,c,chat)
-                routing.staff_text(db,chat,c['id'],'Ожидает ответа · '+routing.summary(c,c['state'],transfer['requested']),[[{'text':'Взять диалог','callback_data':f"/take {c['assignment_version']}"}]])
-            db.execute('UPDATE transfers SET alerted=now() WHERE id=%s',(transfer['id'],))
-        return len(pending)
+    if name == "escalations":
+        return alert_cases(db, cfg)
+    if name == "invitation-reminders":
+        from .team import remind_invitations
+        return remind_invitations(db)
     if name=='recover-events':
         from .ingress import process_one
-        return [process_one(bot) for bot in ('public','staff')]
+        results = []
+        for bot in (None, "staff"):
+            while (result := process_one(bot)).get("claimed"):
+                results.append(result)
+        return results
     if name=='knowledge-recovery':
         from .knowledge import recover
         return recover(db,cfg)
-    if name in ('catalog','programs'):
+    if name=='catalog':
         return len(catalog.refresh(db,cfg))
+    if name=='programs':
+        from .programs import refresh
+        return refresh(db,cfg)
     if name=='retention':
-        return db.execute("""DELETE FROM cases WHERE last_tourist<now()-
-            (CASE WHEN escalated THEN %s ELSE %s END)*interval '1 day'""",
-            (cfg['conversation']['admin_history_retention_days'],cfg['conversation']['history_retention_days'])).rowcount
+        from .delivery import expire_cases
+        db.execute("DELETE FROM staff_drafts WHERE case_id IS NULL AND created_at < now() - %s * interval '1 hour'",
+                   (cfg['conversation']['draft_ttl_hours'],))
+        return expire_cases(db,cfg)
     if name=='health-check':
         from .availability import health_check
         return health_check(db,cfg)
-    cases=db.execute("""SELECT c.* FROM cases c WHERE mode='ai' AND state ? 'phone' AND
+    cases=db.execute("""SELECT c.* FROM cases c WHERE mode='ai' AND state ? 'phone' AND last_tourist <=
+        (SELECT max(created_at) FROM messages WHERE case_id=c.id AND author='ai') AND
         (SELECT max(created_at) FROM messages WHERE case_id=c.id AND author='ai')<=now()-%s*interval '1 minute' FOR UPDATE SKIP LOCKED""",(cfg['handoff']['tourist_inactivity_minutes'],)).fetchall()
     for c in cases:routing.handoff(db,c,c['state'],'Обратный звонок / Callback',cfg)
     return len(cases)
+
+
+def alert_cases(db, cfg):
+    from .staff_access import administrator_chats
+
+    admins = administrator_chats(db, cfg)
+    pending = db.execute("""
+        SELECT c.*, t.id AS transfer_id, t.requested,
+               t.answered IS NULL AND t.alerted IS NULL AND t.alert_at<=now() AS overdue,
+               t.delivery_alerted_at IS NULL AND NOT EXISTS (
+                   SELECT FROM deliveries d WHERE d.transfer=t.id
+               ) AND EXISTS (
+                   SELECT FROM outbox o WHERE o.transfer=t.id AND o.first_failure <=
+                       now()-%s*interval '1 minute'
+               ) AS delivery_failure
+        FROM cases c JOIN LATERAL (
+            SELECT * FROM transfers WHERE case_id=c.id ORDER BY opened DESC,id DESC LIMIT 1
+        ) t ON true
+        WHERE c.mode!='closed' AND (t.answered IS NULL OR t.delivery_alerted_at IS NULL)
+        FOR UPDATE OF c SKIP LOCKED
+    """, (cfg['telegram_delivery']['attention_minutes'],)).fetchall()
+    count = 0
+    for case in pending:
+        if not (case["overdue"] or case["delivery_failure"]):
+            continue
+        if case["overdue"]:
+            db.execute("UPDATE cases SET escalated=true,escalated_at=COALESCE(escalated_at,now()) WHERE id=%s",
+                       (case["id"],))
+            db.execute("UPDATE transfers SET alerted=now() WHERE id=%s", (case["transfer_id"],))
+            db.execute("UPDATE tasks SET urgent=true WHERE case_id=%s AND closed IS NULL AND kind='reply'",
+                       (case["id"],))
+        if case["delivery_failure"]:
+            db.execute("UPDATE transfers SET delivery_alerted_at=now() WHERE id=%s", (case["transfer_id"],))
+        lead = "Требует внимания · доставка" if case["delivery_failure"] else "Ожидает ответа"
+        for chat in admins:
+            routing.ensure_topic(db,case,chat)
+            routing.staff_text(db,chat,case["id"],lead+" · "+routing.summary(case,case["state"],case["requested"]),
+                               [[{'text':'Взять диалог','callback_data':f"/take {case['assignment_version']}"}]],
+                               admin_summary=True)
+        count += 1
+    return count
 
 
 def backup_application(settings, operation):

@@ -1,37 +1,60 @@
+import re
 import uuid
-from datetime import datetime
+from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 
 from psycopg.types.json import Jsonb
 from . import dialogue
 from .store import channel_case, config, message
+from .staff_access import administrator_chats
 
 
-def queue(db, bot, chat, method, args, case=None, topic=False, transfer=None, selection_version=None):
-    result=db.execute('INSERT INTO outbox(bot,target,method,args,case_id,in_topic,transfer,selection_version) VALUES(%s,%s,%s,%s,%s,%s,%s,%s) RETURNING id',
-               (bot,chat,method,Jsonb(args),case,topic,transfer,selection_version)).fetchone()
+def queue(db, bot, chat, method, args, case=None, topic=False, transfer=None, selection_version=None, public_message=None, admin_summary=False):
+    result=db.execute('INSERT INTO outbox(bot,target,method,args,case_id,in_topic,transfer,selection_version,public_message,admin_summary) VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) RETURNING id',
+               (bot,chat,method,Jsonb(args),case,topic,transfer,selection_version,public_message,admin_summary)).fetchone()
     db.execute("SELECT pg_notify('viapol_delivery','')")
     return result['id']
 
 
-def public(db,c,author,body,buttons=None,selection_version=None):
-    message(db,c['id'],author,body)
+def public(db,c,author,body,buttons=None,selection_version=None,actor=None):
+    actor = actor if actor is not None else c.get("owner") if author == "staff" else None
+    ident = message(db,c['id'],author,body,actor=actor)
     for channel in db.execute("SELECT identity FROM channels WHERE kind='telegram' AND case_id=%s",(c['id'],)):
         args={'text':body}
         if buttons:args['reply_markup']={'inline_keyboard':buttons}
-        queue(db,'public',int(channel['identity']),'sendMessage',args,c['id'],selection_version=selection_version)
+        queue(db,'public',int(channel['identity']),'sendMessage',args,c['id'],
+              selection_version=selection_version,public_message=ident)
+    if author in {'staff', 'admin'}:
+        for channel in db.execute("""
+            SELECT m.identity FROM memberships m JOIN channels a ON a.kind=m.kind AND a.identity=m.identity
+            WHERE m.kind='telegram' AND m.case_id=%s AND a.case_id<>%s
+        """,(c['id'],c['id'])):
+            en = c['lang'] == 'en'
+            number = str(c['id'])
+            queue(db,'public',int(channel['identity']),'sendMessage',{
+                'text': ('A new staff reply in conversation #' if en else 'Новый ответ сотрудника в диалоге №') + number,
+                'reply_markup': {'inline_keyboard': [[{
+                    'text': ('Open #' if en else 'Открыть №') + number,
+                    'callback_data': '/switch ' + number,
+                }]]},
+            }, c['id'])
+    return ident
 
 
-def staff_text(db,chat,case,text,buttons=None,transfer=None):
+def staff_text(db,chat,case,text,buttons=None,transfer=None,admin_summary=False):
     args={'text':text}
     if buttons:args['reply_markup']={'inline_keyboard':buttons}
-    queue(db,'staff',chat,'sendMessage',args,case,True,transfer)
+    queue(db,'staff',chat,'sendMessage',args,case,True,transfer,admin_summary=admin_summary)
 
 
 def card_text(card,lang):
     en=lang=='en'
     lines=[card['title'],card['route'],card['date']+' · '+card['price'],
            ('Published availability: ' if en else 'На сайте мест: ')+card['seats']]
+    from .pricing import explanation
+    estimate = explanation(card.get("cost_estimate"), lang).strip()
+    if estimate:
+        lines.append(estimate)
     if card.get('cached'):lines.append(('Last checked: ' if en else 'Сохранённые данные от ')+card['checked'])
     return '\n'.join(lines)
 
@@ -40,7 +63,10 @@ def summary(c, p, request):
     en = c['lang'] == 'en'
     card = p.get('chosen')
     if request.startswith('pick:'):
-        request = 'Reserve this departure' if en else 'Зарезервировать выезд'
+        if p.get('move_requested'):
+            request = 'Move the booking to this departure' if en else 'Перенести бронь на выбранный выезд'
+        else:
+            request = 'Reserve this departure' if en else 'Зарезервировать выезд'
     lines = [
         ('Request: ' if en else 'Просьба: ') + request,
         f"№{c['id']} · " + (card['title'] if card else p.get('route', 'Виаполь')),
@@ -48,6 +74,19 @@ def summary(c, p, request):
         ('Contact: ' if en else 'Контакт: ') + p.get('phone', '—'),
         card_text(card, c['lang']) if card else p.get('start', '—'),
     ]
+    if len(p.get("selected_departures", [])) > 1:
+        label = "Combined itinerary" if en else "Совместный маршрут"
+        lines.append(label + ": " + "; ".join(
+            item["title"] + " · " + item["date"] for item in p["selected_departures"]))
+    if p.get("budget"):
+        budget = p["budget"]
+        label = "Declared budget" if en else "Бюджет туриста"
+        lines.append(f"{label}: {budget['amount']} {budget['currency']}")
+    original = p.get("original_booking")
+    if p.get("move_requested") and original:
+        departure = original["departure"]
+        label = "Current booking" if en else "Исходная бронь"
+        lines.append(f"{label} · {original['number'] or '—'} · {departure['title']} · {departure['date']}")
     unconfirmed = p.get('unconfirmed_departure')
     if unconfirmed:
         label = 'Requested departure to verify' if en else 'Желаемый выезд для проверки'
@@ -70,21 +109,44 @@ def deliver_summary(db,c,transfer,chat):
     if not new:return
     ensure_topic(db,c,chat)
     buttons=[[{'text':'Переписка','callback_data':'/history'},{'text':'Взять диалог','callback_data':f"/take {c['assignment_version']}"}]]
-    staff_text(db,chat,c['id'],summary(c,c['state'],transfer['requested']),buttons,transfer=transfer['id'])
-    db.execute("INSERT INTO tasks(case_id,staff_id,kind) VALUES(%s,%s,'reply') ON CONFLICT DO NOTHING",(c['id'],chat))
+    text = summary(c,c['state'],transfer['requested'])
+    due = transfer['due_at']
+    urgent = due is not None and due <= datetime.now(due.tzinfo)
+    if urgent:
+        label = 'Urgent · original deadline' if c['lang']=='en' else 'Срочно · срок ответа'
+        zone = ZoneInfo(config(db)['work_calendar']['timezone'])
+        text += '\n' + label + ' · ' + due.astimezone(zone).strftime('%d.%m.%Y %H:%M %Z')
+    staff_text(db,chat,c['id'],text,buttons,transfer=transfer['id'])
+    db.execute("INSERT INTO tasks(case_id,staff_id,kind,urgent) VALUES(%s,%s,'reply',%s) ON CONFLICT DO NOTHING",
+               (c['id'],chat,urgent))
 
 
-def handoff(db,c,p,request,cfg):
+def handoff(db,c,p,request,cfg,*,reopening=None):
     from .calendar import deadlines
     today=datetime.now(ZoneInfo(cfg['work_calendar']['timezone']))
+    if p.get("move_requested"):
+        booking = db.execute("SELECT number, departure FROM bookings WHERE case_id=%s AND status!='cancelled'",
+                             (c["id"],)).fetchone()
+        if booking:
+            p = p | {"original_booking": booking}
     c=db.execute("UPDATE cases SET mode='waiting',owner=NULL,state=%s,assignment_version=assignment_version+1 WHERE id=%s RETURNING *",(Jsonb(p),c['id'])).fetchone()
     alert,due,remaining=deadlines(cfg,today)
+    if reopening:
+        extra = timedelta(minutes=cfg['handoff']['reopened_question_extra_minutes'])
+        alert = reopening['alert_at'] + extra if reopening['alert_at'] else None
+        due = reopening['due_at'] + extra if reopening['due_at'] else None
+        remaining = None
     transfer=db.execute("INSERT INTO transfers(id,case_id,requested,alert_at,due_at,revision) VALUES(%s,%s,%s,%s,%s,(SELECT revision FROM settings)) RETURNING *",(uuid.uuid4(),c['id'],request,alert,due)).fetchone()
-    if due:
+    if due and due > today:
+        due=due.astimezone(today.tzinfo)
         label=due.strftime('%d.%m.%Y %H:%M %Z')
         body=('A member of staff will contact you. Expected by ' if c['lang']=='en' else 'Сотрудник свяжется с вами в ближайшее время. Ориентир ответа — до ')+label+'.'
         if remaining is not None:
             body+=(f' The office closes in {remaining} min; staff may reply today.' if c['lang']=='en' else f' До закрытия {remaining} мин. Если сотрудники успеют, ответят сегодня.')
+        public(db,c,'system',body)
+    elif due:
+        body = ('I’m sending your clarification to staff. The original response window has passed.' if c['lang']=='en'
+                else 'Передаю уточнение сотруднику. Первоначальный срок ответа уже прошёл.')
         public(db,c,'system',body)
     chats=db.execute('SELECT chat FROM staff WHERE available AND checked=%s AND chat=ANY(%s::bigint[])',(today.date(),cfg['staff']['telegram_ids'])).fetchall()
     for staff in chats:deliver_summary(db,c,transfer,staff['chat'])
@@ -102,21 +164,56 @@ def tourist(db,c,text,cfg):
 
 
 def forward_to_owner(db,c,text):
+    if re.search(r'ответь\w* (?:здесь|в чате)|reply (?:here|in chat)|answer (?:here|in chat)', text, re.I):
+        resumed = db.execute("""
+            UPDATE transfers SET outcome=NULL,answered=NULL
+            WHERE id=(SELECT id FROM transfers WHERE case_id=%s ORDER BY opened DESC,id DESC LIMIT 1)
+                AND outcome='phone' RETURNING due_at
+        """,(c['id'],)).fetchone()
+        if resumed and resumed['due_at']:
+            label = resumed['due_at'].astimezone(ZoneInfo(config(db)['work_calendar']['timezone']))
+            public(db,c,'system',
+                   ('A member of staff will reply here by ' if c['lang']=='en' else 'Сотрудник ответит здесь до ')
+                   + label.strftime('%d.%m.%Y %H:%M %Z') + '.')
     staff_text(db,c['owner'],c['id'],text)
     db.execute("INSERT INTO tasks(case_id,staff_id,kind) VALUES(%s,%s,'reply') ON CONFLICT DO NOTHING",(c['id'],c['owner']))
+    from .staff_navigation import refresh_cards
+    refresh_cards(db,c['id'],[c['owner']],config(db))
 
 
 def publish_turn(db,c,text,cfg,turn):
     lang=c['lang']; en=lang=='en'; p=turn['profile'];reply=turn['reply']
     selection_version = c['selection_version'] if turn.get('cards') else None
-    if not p.get('contact_offered') and not p.get('phone'):
-        reply+='\n'+('You can leave a phone number for a callback, or continue here.' if en else 'Можете оставить номер для звонка или продолжить здесь.')
+    first_reply = not p.get('contact_offered')
+    if first_reply:
+        if not p.get('phone'):
+            reply+='\n'+('You can leave a phone number for a callback, or continue here.' if en else 'Можете оставить номер для звонка или продолжить здесь.')
         p['contact_offered']=True
-    public(db,c,'ai',reply,selection_version=selection_version)
+    actions = turn.get('actions') or []
+    buttons = [[{'text': action['text'], 'callback_data': action['action']}] for action in actions]
+    if actions:
+        p['actions'] = actions
+    else:
+        p.pop('actions', None)
+    if first_reply:
+        buttons.append([{'text':'Continue in…' if en else 'Продолжить в…','callback_data':'/continue'}])
+    reply_id = public(db,c,'ai',reply,buttons=buttons,selection_version=selection_version)
+    if turn.get('answer_basis'):
+        book_answer_audit(db,c,p,text,reply,turn['answer_basis'])
     for card in turn.get('cards',[]):
         body=card_text(card,lang)
         label='I want to go' if en else 'Хочу поехать'
-        public(db,c,'ai',body,[[{'text':label,'callback_data':'pick:'+card['key']}]],selection_version=selection_version)
+        card_buttons = [[{'text':label,'callback_data':'pick:'+card['key']}]]
+        if cfg["catalog"]["show_website_link"] and card.get("url"):
+            card_buttons.append([{"text": "Viapol website" if en else "На сайт Виаполь", "url": card["url"]}])
+        if card.get("photo") and len(body) <= cfg["transport"]["photo_caption_characters"]:
+            ident = message(db,c['id'],'ai',body)
+            for channel in db.execute("SELECT identity FROM channels WHERE kind='telegram' AND case_id=%s",(c['id'],)):
+                queue(db,'public',int(channel['identity']),'sendPhoto',
+                      {'photo':card['photo'],'caption':body,'reply_markup':{'inline_keyboard':card_buttons}},
+                      c['id'],selection_version=selection_version,public_message=ident)
+        else:
+            public(db,c,'ai',body,card_buttons,selection_version=selection_version)
     transfer = None
     if c['mode'] == 'waiting':
         transfer = db.execute(
@@ -127,9 +224,9 @@ def publish_turn(db,c,text,cfg,turn):
         changed = any(c['state'].get(key) != p.get(key) for key in
                       ('people', 'route', 'start', 'end', 'chosen', 'phone', 'unconfirmed_departure'))
         if changed or turn.get('handoff'):
-            request = text if turn.get('handoff') else transfer['requested']
+            request = turn.get('handoff_request',text) if turn.get('handoff') else transfer['requested']
             if turn.get('handoff'):
-                db.execute('UPDATE transfers SET requested=%s WHERE id=%s', (text, transfer['id']))
+                db.execute('UPDATE transfers SET requested=%s WHERE id=%s', (request, transfer['id']))
             label = 'Tourist update: ' if en else 'Уточнение туриста: '
             text_for_staff = label + (('Departure selected' if en else 'Выбран выезд')
                                       if text.startswith('pick:') else text)
@@ -138,8 +235,67 @@ def publish_turn(db,c,text,cfg,turn):
                                         (transfer['id'],)):
                 staff_text(db, recipient['chat'], c['id'], revised)
     elif turn.get('handoff'):
-        handoff(db,c,p,text,cfg)
+        from .knowledge import reopened_question
+        reopening = reopened_question(db,c,p,text)
+        handoff(db,c,p,turn.get('handoff_request',text),cfg,reopening=reopening)
+        return reply_id
     db.execute('UPDATE cases SET state=%s WHERE id=%s',(Jsonb(p),c['id']))
+    return reply_id
+
+
+def book_answer_audit(db, case, profile, question, reply, basis):
+    last = db.execute("""
+        SELECT e.actor FROM booking_events e JOIN bookings b ON b.case_id=e.case_id
+        WHERE e.case_id=%s AND b.status!='cancelled' AND e.kind IN ('book','move')
+        ORDER BY e.id DESC LIMIT 1
+    """, (case['id'],)).fetchone()
+    if not last:
+        return
+    chat = last['actor']
+    confirmed_by = basis.get('staff_confirmation')
+    if confirmed_by:
+        record = db.execute('SELECT actor FROM messages WHERE id=%s AND case_id=%s',
+                            (confirmed_by,case['id'])).fetchone()
+        if record and record['actor']:
+            chat = record['actor']
+    cfg = config(db)
+    if chat not in set(cfg['staff']['telegram_ids']) | set(administrator_chats(db,cfg)):
+        return
+    ensure_topic(db,case,chat)
+    reference = basis.get('program') or basis['text']
+    staff_text(db,chat,case['id'],f"Вопрос туриста\n{question}\n\nОтвет помощника\n{reply}\n\nОснование\n{reference}")
+    profile['booking_answer_recipient'] = chat
+
+
+def public_navigation(text):
+    return text == '/cases' or text.split(' ',1)[0] in {'/continue','/confirm','/switch','/history'} or text.startswith('/start link_')
+
+
+def tourist_history(db, case, arg, cfg):
+    count = cfg['handoff']['staff_history_page_size']
+    before = int(arg) if arg.isdecimal() and len(arg)<19 else None
+    rows = db.execute("""
+        SELECT id,author,body FROM messages WHERE case_id=%s AND public AND (%s::bigint IS NULL OR id<%s)
+        ORDER BY id DESC LIMIT %s
+    """, (case['id'],before,before,count+1)).fetchall()
+    en = case['lang'] == 'en'
+    labels = {'tourist': 'You' if en else 'Вы', 'ai': 'Assistant' if en else 'Помощник',
+              'staff': 'Viapol staff' if en else 'Сотрудник Виаполя',
+              'admin': 'Viapol administrator' if en else 'Администратор Виаполя',
+              'system': 'Viapol' if en else 'Виаполь'}
+    page = rows[:count]
+    lines = [labels.get(row['author'], labels['system']) + ' · ' + row['body'] for row in reversed(page)]
+    args = {'text': ('\n\n'.join(lines) or ('No messages yet.' if en else 'В диалоге пока нет сообщений.'))
+                   [:cfg['transport']['message_characters']]}
+    if len(rows)>count:
+        args['reply_markup'] = {'inline_keyboard': [[{
+            'text': 'Earlier messages' if en else 'Показать предыдущие',
+            'callback_data': f"/history {page[-1]['id']}",
+        }]]}
+    args.setdefault('reply_markup', {'inline_keyboard': []})['inline_keyboard'].append([{
+        'text': 'My conversations' if en else 'Мои диалоги', 'callback_data': '/cases',
+    }])
+    return args
 
 
 def handle(db,bot,update):
@@ -159,8 +315,21 @@ def handle(db,bot,update):
         if text.lower() in ('/en','/ru'):
             c['lang']=text[1:].lower()
             db.execute('UPDATE cases SET lang=%s WHERE id=%s',(c['lang'],c['id']))
-        if text.startswith(('/continue ', '/start link_', '/confirm ', '/switch ')) or text=='/cases':
+        if public_navigation(text):
             from . import links
+            if text == '/continue':
+                en = c['lang'] == 'en'
+                queue(db,bot,chat_id,'sendMessage',{
+                    'text': 'Continue in…' if en else 'Продолжить в…',
+                    'reply_markup': {'inline_keyboard': [[
+                        {'text':'PWA','callback_data':'/continue pwa'},
+                        {'text':'Website widget' if en else 'Виджет','callback_data':'/continue widget'},
+                    ]]},
+                })
+                return
+            if text.split(' ',1)[0] == '/history':
+                queue(db,bot,chat_id,'sendMessage',tourist_history(db,c,text.partition(' ')[2],cfg),c['id'])
+                return
             try:
                 if text.startswith('/start link_'):
                     code=links.claim(db,text.split('link_',1)[1],'telegram',str(chat_id))
@@ -168,12 +337,23 @@ def handle(db,bot,update):
                 elif text.startswith('/confirm '):
                     links.confirm(db,'telegram',str(chat_id),text.split()[1]);reply='OK'
                 elif text=='/cases':
-                    nums=db.execute("SELECT case_id FROM memberships WHERE kind='telegram' AND identity=%s",(str(chat_id),))
-                    reply=' / '.join('/switch '+str(n['case_id']) for n in nums) or str(c['id'])
+                    nums = db.execute("""
+                        SELECT case_id FROM memberships WHERE kind='telegram' AND identity=%s
+                        ORDER BY case_id DESC LIMIT %s
+                    """, (str(chat_id), cfg['handoff']['staff_history_page_size'])).fetchall()
+                    choices = [[{'text':f"№{row['case_id']}", 'callback_data':f"/switch {row['case_id']}"}] for row in nums]
+                    queue(db,bot,chat_id,'sendMessage',{
+                        'text':'My conversations' if c['lang']=='en' else 'Мои диалоги',
+                        'reply_markup':{'inline_keyboard':choices or [[{'text':f"№{c['id']}",'callback_data':'/history'}]]},
+                    })
+                    return
                 elif text.startswith('/switch '):
                     num=int(text.split()[1])
                     if not db.execute("SELECT FROM memberships WHERE kind='telegram' AND identity=%s AND case_id=%s",(str(chat_id),num)).fetchone():raise ValueError()
-                    db.execute("UPDATE channels SET case_id=%s WHERE kind='telegram' AND identity=%s",(num,str(chat_id)));reply=f"№{num}"
+                    db.execute("UPDATE channels SET case_id=%s WHERE kind='telegram' AND identity=%s",(num,str(chat_id)))
+                    active = db.execute('SELECT * FROM cases WHERE id=%s',(num,)).fetchone()
+                    queue(db,bot,chat_id,'sendMessage',tourist_history(db,active,'',cfg),num)
+                    return
                 else:
                     target=text.split()[1]
                     if target not in ('widget','pwa'):raise ValueError()
@@ -187,24 +367,12 @@ def handle(db,bot,update):
         if candidate.isdecimal():
             return restart(db,int(candidate),chat=chat_id)
         return
-    if chat_id not in cfg['staff']['telegram_ids']+cfg['team']['administrator_telegram_ids']:return
+    if chat_id not in cfg['staff']['telegram_ids']+administrator_chats(db,cfg):return
     from .availability import change_availability
     if change_availability(db,cfg,chat_id,text,bool(callback)):
         return
-    if text in ('/queue','/urgent','/all'):
-        if text=='/all':
-            rows=db.execute('SELECT id AS case_id,mode AS label FROM cases ORDER BY id DESC').fetchall()
-        else:
-            rows=db.execute("SELECT case_id, CASE WHEN urgent THEN 'Срочно · ' ELSE '' END || kind AS label FROM tasks WHERE staff_id=%s AND closed IS NULL AND (%s=false OR urgent) ORDER BY opened,id",(chat_id,text=='/urgent')).fetchall()
-        queue(db,'staff',chat_id,'sendMessage',{'text':'\n'.join(f"№{r['case_id']} · {r['label']}" for r in rows) or 'Нет задач.'})
-        return
-    if text.startswith('/open '):
-        number=text.removeprefix('/open ').strip()
-        if number.isdigit():
-            case=db.execute('SELECT * FROM cases WHERE id=%s',(int(number),)).fetchone()
-            if case:
-                ensure_topic(db,case,chat_id)
-                staff_text(db,chat_id,case['id'],summary(case,case['state'],'Просмотр'),[[{'text':'Переписка','callback_data':'/history'},{'text':'Взять диалог','callback_data':f"/take {case['assignment_version']}"}]])
+    from .staff_navigation import navigate, refresh_cards
+    if navigate(db,chat_id,text,m.get('message_thread_id'),cfg):
         return
     c=db.execute('SELECT c.* FROM topics t JOIN cases c ON c.id=t.case_id WHERE t.staff_id=%s AND t.thread=%s FOR UPDATE OF c',(chat_id,m.get('message_thread_id'))).fetchone()
     if not c:
@@ -213,21 +381,30 @@ def handle(db,bot,update):
             raise ValueError('Unmapped staff message thread')
         return
     from .team import command
-    if command(db,c,chat_id,text,cfg):return
-    if text=='/history':
-        rows=db.execute("SELECT author,body FROM messages WHERE case_id=%s AND (author!='draft' OR actor=%s) ORDER BY id DESC LIMIT %s",(c['id'],chat_id,cfg['handoff']['staff_history_page_size'])).fetchall()
-        staff_text(db,chat_id,c['id'],'\n'.join(r['author']+' · '+r['body'] for r in reversed(rows)) or '—');return
-    if text.startswith('/note '):
-        message(db,c['id'],'staff_note',text[6:],False,chat_id);return
-    if c['owner'] not in (None,chat_id):
-        message(db,c['id'],'draft',text,False,chat_id)
-        staff_text(db,chat_id,c['id'],'Диалог уже ведёт другой сотрудник. Ваш ответ не отправлен. Черновик: '+text)
+    if command(db,c,chat_id,text,cfg):
+        refresh_cards(db,c['id'],[chat_id,c['owner']],cfg)
         return
-    if text=='/ai' and c['owner']==chat_id:
-        db.execute("UPDATE cases SET mode='ai',owner=NULL WHERE id=%s",(c['id'],))
-        public(db,c,'system','Back with the assistant.' if c['lang']=='en' else 'Подбор снова ведёт помощник.');return
-    if c['mode'] not in ('human','waiting'):return
-    db.execute("UPDATE cases SET mode='human',owner=%s,assignment_version=assignment_version+CASE WHEN owner IS NULL THEN 1 ELSE 0 END WHERE id=%s",(chat_id,c['id']))
-    db.execute("UPDATE tasks SET closed=now() WHERE case_id=%s AND kind='reply' AND closed IS NULL",(c['id'],))
-    db.execute("UPDATE transfers SET answered=now(),outcome='text' WHERE case_id=%s AND answered IS NULL",(c['id'],))
-    public(db,c,'staff',('Viapol staff' if c['lang']=='en' else 'Сотрудник Виаполя')+' · '+text)
+    if text.startswith('/kbcheck '):
+        return {'kb_check': (c['id'], chat_id, text.removeprefix('/kbcheck '))}
+    if text.startswith('/kbedit '):
+        from .knowledge import edit_draft
+        edit_draft(db,c,chat_id,text.removeprefix('/kbedit '))
+        return
+    if text.startswith('/kbpublish '):
+        from .knowledge import publish_draft
+        publish_draft(db,c,chat_id,text.removeprefix('/kbpublish '))
+        return
+    if text.startswith('/kbsource '):
+        from .knowledge import staff_source
+        staff_source(db,c,chat_id,text.removeprefix('/kbsource '))
+        return
+    if text.startswith('/shown '):
+        from .web_receipts import time_details
+        ident = text.removeprefix('/shown ')
+        if ident.isdigit():
+            staff_text(db,chat_id,c['id'],time_details(db,int(ident),c['id']))
+        return
+    if not text.startswith('/'):
+        from .team import public_reply
+        public_reply(db,c,chat_id,text,cfg)
+        refresh_cards(db,c['id'],[chat_id],cfg)

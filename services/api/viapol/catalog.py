@@ -1,11 +1,31 @@
 """Read published departure rows. No script from the source page is executed."""
 import html
+from contextlib import contextmanager
+from contextvars import ContextVar
 import re
 from datetime import date, datetime, timezone
 from urllib.parse import urljoin, urlsplit
 
 import httpx
 from psycopg.types.json import Jsonb
+
+
+_progress = ContextVar("catalog_progress", default=None)
+
+
+@contextmanager
+def report_progress(callback):
+    token = _progress.set(callback)
+    try:
+        yield
+    finally:
+        _progress.reset(token)
+
+
+def phase(name):
+    callback = _progress.get()
+    if callback:
+        callback(name)
 
 
 def clean(value):
@@ -72,7 +92,7 @@ def parse_page(text, url):
         rows.append(dict(key=link[1], title=title, url=program_url, start_time=start_time,
                          duration_days=int(duration[1]) if duration else None,
                          date=departure.isoformat(), seats=seats,
-                         price=price, route=route,
+                         price=price, price_basis="person" if excursion or seasonal else "unknown", route=route,
                          photo=official(url, photo[1]) if photo else ""))
     if not rows:
         raise ValueError("schedule format")
@@ -82,6 +102,7 @@ def parse_page(text, url):
 def refresh(db, cfg):
     all_rows = {}
     for url in cfg["source"].values():
+        phase("searching")
         try:
             observation = db.execute("SELECT nextval('catalog_observations') AS id").fetchone()["id"]
             response = httpx.get(url, timeout=cfg["timeouts"]["viapol_website_seconds"])
@@ -97,6 +118,7 @@ def refresh(db, cfg):
             """, (url, stamp, Jsonb(rows), observation))
             cached = False
         except (httpx.HTTPError, ValueError):
+            phase("saved_schedule")
             saved = db.execute("SELECT * FROM snapshots WHERE source=%s", (url,)).fetchone()
             if not saved:
                 continue

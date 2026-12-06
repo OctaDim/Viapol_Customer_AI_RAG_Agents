@@ -1,0 +1,247 @@
+"""Start the real Compose infrastructure from a clean isolated workspace copy."""
+import base64
+import json
+from ipaddress import ip_network
+import os
+import secrets
+import shutil
+import signal
+import subprocess
+import time
+from datetime import datetime
+from pathlib import Path
+from zoneinfo import ZoneInfo
+
+import httpx
+import psycopg
+import pytest
+
+from tests.test_telegram_processes import Providers, ROOT, TOKENS, free_port, test_providers
+
+pytestmark = pytest.mark.skipif(
+    os.environ.get("VIAPOL_RUN_STACK_TEST") != "1",
+    reason="Requires Docker, uv, PostgreSQL tools, and ports for an isolated full stack",
+)
+
+
+def expect_ready(client, url, *, headers=None, predicate=lambda data: bool(data), seconds=180):
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        try:
+            response = client.get(url, headers=headers)
+            if response.is_success:
+                data = response.json()
+                if predicate(data):
+                    return data
+        except (httpx.RequestError, ValueError):
+            pass
+        time.sleep(1)
+    raise AssertionError(f"Endpoint did not become ready: {url}")
+
+
+def unused_subnets():
+    identifiers = subprocess.check_output(["docker", "network", "ls", "--quiet"], text=True).splitlines()
+    used = []
+    for network in json.loads(subprocess.check_output(["docker", "network", "inspect", *identifiers])):
+        for item in network.get("IPAM", {}).get("Config") or []:
+            if item.get("Subnet"):
+                used.append(ip_network(item["Subnet"]))
+    candidates = ip_network("172.30.240.0/20").subnets(new_prefix=24)
+    free = [candidate for candidate in candidates
+            if not any(candidate.version == existing.version and candidate.overlaps(existing) for existing in used)]
+    if len(free) < 4:
+        raise AssertionError("Four unused subnets are required for the fixture")
+    return free[:4]
+
+
+def isolated_copy(root):
+    root.mkdir()
+    shutil.copyfile(ROOT / "viapol", root / "viapol")
+    (root / "viapol").chmod(0o755)
+    for name in ("api", "public_bot", "staff_bot", "pwa", "widget", "database", "airflow", "minio"):
+        shutil.copytree(
+            ROOT / "services" / name, root / "services" / name,
+            ignore=shutil.ignore_patterns(".venv", "__pycache__", ".git", ".env", "local",
+                                          "*.local.toml", "compose.override.yaml"),
+        )
+
+
+def test_full_stack_up_and_repeat_use_the_same_installation(tmp_path):
+    state = Providers()
+    root = tmp_path / "stack"
+    isolated_copy(root)
+    tag = "viapol-test-" + secrets.token_hex(4)
+    ports = {}
+    for name in ("api", "pwa", "widget", "db", "metadata", "airflow", "minio"):
+        port = free_port()
+        while port in ports.values():
+            port = free_port()
+        ports[name] = port
+    addresses = {name: f"http://127.0.0.1:{port}" for name, port in ports.items()}
+    password = secrets.token_hex(20)
+    dsn = f"host=127.0.0.1 port={ports['db']} dbname=viapol user=viapol password={password}"
+    environments = {
+        "database": {"VIAPOL_DB_PASSWORD": password, "VIAPOL_DB_PORT": ports["db"]},
+        "airflow/metadata-db": {"AIRFLOW_DB_PASSWORD": password, "AIRFLOW_DB_PORT": ports["metadata"]},
+        "minio": {"MINIO_ROOT_USER": "fixture-root", "MINIO_ROOT_PASSWORD": password,
+                  "VIAPOL_MINIO_PORT": ports["minio"]},
+        "airflow": {"AIRFLOW_DB_PASSWORD": password, "AIRFLOW_DB_PORT": ports["metadata"],
+                    "AIRFLOW_PORT": ports["airflow"], "AIRFLOW_JWT_SECRET": secrets.token_hex(32),
+                    "AIRFLOW_FERNET_KEY": base64.urlsafe_b64encode(secrets.token_bytes(32)).decode(),
+                    "AIRFLOW_BACKUP_DATABASE_URL": "postgresql://airflow:" + password +
+                    f"@host.docker.internal:{ports['metadata']}/airflow",
+                    "VIAPOL_API_URL": f"http://host.docker.internal:{ports['api']}"},
+        "api": {"VIAPOL_DATABASE_URL": dsn, "VIAPOL_API_PORT": ports["api"]},
+        "public_bot": {"VIAPOL_API_URL": addresses["api"], "VIAPOL_PUBLIC_BOT_TOKEN": TOKENS["public"]},
+        "staff_bot": {"VIAPOL_API_URL": addresses["api"], "VIAPOL_STAFF_BOT_TOKEN": TOKENS["staff"]},
+        "pwa": {"VIAPOL_API_URL": addresses["api"], "PORT": ports["pwa"]},
+        "widget": {"VIAPOL_API_URL": addresses["api"], "PORT": ports["widget"]},
+    }
+    environments["minio"].update({
+        "VIAPOL_BACKUP_ACCESS_KEY": "fixture-app",
+        "VIAPOL_BACKUP_SECRET_KEY": secrets.token_hex(20),
+        "AIRFLOW_BACKUP_ACCESS_KEY": "fixture-metadata",
+        "AIRFLOW_BACKUP_SECRET_KEY": secrets.token_hex(20),
+    })
+    for folder, owner in (("api", "VIAPOL"), ("airflow", "AIRFLOW")):
+        for kind in ("ACCESS_KEY", "SECRET_KEY"):
+            name = f"{owner}_BACKUP_{kind}"
+            environments[folder][name] = environments["minio"][name]
+        environments[folder][f"{owner}_BACKUP_ENCRYPTION_KEY"] = base64.b64encode(secrets.token_bytes(32)).decode()
+    for role in ("PUBLIC", "STAFF", "AIRFLOW"):
+        name = f"VIAPOL_{role}_SERVICE_TOKEN"
+        environments["api"][name] = environments[role.lower() if role == "AIRFLOW" else role.lower() + "_bot"][name] = secrets.token_hex(32)
+    environments["api"]["VIAPOL_AIRFLOW_PASSWORD"] = environments["airflow"]["VIAPOL_AIRFLOW_PASSWORD"] = password
+    docker_projects = ("database", "airflow/metadata-db", "minio", "airflow")
+    for index, (folder, subnet) in enumerate(zip(docker_projects, unused_subnets(), strict=True)):
+        environments[folder]["COMPOSE_PROJECT_NAME"] = f"{tag}-{index}"
+        (root / "services" / folder / "compose.override.yaml").write_text(
+            f"networks:\n  default:\n    ipam:\n      config:\n        - subnet: {subnet}\n"
+        )
+    for key, folder in (("VIAPOL_AIRFLOW_IMAGE", "airflow"), ("VIAPOL_MINIO_IMAGE", "minio")):
+        if os.environ.get(key):
+            environments[folder][key] = os.environ[key]
+    # Docker cannot address the host-only provider; only the API and bots use it.
+    with test_providers(state) as provider:
+        today = datetime.now(ZoneInfo("Europe/Minsk")).date().isoformat()
+        local = root / "services/api/config/local"
+        local.mkdir()
+        settings = {
+            "staff": {"telegram_ids": [700]},
+            "source": {kind: provider + "/schedule" for kind in ("excursions", "tours", "seasonal")},
+            "transport": {"telegram_url": provider, "delivery_concurrency": 2, "assignment_wait_seconds": 1},
+            "web": {"origins": [addresses["pwa"], addresses["widget"]]},
+            "airflow": {"url": addresses["airflow"]},
+            "work_calendar": {"exceptions": {today: {"hours": ["00:00-23:59"]}}},
+            "backup": {
+                "application": {"endpoint": addresses["minio"]},
+                "metadata": {"endpoint": f"http://host.docker.internal:{ports['minio']}"},
+            },
+        }
+        import tomllib
+        import tomli_w
+        source = root / "services/api/config/defaults/backup.toml"
+        defaults = tomllib.loads(source.read_text())["backup"]
+        for owner, original in defaults.items():
+            settings["backup"][owner] = original | settings["backup"][owner]
+        (local / "test.toml").write_text(tomli_w.dumps(settings))
+        for folder, values in environments.items():
+            if folder in ("api", "public_bot", "staff_bot"):
+                cache = os.getenv("VIAPOL_TEST_" + ("API" if folder == "api" else "BOT") + "_UV_CACHE")
+                if cache:
+                    values["UV_CACHE_DIR"] = cache
+            local_env = root / "services" / folder / ".env"
+            local_env.write_text("".join(f"{key}={json.dumps(str(value))}\n" for key, value in values.items()))
+            local_env.chmod(0o600)
+        env = {
+            key: value for key, value in os.environ.items()
+            if not key.startswith(("VIAPOL_", "AIRFLOW_", "MINIO_", "PG", "COMPOSE_", "OPENAI_",
+                                   "LANGSMITH_", "LANGCHAIN_", "UV_PROJECT_ENVIRONMENT", "VIRTUAL_ENV"))
+        }
+        env.update({
+            "VIAPOL_API_HEALTH_URL": addresses["api"] + "/health",
+            "VIAPOL_PWA_HEALTH_URL": addresses["pwa"] + "/runtime.json",
+            "VIAPOL_WIDGET_HEALTH_URL": addresses["widget"] + "/runtime.json",
+            "VIAPOL_STARTUP_ATTEMPTS": "100",
+        })
+        processes = []
+
+        def up(first=False):
+            process = subprocess.Popen(
+                ["./viapol", "up"], cwd=root, env=env, start_new_session=True,
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+            )
+            processes.append(process)
+            log, _ = process.communicate(
+                f"demo-owner\n{password}\n{password}\n" if first else "", timeout=300
+            )
+            tainted_values = {
+                str(value) for group in environments.values() for key, value in group.items()
+                if any(part in key for part in ("PASSWORD", "TOKEN", "SECRET", "ENCRYPTION_KEY", "DATABASE_URL"))
+            }
+            for value in sorted(tainted_values, key=len, reverse=True):
+                log = log.replace(value, "[fixture value]")
+            assert process.returncode == 0, log[-12000:]
+
+        try:
+            up(first=True)
+            api = addresses["api"]
+            airflow = addresses["airflow"]
+            with httpx.Client(timeout=15, trust_env=False) as client:
+                assert expect_ready(client, api + "/health")["status"] == "ok"
+                assert expect_ready(client, addresses["pwa"] + "/runtime.json")["api"] == api
+                widget = expect_ready(client, addresses["widget"] + "/runtime.json")
+                assert "widget" in widget.values()
+                token = client.post(airflow + "/auth/token",
+                                    json={"username": "viapol", "password": password}).raise_for_status().json()["access_token"]
+                auth_headers = {"Authorization": "Bearer " + token}
+                catalog = "/api/v2/dags/viapol_catalog"
+                expect_ready(client, airflow + catalog, headers=auth_headers)
+                expect_ready(client, airflow + "/api/v2/dags/viapol_backup_application", headers=auth_headers)
+                expect_ready(client, airflow + "/api/v2/dags/viapol_backup_metadata", headers=auth_headers)
+                admin = ("demo-owner", password)
+                jobs = client.get(api + "/admin/jobs", auth=admin).raise_for_status().json()
+                assert {"viapol_catalog", "viapol_backup_application", "viapol_backup_metadata"}.issubset(
+                    {job["name"] for job in jobs}
+                )
+                finished_runs = {}
+                for job in ("viapol_catalog", "viapol_backup_application", "viapol_backup_metadata"):
+                    trigger = api + "/admin/jobs/" + job
+                    key = {"Idempotency-Key": "stack-" + job}
+                    claimed = client.post(trigger, auth=admin, headers=key).raise_for_status().json()
+                    duplicate = client.post(trigger, auth=admin, headers=key).raise_for_status().json()
+                    run_id = claimed["dag_run_id"]
+                    assert duplicate["dag_run_id"] == run_id
+                    completed = expect_ready(
+                        client, f"{airflow}/api/v2/dags/{job}/dagRuns/{run_id}",
+                        headers=auth_headers, predicate=lambda result: result["state"] in ("success", "failed"),
+                    )
+                    assert completed["state"] == "success", (job, completed["state"])
+                    finished_runs[job] = run_id
+                with psycopg.connect(dsn) as db:
+                    assert db.execute("SELECT count(*) FROM snapshots").fetchone() == (1,)
+                state.push("public", 101, "Подберите поездку")
+                state.push("public", 102, "Help me choose a tour")
+                state.wait_for("public", 101, lambda message: "человек" in message["text"])
+                state.wait_for("public", 102, lambda message: "people" in message["text"])
+                with psycopg.connect(dsn) as db:
+                    password_before = db.execute("SELECT password FROM accounts WHERE login='demo-owner'").fetchone()
+                up()
+                with psycopg.connect(dsn) as db:
+                    assert db.execute("SELECT password FROM accounts WHERE login='demo-owner'").fetchone() == password_before
+                    assert db.execute("SELECT count(*) FROM accounts").fetchone() == (1,)
+                for job, run_id in finished_runs.items():
+                    completed = expect_ready(client, f"{airflow}/api/v2/dags/{job}/dagRuns/{run_id}", headers=auth_headers)
+                    assert completed["state"] == "success"
+        finally:
+            for process in processes:
+                try:
+                    os.killpg(process.pid, signal.SIGTERM)
+                except ProcessLookupError:
+                    pass
+            for folder in reversed(docker_projects):
+                subprocess.run(
+                    ["docker", "compose", "down", "--volumes", "--remove-orphans"],
+                    cwd=root / "services" / folder, env=env, stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL, timeout=60, check=False,
+                )

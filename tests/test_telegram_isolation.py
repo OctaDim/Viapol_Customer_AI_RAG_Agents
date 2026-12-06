@@ -27,8 +27,10 @@ def client(monkeypatch):
         local.setenv("PGOPTIONS", "-c search_path=" + schema)
         class BotClient(TestClient):
             def post(self, url, **kwargs):
-                role = url.split("/")[3]
-                return super().post(url, headers={"Authorization": "Bearer test-" + role}, **kwargs)
+                if url.startswith("/internal/telegram/"):
+                    role = url.split("/")[3]
+                    kwargs.setdefault("headers", {"Authorization": "Bearer test-" + role})
+                return super().post(url, **kwargs)
         with BotClient(app) as api:
             yield api
     with store.connect() as db:

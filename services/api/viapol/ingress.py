@@ -5,7 +5,7 @@ from uuid import uuid4
 
 from psycopg.types.json import Jsonb
 
-from . import dialogue, failure_cycles, routing, store
+from . import catalog, dialogue, failure_cycles, knowledge, routing, store
 
 
 def fields(update):
@@ -43,16 +43,32 @@ def accept(db, bot, update):
 
 def bind_tourist_turn(db, seq, update, stream):
     callback, _, chat, sender, text = fields(update)
-    if not text or text.startswith(("/continue ", "/start link_", "/confirm ", "/switch ")) or text == "/cases":
+    if not text or routing.public_navigation(text):
         return
     lang = "en" if sender.get("language_code", "").startswith("en") else "ru"
     case = store.channel_case(db, "telegram", str(chat["id"]), lang)
     if callback:
         routing.queue(db, "public", chat["id"], "answerCallbackQuery", {"callback_query_id":callback["id"]})
-    store.message(db, case["id"], "tourist", text)
-    db.execute("UPDATE cases SET last_tourist=now() WHERE id=%s", (case["id"],))
-    db.execute("UPDATE inbox SET case_id=%s,work_text=%s,turn_parts=%s WHERE bot='public' AND seq=%s",
-               (case["id"], text, Jsonb([text]), seq))
+    bind_turn(db, case, "public", seq, text)
+
+
+def accept_web(db, case, text, lang, program_context, mode=None):
+    seq = str(db.execute("SELECT nextval('web_event_sequence') AS id").fetchone()["id"])
+    event = {"lang": lang, "mode": mode}
+    if program_context:
+        event["program_context"] = program_context
+    db.execute("INSERT INTO inbox(bot,seq,event,stream_key) VALUES ('web',%s,%s,%s)",
+               (seq, Jsonb(event), str(case["id"])))
+    bind_turn(db, case, "web", seq, text)
+
+
+def bind_turn(db, case, bot, seq, text):
+    message_id = store.message(db, case["id"], "tourist", text)
+    db.execute("UPDATE cases SET last_tourist=clock_timestamp() WHERE id=%s", (case["id"],))
+    db.execute("""
+        UPDATE inbox SET case_id=%s,work_text=%s,turn_parts=%s,phase='queued',created_at=clock_timestamp(),event=event || jsonb_build_object('public_input_id',%s::bigint)
+        WHERE bot=%s AND seq=%s
+    """, (case["id"], text, Jsonb([text]), message_id, bot, seq))
     if case["mode"] != "ai" or text.startswith(("/", "pick:")):
         return
     # Only fold explicit trip constraints. Independent questions retain their own turn.
@@ -62,9 +78,10 @@ def bind_tourist_turn(db, seq, update, stream):
     if not facts or probe["intent"] != "plan" or "?" in text:
         return
     previous = db.execute("""
-        SELECT seq,work_text,turn_parts,failed FROM inbox WHERE bot='public' AND stream_key=%s AND NOT done
-          AND seq!=%s ORDER BY created_at DESC,seq::numeric DESC LIMIT 1
-    """, (stream, seq)).fetchone()
+        SELECT bot,seq,work_text,turn_parts,failed FROM inbox
+        WHERE case_id=%s AND bot IN ('public','web') AND NOT done AND (bot,seq)!=(%s,%s)
+        ORDER BY created_at DESC,seq::numeric DESC LIMIT 1
+    """, (case["id"], bot, seq)).fetchone()
     if previous and previous["failed"]:
         return
     if previous and previous["work_text"]:
@@ -76,9 +93,10 @@ def bind_tourist_turn(db, seq, update, stream):
         # make a regex select the original number instead of the corrected one.
         db.execute("""
             UPDATE inbox SET turn_parts=%s,attempt_id=NULL,attempt_until=NULL,
-                   next_attempt=NULL,attempts=0 WHERE bot='public' AND seq=%s AND NOT failed
-        """, (Jsonb([*(previous["turn_parts"] or [previous["work_text"]]),text]),previous["seq"]))
-        db.execute("UPDATE inbox SET done=true WHERE bot='public' AND seq=%s", (seq,))
+                   next_attempt=NULL,attempts=0,phase='queued',event=event || jsonb_build_object('public_input_id',%s::bigint) WHERE bot=%s AND seq=%s AND NOT failed
+        """, (Jsonb([*(previous["turn_parts"] or [previous["work_text"]]),text]),
+              message_id,previous["bot"],previous["seq"]))
+        db.execute("UPDATE inbox SET done=true WHERE bot=%s AND seq=%s", (bot,seq))
     elif not case["state"].get("options"):
         return
     db.execute("UPDATE cases SET selection_version=selection_version+1 WHERE id=%s", (case["id"],))
@@ -91,25 +109,29 @@ def bind_tourist_turn(db, seq, update, stream):
     routing.public(db,case,"ai",note)
 
 
-def claim(bot, *, stream=None):
+def claim(bot, *, stream=None, case_id=None):
     with store.connect() as db:
         cfg = store.config(db)["telegram_ingress"]
         # A targeted wake-up must observe a concurrent writer committing this
         # same input (e.g. a duplicate manual restart). A global sweeper can
         # skip it and make progress on an independent stream.
-        lock_clause = "FOR UPDATE OF i" if stream is not None else "FOR UPDATE OF i SKIP LOCKED"
+        lock_clause = "FOR UPDATE OF i" if stream is not None or case_id is not None else "FOR UPDATE OF i SKIP LOCKED"
         while True:
             row = db.execute("""
                 SELECT i.* FROM inbox i
-                WHERE i.bot=%s AND NOT i.done AND NOT i.failed
+                WHERE ((%s::text IS NULL AND i.bot IN ('web','public')) OR i.bot=%s)
+                  AND NOT i.done AND NOT i.failed
                   AND (%s::text IS NULL OR stream_key=%s)
+                  AND (%s::bigint IS NULL OR case_id=%s)
                   AND (attempt_until IS NULL OR attempt_until<=now())
                   AND (next_attempt IS NULL OR next_attempt<=now())
                   AND NOT EXISTS (
-                    SELECT FROM inbox p WHERE p.bot=i.bot AND p.stream_key=i.stream_key AND NOT p.done
-                      AND (p.created_at,p.seq::numeric)<(i.created_at,i.seq::numeric))
+                    SELECT FROM inbox p WHERE NOT p.done AND (
+                        (p.bot=i.bot AND p.stream_key=i.stream_key)
+                        OR (p.bot IN ('public','web') AND i.bot IN ('public','web') AND p.case_id=i.case_id)
+                    ) AND (p.created_at,p.seq::numeric,p.bot)<(i.created_at,i.seq::numeric,i.bot))
                 ORDER BY i.created_at,i.seq::numeric LIMIT 1
-            """ + lock_clause, (bot, stream, stream)).fetchone()
+            """ + lock_clause, (bot,bot,stream,stream,case_id,case_id)).fetchone()
             if row is None:
                 return None
             if row["attempts"] < cfg["max_processing_attempts"]:
@@ -119,8 +141,8 @@ def claim(bot, *, stream=None):
             record_failure(db, row, store.config(db), exhausted=True)
         attempt = uuid4()
         db.execute("""UPDATE inbox SET attempt_id=%s,attempt_until=now()+%s*interval '1 second',
-                   attempts=attempts+1 WHERE bot=%s AND seq=%s""",
-                   (attempt,cfg["attempt_lease_seconds"],bot,row["seq"]))
+                   attempts=attempts+1,phase='working' WHERE bot=%s AND seq=%s""",
+                   (attempt,cfg["attempt_lease_seconds"],row["bot"],row["seq"]))
         row.update(attempt_id=attempt, heartbeat=cfg["attempt_heartbeat_seconds"],
                    duration=cfg["attempt_lease_seconds"])
         return row
@@ -167,12 +189,21 @@ def complete(db,item):
 def calculate(case, cfg, item):
     parts=item["turn_parts"] or [item["work_text"]]
     profile=dict(case["state"])
+    mode = item["event"].get("mode") if item["bot"] == "web" else None
+    if mode and cfg["conversation"]["allow_mode_switch"]:
+        profile["manual"] = mode == "manual"
     for part in parts[:-1]:
         profile=dialogue.understand({"text":part, "profile":profile})["profile"]
     with store.connect() as io:
         io.autocommit=True
-        return dialogue.build_graph(io).invoke({"text":parts[-1], "lang":case["lang"],
-                                                "profile":profile,"cfg":cfg,"case_id":case["id"]})
+        def progress(phase):
+            io.execute("UPDATE inbox SET phase=%s WHERE bot=%s AND seq=%s AND attempt_id=%s",
+                       (phase,item["bot"],item["seq"],item["attempt_id"]))
+        with catalog.report_progress(progress):
+            return dialogue.build_graph(io).invoke({
+                "text":parts[-1], "lang":case["lang"], "profile":profile,"cfg":cfg,
+                "case_id":case["id"], "program_context":item["event"].get("program_context"),
+            })
 
 
 def execute(item):
@@ -189,30 +220,40 @@ def execute(item):
             case_id=row["case_id"]
             item["work_text"]=row["work_text"]
             item["turn_parts"]=row["turn_parts"]
+            item["event"]=row["event"]
     if case_id is None:
         with store.connect() as db:
             if not held(db,item):
                 return False
             restarted=routing.handle(db,item["bot"],item["event"])
             complete(db,item)
-        if restarted:
+        if isinstance(restarted, dict):
+            if check := restarted.get("kb_check"):
+                knowledge.recheck(*check)
+        elif restarted:
             run_stream(*restarted)
         return True
     with store.connect() as db:
         case=db.execute("SELECT * FROM cases WHERE id=%s FOR UPDATE",(case_id,)).fetchone()
         if not case or not held(db,item):
             return False
+        requested_lang = item["event"].get("lang") if item["bot"] == "web" else None
         if item["work_text"].lower() in ("/ru","/en"):
-            case["lang"]=item["work_text"][1:].lower()
-            db.execute("UPDATE cases SET lang=%s WHERE id=%s",(case["lang"],case_id))
+            requested_lang = item["work_text"][1:].lower()
+        if requested_lang and requested_lang != case["lang"]:
+            case["lang"] = requested_lang
+            db.execute("UPDATE cases SET lang=%s WHERE id=%s", (requested_lang,case_id))
         if case["mode"]=="human":
             for part in item["turn_parts"] or [item["work_text"]]:
                 routing.forward_to_owner(db,case,part)
             complete(db,item)
             return True
         cfg=store.config(db)
+    pending = knowledge.begin(cfg, case, item["work_text"])
     with heartbeat(item):
         turn=calculate(case,cfg,item)
+        fragment, delayed = knowledge.read_initial(cfg, pending)
+    after_publish = None
     with store.connect() as db:
         current=db.execute("SELECT * FROM cases WHERE id=%s FOR UPDATE",(case_id,)).fetchone()
         if not current or not held(db,item):
@@ -226,8 +267,23 @@ def execute(item):
                        (item["bot"],item["seq"]))
             return False
         else:
-            routing.publish_turn(db,current,item["work_text"],cfg,turn)
+            if turn.get("answer_basis", {}).get("staff_confirmation"):
+                fragment, delayed, pending = None, False, None
+            if fragment:
+                excerpt = knowledge.public_excerpt(fragment)
+                if (excerpt and turn.get('handoff') and turn.get('intent') == 'program'
+                        and knowledge.completes_question(item['work_text'], fragment)
+                        and knowledge.subject(item['work_text']) != 'meeting'):
+                    turn['reply'] = excerpt
+                    turn['handoff'] = False
+                elif excerpt and excerpt not in turn["reply"]:
+                    turn["reply"] += "\n" + excerpt
+            answer = routing.publish_turn(db,current,item["work_text"],cfg,turn)
+            after_publish = knowledge.persist(db,current,cfg,pending,fragment,delayed,answer,
+                                              item["event"].get("public_input_id"))
         complete(db,item)
+    if after_publish:
+        after_publish()
     return True
 
 
@@ -261,17 +317,27 @@ def record_failure(db, row, cfg, exhausted):
             routing.public(db,case,"system",text)
 
 
-def process_one(bot, *, stream=None):
-    item=claim(bot,stream=stream)
+def process_one(bot, *, stream=None, case_id=None):
+    item=claim(bot,stream=stream,case_id=case_id)
     if not item:
         return {"processed": False}
     try:
-        return {"processed": execute(item)}
+        result = execute(item)
+        return {"processed": result, "case_id": item["case_id"], "claimed": True}
     except Exception:
         fail(item)
-        return {"processed":False, "retry":True}
+        return {"processed": False, "retry": True, "claimed": True}
 
 
 def run_stream(bot,stream):
-    while process_one(bot,stream=stream)["processed"]:
+    while True:
+        result = process_one(bot,stream=stream)
+        if not result["processed"]:
+            return
+        if bot == "public" and result["case_id"]:
+            run_case(result["case_id"])
+
+
+def run_case(case_id):
+    while process_one(None,case_id=case_id)["processed"]:
         pass

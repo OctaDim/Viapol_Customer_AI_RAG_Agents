@@ -1,5 +1,4 @@
 import secrets
-from urllib.parse import urlsplit
 from .store import config,digest
 
 
@@ -34,4 +33,17 @@ def confirm(db,kind,identity,code):
         db.execute('INSERT INTO memberships VALUES(%s,%s,%s) ON CONFLICT DO NOTHING',(target,link['claimant'],row['case_id']))
     db.execute('INSERT INTO memberships VALUES(%s,%s,%s) ON CONFLICT DO NOTHING',(target,link['claimant'],link['case_id']))
     db.execute('INSERT INTO channels VALUES(%s,%s,%s) ON CONFLICT(kind,identity) DO UPDATE SET case_id=excluded.case_id',(target,link['claimant'],link['case_id']))
+    if target == 'telegram':
+        from .routing import queue
+
+        case = db.execute('SELECT lang FROM cases WHERE id=%s',(link['case_id'],)).fetchone()
+        english = case['lang'] == 'en'
+        queue(db,'public',int(link['claimant']),'sendMessage',{
+            'text': ('You can continue conversation #' if english else 'Можно продолжить диалог №')
+                    + str(link['case_id']) + '.',
+            'reply_markup': {'inline_keyboard': [[{
+                'text': 'Conversation history' if english else 'Вся переписка',
+                'callback_data': '/history',
+            }]]},
+        }, link['case_id'])
     return link['case_id']

@@ -1,49 +1,103 @@
+"""Local administrative commands for initializing and recovering the API."""
 import argparse
 import getpass
 from pathlib import Path
 
+from fastapi import HTTPException
+
 from . import store
+from .admin import Change, Confirm, change
 
 
 def needs_superadmin():
     with store.connect() as db:
         return db.execute("SELECT 1 FROM accounts WHERE role='super' LIMIT 1").fetchone() is None
-from .admin import Change,change
 
 
-def main():
-    parser=argparse.ArgumentParser()
-    sub=parser.add_subparsers(dest='command',required=True)
-    sub.add_parser('superadmin')
-    sub.add_parser('init')
-    imp=sub.add_parser('config').add_subparsers(dest='action',required=True).add_parser('import')
-    imp.add_argument('file',type=Path)
-    flags=imp.add_mutually_exclusive_group(required=True)
-    flags.add_argument('--preview',action='store_true')
-    flags.add_argument('--apply',action='store_true')
-    imp.add_argument('--replace',action='store_true')
-    args=parser.parse_args();store.setup()
-    if args.command == 'init' and not needs_superadmin():
-        return
-    login=input('Логин: ').strip()
-    if args.command in ('init', 'superadmin'):
-        password=getpass.getpass('Пароль: ')
-        if not login or not password or password!=getpass.getpass('Повторите пароль: '):raise SystemExit('Проверьте введённые данные')
-        with store.connect() as db:
-            saved=db.execute("""INSERT INTO accounts(login,password,role) VALUES(%s,%s,'super')
-                ON CONFLICT(login) DO UPDATE SET password=excluded.password,updated_at=now()
-                WHERE accounts.role='super' RETURNING id""",(login,store.password_hash(password))).fetchone()
-            if not saved:raise SystemExit('Логин занят')
-        return
+def configure_superadmin(login):
+    password = getpass.getpass("Пароль: ")
+    if not login or not password or password != getpass.getpass("Повторите пароль: "):
+        raise SystemExit("Проверьте введённые данные")
     with store.connect() as db:
-        a=db.execute('SELECT * FROM accounts WHERE login=%s AND enabled AND NOT deleted',(login,)).fetchone()
-        if not a or not store.password_ok(getpass.getpass('Пароль: '),a['password']):raise SystemExit('Доступ закрыт')
-        revision=db.execute('SELECT revision FROM settings').fetchone()['revision']
-    body=Change(text=args.file.read_text(),revision=revision,replace=args.replace)
-    for d in change(body,a,False)['changes']:print(d['action'],d['key'],repr(d['old']),'→',repr(d['new']))
-    if args.apply and input('Применить? Y/n ').strip().lower()=='y':
-        if not store.password_ok(getpass.getpass('Повторите пароль: '),a['password']):raise SystemExit('Доступ закрыт')
-        change(body,a,True)
+        saved = db.execute("""
+            INSERT INTO accounts(login,password,role) VALUES(%s,%s,'super')
+            ON CONFLICT(login) DO UPDATE SET password=excluded.password,updated_at=now()
+            WHERE accounts.role='super' RETURNING id
+        """, (login, store.password_hash(password))).fetchone()
+        if not saved:
+            raise SystemExit("Логин занят")
 
 
-if __name__=='__main__':main()
+def authenticate(login):
+    with store.connect() as db:
+        account = db.execute("SELECT * FROM accounts WHERE login=%s AND enabled AND NOT deleted", (login,)).fetchone()
+        revision = db.execute("SELECT revision FROM settings").fetchone()["revision"]
+    if not account or account["role"] not in {"super", "admin"} or not store.password_ok(
+        getpass.getpass("Пароль: "), account["password"]
+    ):
+        raise SystemExit("Доступ закрыт")
+    return account, revision
+
+
+def print_preview(preview):
+    for item in preview["changes"]:
+        print(item["action"], item["key"], repr(item["old"]), "→", repr(item["new"]), item.get("reason", ""))
+
+
+def import_config(args, login):
+    account, revision = authenticate(login)
+    body = Change(text=args.file.read_text(encoding="utf-8"), revision=revision, replace=args.replace)
+    while True:
+        try:
+            preview = change(body, account)
+        except HTTPException as error:
+            raise SystemExit(str(error.detail)) from None
+        print_preview(preview)
+        if not args.apply:
+            return
+        if not preview["can_apply"]:
+            raise SystemExit("Импорт заблокирован")
+        if input("Применить? Y/n ").strip().lower() not in ("", "y"):
+            return
+        password = getpass.getpass("Повторите пароль: ")
+        confirmation = Confirm(**dict(body.model_dump(), revision=preview["revision"]),
+                               preview=preview["preview"], password=password)
+        try:
+            result = change(confirmation, account, True)
+        except HTTPException as error:
+            if error.status_code == 409 and isinstance(error.detail, dict):
+                print("Настройки изменились. Проверьте обновлённое сравнение.")
+                body.revision = error.detail["revision"]
+                continue
+            raise SystemExit(str(error.detail)) from None
+        print("Версия настроек", result["revision"])
+        return
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser()
+    commands = parser.add_subparsers(dest="command", required=True)
+    commands.add_parser("superadmin")
+    commands.add_parser("init")
+    imprt = commands.add_parser("config").add_subparsers(dest="action", required=True).add_parser("import")
+    imprt.add_argument("file", type=Path)
+    flags = imprt.add_mutually_exclusive_group(required=True)
+    flags.add_argument("--preview", action="store_true")
+    flags.add_argument("--apply", action="store_true")
+    imprt.add_argument("--replace", action="store_true")
+    args = parser.parse_args(argv)
+    store.setup()
+    if args.command == "init" and not needs_superadmin():
+        return
+    try:
+        login = input("Логин: ").strip()
+        if args.command in ("init", "superadmin"):
+            configure_superadmin(login)
+        else:
+            import_config(args, login)
+    except (EOFError, KeyboardInterrupt):
+        raise SystemExit("Операция прервана") from None
+
+
+if __name__ == "__main__":
+    main()

@@ -14,6 +14,7 @@ fi
 command -v uv >/dev/null
 command -v docker >/dev/null
 command -v curl >/dev/null
+command -v flock >/dev/null
 command -v pg_dump >/dev/null
 command -v pg_restore >/dev/null
 docker compose version >/dev/null
@@ -25,8 +26,12 @@ launch() {
     name=$1
     folder=$2
     pidfile="$state/$name.pid"
-    if [ -s "$pidfile" ] && kill -0 "$(cat "$pidfile")" 2>/dev/null; then
-        return
+    if [ -s "$pidfile" ]; then
+        pid=$(cat "$pidfile")
+        if [ "$(readlink "/proc/$pid/cwd" 2>/dev/null || true)" = "$root/services/$folder" ] &&
+            kill -0 "$pid" 2>/dev/null; then
+            return
+        fi
     fi
     (
         cd "$root/services/$folder"
@@ -61,35 +66,32 @@ services/minio/run
     uv run --locked --extra nlp python -m viapol.cli init
 )
 
+wait_http() {
+    name=$1
+    url=$2
+    remaining=${VIAPOL_STARTUP_ATTEMPTS:-60}
+    until curl -fsS --max-time 2 "$url" >/dev/null 2>&1; do
+        check_process "$name"
+        remaining=$((remaining - 1))
+        if [ "$remaining" -le 0 ]; then
+            echo "$name readiness timed out. See $state/$name.log." >&2
+            return 1
+        fi
+        sleep 1
+    done
+}
+
 launch api api
-api_ready_url=${VIAPOL_API_HEALTH_URL:-http://127.0.0.1:8100/health}
-remaining=${VIAPOL_STARTUP_ATTEMPTS:-60}
-until curl -fsS --max-time 2 "$api_ready_url" >/dev/null 2>&1; do
-    check_process api
-    remaining=$((remaining - 1))
-    if [ "$remaining" -le 0 ]; then
-        echo "API readiness timed out. See $state/api.log." >&2
-        exit 1
-    fi
-    sleep 1
-done
+wait_http api "${VIAPOL_API_HEALTH_URL:-http://127.0.0.1:8100/health}"
 
 services/airflow/run
 launch public-bot public_bot
 launch staff-bot staff_bot
 launch pwa pwa
 launch widget widget
-for name in public-bot staff-bot pwa widget; do check_process "$name"; done
-for url in "${VIAPOL_PWA_HEALTH_URL:-http://127.0.0.1:8101/runtime.json}"            "${VIAPOL_WIDGET_HEALTH_URL:-http://127.0.0.1:8102/runtime.json}"; do
-    remaining=${VIAPOL_STARTUP_ATTEMPTS:-60}
-    until curl -fsS --max-time 2 "$url" >/dev/null 2>&1; do
-        remaining=$((remaining - 1))
-        if [ "$remaining" -le 0 ]; then
-            echo "Web endpoint is not ready: $url. See $state." >&2
-            exit 1
-        fi
-        sleep 1
-    done
-done
-for name in public-bot staff-bot; do check_process "$name"; done
-echo "API is ready. Component logs: $state"
+
+wait_http pwa "${VIAPOL_PWA_HEALTH_URL:-http://127.0.0.1:8101/runtime.json}"
+wait_http widget "${VIAPOL_WIDGET_HEALTH_URL:-http://127.0.0.1:8102/runtime.json}"
+check_process public-bot
+check_process staff-bot
+echo "API, Airflow and web interfaces are ready. Component logs: $state"

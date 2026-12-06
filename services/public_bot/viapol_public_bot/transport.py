@@ -5,7 +5,7 @@ import httpx
 from aiogram import Bot
 from aiogram.client.session.aiohttp import AiohttpSession
 from aiogram.client.telegram import TelegramAPIServer
-from aiogram.exceptions import TelegramAPIError, TelegramNetworkError, TelegramServerError
+from aiogram.exceptions import TelegramAPIError, TelegramBadRequest, TelegramNetworkError, TelegramServerError
 from aiogram.methods import AnswerCallbackQuery, SendMessage, SendPhoto
 
 from .settings import load
@@ -73,7 +73,15 @@ async def deliver_one(cmd, bot, api, *, retry_seconds, request_timeout):
         return
     try:
         method = METHODS[cmd["method"]](**cmd["args"])
-        result = await bot(method, request_timeout=request_timeout)
+        try:
+            result = await bot(method, request_timeout=request_timeout)
+        except TelegramBadRequest:
+            if cmd["method"] != "sendPhoto":
+                raise
+            args = cmd["args"]
+            fallback = SendMessage(chat_id=args["chat_id"], text=args["caption"],
+                                   reply_markup=args.get("reply_markup"))
+            result = await bot(fallback, request_timeout=request_timeout)
         message_id = getattr(result, "message_id", None)
         if isinstance(message_id, int):
             receipt["message_id"] = message_id

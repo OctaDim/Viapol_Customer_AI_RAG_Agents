@@ -1,0 +1,4 @@
+[comparison]
+# Для чтения публичной ссылки другого оператора.
+redirect_limit = 3
+page_limit_bytes = 524288

@@ -9,3 +9,6 @@ admin_history_retention_days = 365
 pending_message_ttl_hours = 24
 # От последней правки локального черновика туристом в виджете или PWA.
 draft_ttl_hours = 24
+manual_group_sizes = [1, 2, 3, 4]
+# Свободное переключение между режимами для демонстрации.
+allow_mode_switch = true

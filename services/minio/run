@@ -2,4 +2,4 @@
 set -eu
 cd "$(dirname "$0")"
 docker compose up -d --build minio
-docker compose run --rm provision
+docker compose run --rm -T provision </dev/null

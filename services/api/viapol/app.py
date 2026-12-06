@@ -1,7 +1,5 @@
 import hmac
-import json
 import os
-import secrets
 import uuid
 from contextlib import asynccontextmanager
 from typing import Literal
@@ -10,10 +8,12 @@ from fastapi import BackgroundTasks, Depends, FastAPI, Header, HTTPException, Re
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 from psycopg.types.json import Jsonb
-from starlette.responses import StreamingResponse
+from starlette.concurrency import run_in_threadpool
+from starlette.datastructures import Headers
 
 from . import catalog, ingress, routing, store
 from .admin import router as admin_router
+from .web import router as web_router
 
 
 @asynccontextmanager
@@ -22,11 +22,34 @@ async def lifespan(app):
     yield
 
 
+class CurrentWebOrigins:
+    def __init__(self, app):
+        self.app = app
+
+    @staticmethod
+    def allowed(origin):
+        with store.connect() as db:
+            return origin in store.config(db)['web']['origins']
+
+    async def __call__(self, scope, receive, send):
+        if scope['type'] != 'http' or not scope['path'].startswith('/v1/'):
+            await self.app(scope, receive, send)
+            return
+        origin = Headers(scope=scope).get('origin')
+        if not origin:
+            await self.app(scope, receive, send)
+            return
+        allowed = [origin] if await run_in_threadpool(self.allowed, origin) else []
+        cors = CORSMiddleware(self.app, allow_origins=allowed,
+                              allow_headers=['Authorization','Content-Type','Idempotency-Key','Last-Event-ID'],
+                              allow_methods=['GET','POST'])
+        await cors(scope, receive, send)
+
+
 app=FastAPI(title='Viapol Tour Assistant',lifespan=lifespan)
-app.add_middleware(CORSMiddleware,allow_origins=store.local_defaults()['web']['origins'],
-                   allow_headers=['Authorization','Content-Type','Idempotency-Key','Last-Event-ID'],
-                   allow_methods=['GET','POST'])
+app.add_middleware(CurrentWebOrigins)
 app.include_router(admin_router)
+app.include_router(web_router)
 
 
 Bot = Literal["public", "staff"]
@@ -103,14 +126,15 @@ def claim_command(bot):
                 SELECT FROM topics t WHERE t.staff_id=o.target AND t.case_id=o.case_id AND t.thread IS NOT NULL))
             AND NOT EXISTS (SELECT FROM outbox p WHERE p.bot=o.bot AND p.target=o.target
               AND (o.bot='public' OR p.case_id IS NOT DISTINCT FROM o.case_id)
-              AND p.id<o.id AND p.status='ready' AND p.method!='answerCallbackQuery')
+              AND o.method!='createForumTopic' AND p.id<o.id AND p.status='ready' AND p.method!='answerCallbackQuery')
             ORDER BY o.id LIMIT 1 FOR UPDATE OF o SKIP LOCKED""",(bot,)).fetchone()
         if not cmd:return {}
         args=cmd['args'].copy()
         if cmd['in_topic']:
             topic=db.execute('SELECT thread FROM topics WHERE staff_id=%s AND case_id=%s',(cmd['target'],cmd['case_id'])).fetchone()
             if not topic or not topic['thread']:raise HTTPException(409,'Topic not available')
-            args['message_thread_id']=topic['thread']
+            if cmd['method'] not in ('editMessageText','pinChatMessage'):
+                args['message_thread_id']=topic['thread']
         if cmd['method']!='answerCallbackQuery':args['chat_id']=cmd['target']
         lease=uuid.uuid4()
         db.execute("UPDATE outbox SET lease=%s,send_started=false,deadline=now()+%s*interval '1 second' WHERE id=%s",
@@ -133,6 +157,12 @@ def begin(bot:Bot,command:int,body:Ack):
             raise HTTPException(409)
         if cmd['status']!='ready' or cmd['send_started']:
             return {'send':False}
+        if bot == 'staff' and (cmd['admin_summary'] or db.execute(
+            'SELECT 1 FROM failure_notices WHERE command=%s',(command,)).fetchone()):
+            from .staff_access import administrator_chats
+            if cmd['target'] not in administrator_chats(db,store.config(db)):
+                db.execute("UPDATE outbox SET status='revoked' WHERE id=%s",(command,))
+                return {'send':False}
         if cmd['selection_version'] is not None:
             case=db.execute("SELECT selection_version,mode FROM cases WHERE id=%s FOR SHARE",
                             (cmd['case_id'],)).fetchone()
@@ -145,7 +175,7 @@ def begin(bot:Bot,command:int,body:Ack):
 
 
 class SendFailure(Ack):
-    outcome:Literal['unknown','retry']
+    outcome:Literal['unknown','retry','topic_gone','message_gone']
 
 
 @app.post('/internal/telegram/{bot}/{command}/fail',dependencies=[Depends(service)])
@@ -163,6 +193,24 @@ def send_failed(bot:Bot,command:int,body:SendFailure):
                        (body.outcome,command))
             db.execute("SELECT pg_notify('viapol_delivery','')")
             return {'recorded':True}
+        if bot == 'staff' and body.outcome == 'message_gone' and cmd['method'] in ('editMessageText','pinChatMessage'):
+            from .staff_navigation import restore_card
+            restore_card(db,cmd)
+            db.execute("UPDATE outbox SET status='expired',failure_outcome=%s,reported_lease=lease WHERE id=%s",
+                       (body.outcome,command))
+            db.execute("SELECT pg_notify('viapol_delivery','')")
+            return {'recorded':True}
+        if bot == 'staff' and body.outcome == 'topic_gone' and cmd['in_topic']:
+            case = db.execute("SELECT * FROM cases WHERE id=%s", (cmd['case_id'],)).fetchone()
+            cleared = db.execute(
+                """UPDATE topics SET thread=NULL,card_message=NULL,
+                       card_payload=CASE WHEN card_outbox IS NOT NULL THEN card_payload END
+                   WHERE case_id=%s AND staff_id=%s AND thread IS NOT NULL RETURNING staff_id""",
+                (cmd['case_id'],cmd['target']),
+            ).fetchone()
+            if case and cleared:
+                name = f"№{case['id']} · " + case['state'].get('route','Виаполь')
+                routing.queue(db,'staff',cmd['target'],'createForumTopic',{'name':name[:128]},case['id'])
         cfg=store.config(db)['telegram_delivery']
         pause=cfg[['first_retry_minutes','second_retry_minutes','subsequent_retry_minutes'][min(2,cmd['attempts'])]]
         db.execute("""UPDATE outbox SET attempts=attempts+1,send_started=false,reported_lease=lease,lease=NULL,failure_outcome=%s,
@@ -180,6 +228,13 @@ def ack(bot:Bot,command:int,body:Ack):
         if body.message_id is not None:
             from .failure_cycles import receipt
             receipt(db,command,body.message_id)
+            from .web_receipts import acknowledge
+            acknowledge(db,cmd,body.message_id)
+            if bot == 'staff':
+                from .knowledge import acknowledge_incident
+                acknowledge_incident(db, command, body.message_id)
+                from .staff_navigation import acknowledge_card
+                acknowledge_card(db,cmd,body.message_id)
         if cmd['transfer']:
             first=db.execute('INSERT INTO deliveries(transfer,case_id) VALUES(%s,%s) ON CONFLICT DO NOTHING RETURNING transfer',(cmd['transfer'],cmd['case_id'])).fetchone()
             if first:
@@ -188,76 +243,23 @@ def ack(bot:Bot,command:int,body:Ack):
         if cmd['method']=='createForumTopic':
             if not body.thread:raise HTTPException(422)
             db.execute('UPDATE topics SET thread=%s WHERE staff_id=%s AND case_id=%s',(body.thread,cmd['target'],cmd['case_id']))
-        db.execute("UPDATE outbox SET status='sent',sent_at=now() WHERE id=%s",(command,))
+        if bot == 'staff' and body.message_id is not None and (cmd['transfer'] or cmd['admin_summary']):
+            from .staff_navigation import case_card
+            case = db.execute('SELECT * FROM cases WHERE id=%s',(cmd['case_id'],)).fetchone()
+            if case:
+                case_card(db,case,cmd['target'],store.config(db))
+        from .delivery import keep_admin_history, record_public_delivery
+        keep_admin_history(db, cmd)
+        sent = db.execute("UPDATE outbox SET status='sent',sent_at=now() WHERE id=%s RETURNING sent_at",
+                          (command,)).fetchone()
+        if cmd["public_message"]:
+            record_public_delivery(db, cmd["public_message"], sent["sent_at"])
         db.execute("SELECT pg_notify('viapol_delivery','')")
     return {'sent':True}
 
 
-class Session(BaseModel):
-    lang:Literal['ru','en']='ru'
-
-
-@app.post('/v1/sessions')
-def new_session(body:Session):
-    token=secrets.token_urlsafe(32)
-    with store.connect() as db: store.channel_case(db,'web',store.digest(token),body.lang)
-    return {'token':token}
-
-
-def session_key(authorization:str=Header('')):
-    if not authorization.startswith('Bearer '):raise HTTPException(401)
-    return store.digest(authorization[7:])
-
-
-def case_for(db,key,lock=False):
-    row=db.execute('SELECT c.* FROM channels h JOIN cases c ON h.case_id=c.id WHERE h.kind=\'web\' AND h.identity=%s'+(' FOR UPDATE OF c' if lock else ''),(key,)).fetchone()
-    if not row:raise HTTPException(401)
-    return row
-
-
-class Input(BaseModel):
-    text:str=Field(min_length=1,max_length=4000)
-    lang:Literal['ru','en']
-    operation:uuid.UUID
-
-
-@app.post('/v1/messages')
-def send(body:Input,key=Depends(session_key)):
-    with store.connect() as db:
-        c=case_for(db,key,True)
-        new=db.execute("INSERT INTO inbox(bot,seq,event,done) VALUES(%s,%s,'{}',true) ON CONFLICT DO NOTHING RETURNING seq",
-                       ('web:'+str(c['id']),str(body.operation))).fetchone()
-        if new:
-            c['lang']=body.lang
-            db.execute('UPDATE cases SET lang=%s WHERE id=%s',(body.lang,c['id']))
-            routing.tourist(db,c,body.text,store.config(db))
-    return {'accepted':True}
-
-
-def history(db,c,after):
-    return db.execute('SELECT id,author,body,created_at FROM messages WHERE case_id=%s AND public AND id>%s ORDER BY id',(c['id'],after)).fetchall()
-
-
-@app.get('/v1/history')
-def get_history(after:int=0,key=Depends(session_key)):
-    with store.connect() as db:
-        c=case_for(db,key)
-        return {'case':c['id'],'lang':c['lang'],'messages':history(db,c,after),'options':c['state'].get('options',[])}
-
-
-@app.get('/v1/events')
-def events(after:int=0,key=Depends(session_key)):
-    with store.connect() as db:
-        c=case_for(db,key); batch=history(db,c,after)
-    def generate():
-        for m in batch:
-            yield 'id: '+str(m['id'])+'\ndata: '+json.dumps(m,default=str)+'\n\n'
-        yield ': caught up\n\n'
-    return StreamingResponse(generate(),media_type='text/event-stream',headers={'Cache-Control':'no-store'})
-
-
 @app.post('/internal/jobs/{name}',dependencies=[Depends(require_airflow)])
-def job(name:Literal['catalog','programs','health-check','retention','inactivity','escalations','recover-events','knowledge-recovery','backup-application'],idempotency_key:str=Header(min_length=1),scheduled:bool=False):
+def job(name:Literal['catalog','programs','health-check','retention','inactivity','escalations','recover-events','knowledge-recovery','backup-application','invitation-reminders'],idempotency_key:str=Header(min_length=1),scheduled:bool=False):
     from .jobs import run
     with store.connect() as db:
         new=db.execute("INSERT INTO inbox(bot,seq,event,done) VALUES(%s,%s,'{}',true) ON CONFLICT DO NOTHING RETURNING seq",('job:'+name,idempotency_key)).fetchone()
@@ -275,58 +277,3 @@ def transport(bot:Bot):
     with store.connect() as db:
         cfg=store.config(db)
         return cfg['transport'] | cfg['telegram_ingress'][('tourist' if bot=='public' else 'staff')]
-
-
-class LinkTarget(BaseModel):
-    target:Literal['widget','pwa','telegram']
-
-
-class ClaimLink(LinkTarget):
-    token:str
-
-
-class Code(BaseModel):
-    code:str
-
-
-@app.post('/v1/links')
-def link_create(body:LinkTarget,key=Depends(session_key)):
-    from . import links
-    with store.connect() as db:
-        c=case_for(db,key)
-        try:return {'url':links.create(db,c['id'],'web',key,body.target)}
-        except ValueError as err:raise HTTPException(422,str(err)) from None
-
-
-@app.post('/v1/links/claim')
-def link_claim(body:ClaimLink,key=Depends(session_key)):
-    from . import links
-    with store.connect() as db:
-        case_for(db,key)
-        if body.target=='telegram':raise HTTPException(422)
-        try:return {'code':links.claim(db,body.token,body.target,key)}
-        except ValueError:raise HTTPException(410) from None
-
-
-@app.post('/v1/links/confirm')
-def link_confirm(body:Code,key=Depends(session_key)):
-    from . import links
-    with store.connect() as db:
-        case_for(db,key)
-        try:return {'case':links.confirm(db,'web',key,body.code)}
-        except ValueError:raise HTTPException(410) from None
-
-
-@app.get('/v1/cases')
-def web_cases(key=Depends(session_key)):
-    with store.connect() as db:
-        c=case_for(db,key)
-        return sorted({c['id'],*(r['case_id'] for r in db.execute("SELECT case_id FROM memberships WHERE kind='web' AND identity=%s",(key,)))})
-
-
-@app.post('/v1/cases/{number}')
-def web_switch(number:int,key=Depends(session_key)):
-    with store.connect() as db:
-        if not db.execute("SELECT FROM memberships WHERE kind='web' AND identity=%s AND case_id=%s",(key,number)).fetchone():raise HTTPException(403)
-        db.execute("UPDATE channels SET case_id=%s WHERE kind='web' AND identity=%s",(number,key))
-    return {'case':number}

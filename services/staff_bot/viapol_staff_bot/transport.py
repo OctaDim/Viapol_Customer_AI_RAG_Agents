@@ -5,8 +5,8 @@ import httpx
 from aiogram import Bot
 from aiogram.client.session.aiohttp import AiohttpSession
 from aiogram.client.telegram import TelegramAPIServer
-from aiogram.exceptions import TelegramAPIError, TelegramNetworkError, TelegramServerError
-from aiogram.methods import AnswerCallbackQuery, SendMessage, SendPhoto, CreateForumTopic, EditMessageText
+from aiogram.exceptions import TelegramAPIError, TelegramBadRequest, TelegramNetworkError, TelegramServerError
+from aiogram.methods import AnswerCallbackQuery, CreateForumTopic, EditMessageText, PinChatMessage, SendMessage, SendPhoto
 
 from .settings import load
 
@@ -17,6 +17,7 @@ METHODS = {
     "sendPhoto": SendPhoto,
     "createForumTopic": CreateForumTopic,
     "editMessageText": EditMessageText,
+    "pinChatMessage": PinChatMessage,
 }
 log = logging.getLogger(__name__)
 
@@ -81,6 +82,17 @@ async def deliver_one(cmd, bot, api, *, retry_seconds, request_timeout):
             receipt["message_id"] = message_id
         if cmd["method"] == "createForumTopic":
             receipt["thread"] = result.message_thread_id
+    except TelegramBadRequest as error:
+        text = str(error).casefold()
+        deleted = ("message thread not found" in text or "topic_deleted" in text)
+        unchanged = cmd["method"] == "editMessageText" and "message is not modified" in text
+        missing = cmd["method"] in ("editMessageText", "pinChatMessage") and any(
+            phrase in text for phrase in ("message to edit not found", "message to pin not found", "message_id_invalid")
+        )
+        if missing:
+            receipt["outcome"] = "message_gone"
+        elif not unchanged:
+            receipt["outcome"] = "topic_gone" if deleted and cmd["args"].get("message_thread_id") else "retry"
     except (TelegramNetworkError, TelegramServerError, TimeoutError):
         receipt["outcome"] = "unknown"
     except (TelegramAPIError, ValueError, KeyError):

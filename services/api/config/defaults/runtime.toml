@@ -9,6 +9,7 @@ delivery_concurrency = 4
 idle_poll_seconds = 0.25
 lease_seconds = 90
 message_characters = 3900
+photo_caption_characters = 1024
 web_poll_seconds = 2
 
 [web]
@@ -41,8 +42,9 @@ user = "viapol"
 
 [channels]
 pwa_url = "http://127.0.0.1:8101/"
-widget_url = "http://127.0.0.1:8102/chat"
+widget_url = "http://127.0.0.1:8102/"
 public_bot_username = ""
+staff_bot_username = ""
 
 [team]
 administrator_telegram_ids = []

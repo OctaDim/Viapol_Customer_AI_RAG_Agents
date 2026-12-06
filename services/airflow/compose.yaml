@@ -1,4 +1,9 @@
 name: viapol-airflow
+x-health: &health
+  interval: 5s
+  timeout: 10s
+  retries: 24
+  start_period: 15s
 x-airflow: &base
   image: ${VIAPOL_AIRFLOW_IMAGE:-viapol-airflow:3.1.3-backup}
   build:
@@ -35,18 +40,32 @@ services:
     environment:
       <<: *env
       VIAPOL_AIRFLOW_PASSWORD: ${VIAPOL_AIRFLOW_PASSWORD:?Set VIAPOL_AIRFLOW_PASSWORD}
-    command: ["bash","-c","python /opt/airflow/dags/bootstrap_auth.py && airflow db migrate"]
+    user: "0:0"
+    entrypoint: ["/usr/bin/dumb-init", "--", "/bin/sh", "-ec"]
+    command:
+      - |
+        install -d -m 0770 -o airflow -g 0 /opt/airflow/state
+        exec runuser -u airflow -- /bin/sh -ec 'python /opt/airflow/dags/bootstrap_auth.py; airflow db migrate'
     depends_on: {}
   api:
     <<: *base
     command: api-server
     ports: ["${AIRFLOW_BIND:-127.0.0.1}:${AIRFLOW_PORT:-8080}:8080"]
+    healthcheck:
+      <<: *health
+      test: ["CMD", "curl", "--fail", "--silent", "http://127.0.0.1:8080/api/v2/monitor/health"]
   parser:
     <<: *base
     command: dag-processor
+    healthcheck:
+      <<: *health
+      test: ["CMD", "airflow", "jobs", "check", "--job-type", "DagProcessorJob", "--local"]
   scheduler:
     <<: *base
     command: scheduler
+    healthcheck:
+      <<: *health
+      test: ["CMD", "airflow", "jobs", "check", "--job-type", "SchedulerJob", "--local"]
 volumes:
   logs:
   state:

@@ -32,6 +32,7 @@ def local_defaults(*, include_local=True):
 
 def setup():
     from .migrate import upgrade
+    from .staff_access import register_bound_staff
     upgrade()
     with connect() as db:
         db.execute("SELECT pg_advisory_xact_lock(58291340)")
@@ -47,6 +48,7 @@ def setup():
             cfg = fill_missing(row["value"], defaults)
             if cfg != row["value"]:
                 db.execute("UPDATE settings SET value=%s,revision=revision+1", (Jsonb(cfg),))
+        register_bound_staff(db)
 
 
 def fill_missing(saved, defaults):
@@ -54,7 +56,7 @@ def fill_missing(saved, defaults):
     for name, default in defaults.items():
         if name not in result:
             result[name] = default
-        elif isinstance(result[name], dict) and isinstance(default, dict):
+        elif name != "company_facts" and isinstance(result[name], dict) and isinstance(default, dict):
             result[name] = fill_missing(result[name], default)
     return result
 
@@ -96,8 +98,13 @@ def password_ok(value, encoded):
 
 
 def message(db, case_id, author, body, public=True, actor=None):
-    db.execute("INSERT INTO messages(case_id,author,body,public,actor) VALUES(%s,%s,%s,%s,%s)",
-               (case_id, author, body, public, actor))
+    if public and author in {"staff","admin"}:
+        # Cross-case browser notifications need an ID ordered with visible commits.
+        db.execute("SELECT pg_advisory_xact_lock(58291341)")
+    return db.execute(
+        "INSERT INTO messages(case_id,author,body,public,actor) VALUES(%s,%s,%s,%s,%s) RETURNING id",
+        (case_id, author, body, public, actor),
+    ).fetchone()["id"]
 
 
 def channel_case(db, kind, identity, lang):

@@ -44,7 +44,7 @@ def health_check(db, cfg, now=None):
     for case in unattended:
         previous=db.execute("""SELECT * FROM transfers WHERE case_id=%s
                             ORDER BY opened DESC,id DESC LIMIT 1""",(case["id"],)).fetchone()
-        if not previous:
+        if not previous or previous["outcome"] == "phone":
             continue
         case=db.execute("""UPDATE cases SET mode='waiting',owner=NULL,
                          assignment_version=assignment_version+1 WHERE id=%s RETURNING *""",

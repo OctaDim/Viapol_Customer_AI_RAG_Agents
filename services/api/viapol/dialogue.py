@@ -13,7 +13,7 @@ from langgraph.graph import END, START, StateGraph
 
 from langsmith import tracing_context
 
-from . import catalog, privacy
+from . import catalog, itinerary, pricing, privacy, questions
 
 ROUTES = {"несвиж": "Несвиж", "nesvizh": "Несвиж", "мир": "Мир", "mir": "Мир",
           "минск": "Минск", "minsk": "Минск", "сула": "Сула", "sula": "Сула",
@@ -26,6 +26,7 @@ PEOPLE = re.compile(r'(?:нас|group of|there are|we are)\s+(\d+)\b|\b(\d+)\s*(
 
 class Turn(TypedDict, total=False):
     case_id: int
+    program_context: dict | None
     text: str
     lang: str
     profile: dict
@@ -35,7 +36,11 @@ class Turn(TypedDict, total=False):
     cards: list
     chosen: dict
     handoff: bool
+    handoff_request: str
+    actions: list
+    continue_search: bool
     primary_answer: bool
+    answer_basis: dict
 
 
 def tr(t, ru, en):
@@ -150,10 +155,21 @@ def understand(t):
     else:
         for word,n in COUNTS.items():
             if re.search(r'\b'+word+r'\b',low): p['people']=n
+    pricing.extract(p, text)
     phone=PHONE.search(text)
     if phone: p['phone']=phone[0].strip()
     routes=[dest for word,dest in ROUTES.items() if re.search(r'\b'+word,low)]
     if routes: p['route']=routes[0]
+    move_request = re.search(r"перенес\w*|перенос\w*|поменять дату|reschedul\w*|move (?:my|the) booking|change (?:my|the) booking date",low)
+    if move_request and p.get('chosen'):
+        p["move_requested"] = True
+        p.pop('start', None)
+        p.pop('end', None)
+        p.setdefault('route', p['chosen'].get('route', ''))
+    if re.search(r"добав(?:ить|ьте)|ещ[её] одн|ещ[её] и|две экскурсии|both tours|another tour|add a tour",low):
+        if p.get("chosen"):
+            p["combine"] = True
+            p["selected_departures"] = p.get("selected_departures") or [p["chosen"]]
     days=re.findall(r'\b\d{4}-\d{2}-\d{2}\b',text)
     if days:
         try:
@@ -164,15 +180,24 @@ def understand(t):
         p['start']=date.today().isoformat(); p.pop('end',None)
     if re.search(r'без предпочт|любой маршрут|any route|surprise me',low):
         p.pop('route',None)
-    if 'параметр' in low or low=='/manual': p['manual']=True
-    if low=='/ai': p['manual']=False
+    allow_switch = t.get('cfg', {}).get('conversation', {}).get('allow_mode_switch', True)
+    if allow_switch:
+        if 'параметр' in low or low=='/manual': p['manual']=True
+        if low=='/ai': p['manual']=False
+    context = t.get('program_context')
+    if not routes and context and not p.get('route'):
+        p['route'] = context['route'] or context['title']
     intent='plan'
     if text.startswith('pick:'):
         intent='choose'
-    elif re.search(r'позвон|перезвон|сотрудник|оператор|call me|staff|agent please|индивидуальн|private tour|брониров|резервир|book now',low):
+    elif move_request and p.get('move_requested'):
+        intent='plan'
+    elif re.search(r'позвон|перезвон|сотрудник|оператор|call me|staff|agent please|индивидуальн|private tour|отменить брон|cancel (?:my|the) booking|брониров|резервир|book now',low):
         intent='staff'
     elif re.search(r'сравн|compare',low) and p.get('options'):
         intent='compare'
+    elif follow_up := questions.classify(text, p):
+        intent = follow_up
     return {'profile':p,'intent':intent}
 
 
@@ -181,17 +206,28 @@ def clarify(t):
     required=[]
     if not p.get('people'): required.append('group size')
     if not p.get('start'): required.append('dates or flexible dates')
+    if p.get('budget') and not p["budget"]["basis"]:
+        return {"reply": tr(t, "Это бюджет на человека или на всех участников?",
+                             "Is this your budget per person or for the whole group?"), "profile":p}
     if not required:
         return {}
     p['awaiting_people']=not p.get('people')
     prompts={'group size':tr(t,'Сколько человек поедет?','How many people are travelling?'),
              'dates or flexible dates':tr(t,'Какие даты вам удобны? Напишите дату в формате ГГГГ-ММ-ДД или «ближайшие».','Which dates work for you? Enter YYYY-MM-DD or “next available”.')}
     reply = None if p.get('manual') else consult_model(t, required)
+    actions = []
     if not reply:
         reply = ' '.join(prompts[m] for m in required)
         reply += ' ' + tr(t, 'Можно продолжить подбор по параметрам или передать ваш вопрос сотруднику.',
                           'You can continue by choosing parameters or ask a member of staff to help.')
-    return {'reply':reply,'profile':p}
+        if p['awaiting_people']:
+            presets = t.get('cfg', {}).get('conversation', {}).get('manual_group_sizes', [])
+            actions.extend({'text':str(count),'action':str(count)} for count in presets)
+        elif not p.get('start'):
+            actions.append({'text':tr(t,'Ближайшие даты','Next available dates'),
+                            'action':tr(t,'Ближайшие даты','Next available dates')})
+        actions.append({'text':tr(t,'Позвать сотрудника','Ask Viapol staff'),'action':'/staff'})
+    return {'reply':reply,'profile':p,'actions':actions}
 
 
 def _exact_seats(value):
@@ -219,7 +255,7 @@ def _option(row):
     return {**row, "source_key": source_key, "key": hashlib.sha256(wire).hexdigest()[:32]}
 
 
-def _matching(rows, profile, limit):
+def _matching(rows, profile, limit, connection=None):
     earliest = max(profile["start"], date.today().isoformat())
     chosen = []
     titles = set()
@@ -232,19 +268,57 @@ def _matching(rows, profile, limit):
         if too_few(row["seats"], profile["people"]) or row["title"] in titles:
             continue
         titles.add(row["title"])
+        if connection and profile.get("combine") and itinerary.conflicts(
+                row, profile.get("selected_departures", []), connection):
+            continue
         chosen.append(_option(row))
         if len(chosen) >= limit:
             break
     return chosen
 
 
+def reference_order(cards, reference, limit):
+    from decimal import Decimal
+
+    amount = Decimal(reference["amount"])
+    groups = {-1: [], 0: [], 1: []}
+    unknown = []
+    for card in cards:
+        matched = [fare for fare,currency in pricing.money(card["price"])
+                   if currency == reference["currency"] and card.get("price_basis") == "person"]
+        if len(matched) != 1:
+            unknown.append(card)
+            continue
+        price = matched[0]
+        order = -1 if price < amount else 1 if price > amount else 0
+        groups[order].append(card | {"reference_price_group": order})
+    leading = [items[0] for items in groups.values() if items]
+    extra = [card for items in groups.values() for card in items[1:]]
+    return [*leading, *extra, *unknown][:limit]
+
+
 def build_graph(db):
     def search(t):
         p = dict(t["profile"])
         rows = catalog.refresh(db, t["cfg"])
-        cards = _matching(rows, p, t["cfg"]["itinerary"]["recommended_options"])
-        p["options"] = cards
-        if cards:
+        limit = t["cfg"]["itinerary"]["recommended_options"]
+        cards = _matching(rows, p, len(rows) if p.get("budget") or p.get("reference_price") else limit, t["cfg"]["itinerary"])
+        nearest = not cards and p.get('move_requested') and p.get('end') == p['start']
+        if nearest:
+            cards = _matching(rows, p | {'end':None}, limit, t['cfg']['itinerary'])
+        if p.get("budget"):
+            rates = {}
+            for card in cards:
+                card["cost_estimate"] = pricing.estimate(card, p, t["cfg"], rates)
+            cards.sort(key=lambda card: card["cost_estimate"]["status"] == "above_budget")
+            cards = cards[:limit]
+        elif p.get("reference_price"):
+            cards = reference_order(cards, p["reference_price"], limit)
+        questions.record_list(p, cards)
+        if cards and nearest:
+            reply = tr(t, 'На эту дату для вашей группы подходящих мест пока нет. Вот ближайшие доступные выезды для переноса.',
+                       'There are no matching places for your group on that date. Here are the next available departures.')
+        elif cards:
             reply = tr(t, "Вот подходящие выезды. Какой хотите обсудить?",
                        "Here are matching departures. Which one would you like to discuss?")
         elif rows:
@@ -277,8 +351,10 @@ def build_graph(db):
                    and (not chosen_identity[3] or r.get("start_time") == chosen_identity[3])]
         current = matches[0] if len(matches) == 1 else None
         if current is None or too_few(current["seats"], p["people"]):
-            cards = _matching(rows, p, t["cfg"]["itinerary"]["recommended_options"])
-            p["options"] = cards
+            cards = _matching(rows, p, t["cfg"]["itinerary"]["recommended_options"],t["cfg"]["itinerary"])
+            if not cards and p.get('move_requested') and p.get('end') == p['start']:
+                cards = _matching(rows,p | {'end':None},t['cfg']['itinerary']['recommended_options'],t['cfg']['itinerary'])
+            questions.record_list(p, cards)
             p["unconfirmed_departure"] = current or previous
             reply = tr(t, "Выезд на ", "The departure on ") + previous["date"]
             if current is None:
@@ -293,26 +369,48 @@ def build_graph(db):
                 reply += tr(t, " Вот другие подходящие даты.", " Here are other matching dates.")
             return {"profile": p, "cards": cards, "reply": reply}
         card = _option(current)
+        if p.get("combine"):
+            conflict = itinerary.conflicts(card,p.get("selected_departures",[]),t["cfg"]["itinerary"])
+            if conflict:
+                return {"reply": tr(t,"Этот выезд пересекается с выбранной поездкой: ",
+                                     "This departure overlaps with your selected trip: ")
+                                 + conflict["title"] + " · " + conflict["date"]
+                                 + tr(t,". Какой маршрут оставить на эту дату?",
+                                      ". Which trip would you like to keep on that date?")}
+        if p.get("budget"):
+            card["cost_estimate"] = pricing.estimate(card, p, t["cfg"], {})
         if previous["price"] != card["price"]:
             p["options"] = [card if r["key"] == key else r for r in p["options"]]
             return {"profile": p, "cards": [card],
                     "reply": tr(t, "Цена изменилась: ", "The price has changed: ") + previous["price"] + " → " + card["price"]}
         p["chosen"] = card
+        if p.get("combine"):
+            p["selected_departures"] = [*p.get("selected_departures", []), card]
         p.pop("unconfirmed_departure", None)
         reply = tr(t, "Передаю выбранный выезд сотруднику. Бронь и итоговую стоимость подтвердит Виаполь.",
                    "I’m passing your chosen departure to a member of staff to confirm the booking and final price.")
+        if p.get("move_requested"):
+            reply += tr(t, " Исходная бронь сохраняется до подтверждения переноса сотрудником.",
+                        " Your original booking remains in place until staff confirm the move.")
         if card.get("cached"):
             reply += tr(t, " Последняя проверка: ", " Last checked: ") + card["checked"] + "."
         if _exact_seats(card["seats"]) is None or card.get("cached"):
             reply += tr(t, " Актуальное точное число мест уточнит сотрудник.",
                         " Staff will verify the current exact number of places.")
-        return {"profile": p, "handoff": True, "reply": reply}
+        result = {"profile": p, "handoff": True, "reply": reply}
+        if p.get("move_requested"):
+            result["handoff_request"] = tr(t,"Перенести оформленную бронь","Move the confirmed booking")
+        return result
     graph=StateGraph(Turn)
     graph.add_node('understand',understand);graph.add_edge(START,'understand')
+    graph.add_node('program',lambda t:questions.question(db,t))
+    graph.add_node('company',lambda t:questions.company(db,t))
     graph.add_node('clarify',clarify);graph.add_node('search',search);graph.add_node('choose',choose)
     graph.add_node('staff',lambda t:{'handoff':True,'reply':tr(t,'Передаю вашу просьбу сотруднику Виаполя.','I’m passing your request to Viapol staff.')})
     graph.add_node('compare',lambda t:{'cards':t['profile']['options'],'reply':tr(t,'Сравните даты, маршруты, места и цены:','Compare routes, dates, places and prices:')})
-    graph.add_conditional_edges('understand',lambda t:'clarify' if t['intent']=='plan' else t['intent'],{k:k for k in ('clarify','choose','staff','compare')})
+    graph.add_conditional_edges('understand',lambda t:'clarify' if t['intent']=='plan' else t['intent'],{k:k for k in ('clarify','choose','staff','compare','program','company')})
     graph.add_conditional_edges('clarify',lambda t:'done' if t.get('reply') else 'search',{'done':END,'search':'search'})
-    for node in ('search','choose','staff','compare'):graph.add_edge(node,END)
+    graph.add_conditional_edges('program',lambda t:'search' if t.get('continue_search') else 'done',
+                                {'search':'clarify','done':END})
+    for node in ('search','choose','staff','compare','company'):graph.add_edge(node,END)
     return _PrivateGraph(graph.compile())

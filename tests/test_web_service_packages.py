@@ -35,7 +35,7 @@ def test_isolated_web_package(tmp_path, role, chat):
                 else:
                     pytest.fail(f"{role} failed to start from its own directory")
                 assert json.loads(r.content) == {"api": api_url, "role": role}
-                assert "ВИАПОЛЬ" in client.get(chat).raise_for_status().text
+                assert "виаполь" in client.get(chat).raise_for_status().text.casefold()
                 for asset in ("/app.js", "/style.css"):
                     client.get(asset).raise_for_status()
                 assert client.get("/config/defaults.toml").status_code == 404

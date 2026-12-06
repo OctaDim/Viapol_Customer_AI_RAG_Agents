@@ -68,11 +68,18 @@ class Providers:
             if isinstance(entry.get("reply_markup"), str):
                 entry["reply_markup"] = json.loads(entry["reply_markup"])
             message_id = len(self.sent) + 1
+            if method in {"editMessageText", "pinChatMessage"}:
+                original_id = int(entry["message_id"])
+                original_role, _, original = self.sent[original_id - 1]
+                assert original_role == role and original["chat_id"] == entry["chat_id"]
+                if "message_thread_id" in original:
+                    entry["message_thread_id"] = original["message_thread_id"]
             self.sent.append((role, method, entry))
             self.changed.notify_all()
             if method == "createForumTopic":
                 return dict(message_thread_id=message_id, name=args["name"], icon_color=7322096)
-            if method == "sendMessage":
+            if method in {"sendMessage", "editMessageText"}:
+                message_id = int(entry.get("message_id", message_id))
                 return dict(message_id=message_id, date=int(time.time()),
                             chat={"id": entry["chat_id"], "type": "private"}, text=args["text"])
             if method == "getMe":
