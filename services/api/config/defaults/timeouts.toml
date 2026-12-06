@@ -1,5 +1,5 @@
 # Предлагаемые значения для испытаний MVP. Уточнить по результатам замеров.
-# Верхняя граница ожидания одного запроса, в секундах.
+# Значения в секундах.
 [timeouts]
 llm_primary_seconds = 30
 llm_fallback_seconds = 30
@@ -8,3 +8,7 @@ viapol_website_seconds = 10
 exchange_rates_seconds = 5
 telegram_api_seconds = 10
 airflow_api_seconds = 10
+# Утверждённые интервалы от начала запроса. После второго порога ожидание
+# завершается, поздний результат можно использовать по актуальности (R80).
+knowledge_base_initial_seconds = 2
+knowledge_base_deadline_seconds = 15

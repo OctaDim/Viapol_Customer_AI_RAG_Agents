@@ -1,0 +1,54 @@
+[transport]
+assignment_wait_seconds = 10
+api_url = "http://127.0.0.1:8100"
+telegram_url = "https://api.telegram.org"
+poll_seconds = 5
+retry_seconds = 2
+request_timeout_seconds = 30
+delivery_concurrency = 4
+idle_poll_seconds = 0.25
+lease_seconds = 90
+message_characters = 3900
+web_poll_seconds = 2
+
+[web]
+origins = ["http://localhost:8101", "http://localhost:8102", "http://127.0.0.1:8101", "http://127.0.0.1:8102"]
+
+[models.primary]
+name = ""
+url = ""
+[models.fallback]
+name = ""
+url = ""
+[models.controller]
+name = ""
+
+[privacy]
+ru_model = "ru_core_news_sm"
+en_model = "en_core_web_sm"
+
+[staff]
+telegram_ids = []
+
+[source]
+excursions = "https://viapol.by/belarus.htm"
+tours = "https://viapol.by/crush_person.htm"
+seasonal = "https://viapol.by/crush_newyear.htm"
+
+[airflow]
+url = "http://127.0.0.1:8080"
+user = "viapol"
+
+[channels]
+pwa_url = "http://127.0.0.1:8101/"
+widget_url = "http://127.0.0.1:8102/chat"
+public_bot_username = ""
+
+[team]
+administrator_telegram_ids = []
+rejection_reasons = ["Изменились планы","Не подходит дата","Не подходит стоимость"]
+escalation_reasons = ["Вне рабочего времени","Пропустили обращение"]
+
+[scheduler]
+maintenance_minutes = 1
+retention_local_time = "03:15"

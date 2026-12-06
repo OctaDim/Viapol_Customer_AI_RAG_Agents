@@ -1,0 +1,87 @@
+from datetime import date, timedelta
+from services.api.viapol import dialogue
+
+START = (date.today() + timedelta(days=10)).isoformat()
+NEXT = (date.today() + timedelta(days=11)).isoformat()
+
+
+def row(day, seats="5", cached=False):
+    return {"date": day, "title": "Замки", "route": "Несвиж", "price": "180 BYN",
+            "key":"45", "url": "https://viapol.by/program.htm", "seats":seats,
+            "cached":cached, "checked":"2030-01-01T08:00:00+03:00"}
+
+
+def graph_turn(monkeypatch, catalog, profile, text):
+    monkeypatch.setattr(dialogue.catalog, "refresh", lambda db, cfg: catalog)
+    return dialogue.build_graph(None).invoke({"text":text,"lang":"ru","cfg":{"itinerary":{"recommended_options":3}},
+                                              "profile":profile,"case_id":1042})
+
+
+def test_disappeared_departure_cannot_book_same_program_different_date(monkeypatch):
+    profile = {"route":"Несвиж", "people":4, "start":START, "end":NEXT}
+    selected=graph_turn(monkeypatch,[row(START),row(NEXT)],profile,"Несвиж")
+    first=selected["cards"][0]
+    result=graph_turn(monkeypatch,[row(NEXT)],selected["profile"],"pick:"+first["key"])
+    assert not result.get("handoff")
+    assert [c["date"] for c in result["cards"]]==[NEXT]
+    assert result["profile"]["unconfirmed_departure"]["date"]==START
+
+
+def test_cached_insufficient_seats_remain_a_staff_question(monkeypatch):
+    profile={"route":"Несвиж","people":4,"start":START,"end":NEXT,"options":[row(START)]}
+    result=graph_turn(monkeypatch,[row(START,seats="2",cached=True),row(NEXT,cached=True)],profile,"pick:45")
+    assert not result.get("handoff")
+    assert result["cards"][0]["date"]==NEXT
+    assert "2030-01-01" in result["reply"]
+    assert result["profile"]["unconfirmed_departure"]["seats"]=="2"
+
+
+def test_open_ended_availability_must_be_confirmed(monkeypatch):
+    profile={"route":"Несвиж","people":4,"start":START,"options":[row(START)]}
+    result=graph_turn(monkeypatch,[row(START,seats="много")],profile,"pick:45")
+    assert result["handoff"] and result["profile"]["chosen"]["seats"]=="много"
+    assert "точное" in result["reply"].lower()
+
+
+def test_cached_program_repeated_on_two_dates_remains_two_departures(monkeypatch):
+    import httpx
+    from types import SimpleNamespace
+    from datetime import datetime, timezone
+    from services.api.viapol import catalog
+    class CachedDatabase:
+        def execute(self, query, *args):
+            if "nextval(" in query:
+                return SimpleNamespace(fetchone=lambda: {"id": 1})
+            return SimpleNamespace(fetchone=lambda: {
+                "rows":[row(START),row(NEXT)],
+                "checked":datetime.now(timezone.utc)})
+    def timeout(*args, **kwargs):
+        raise httpx.ReadTimeout("test")
+    monkeypatch.setattr(httpx,"get",timeout)
+    result=catalog.refresh(CachedDatabase(), {"source":{"tours":"https://viapol.by/test"},
+                                               "timeouts":{"viapol_website_seconds":1}})
+    assert [r["date"] for r in result]==[START,NEXT]
+
+
+def test_legacy_card_can_only_resolve_to_unique_departure(monkeypatch):
+    p={"route":"Несвиж","people":4,"start":START,"options":[row(START)]}
+    one={**row(START),"start_time":"09:00"}
+    assert graph_turn(monkeypatch,[one],p,"pick:45").get("handoff")
+    other={**row(START),"start_time":"12:00"}
+    assert not graph_turn(monkeypatch,[one,other],p,"pick:45").get("handoff")
+
+
+def test_seasonal_schedule_reads_second_price_cell():
+    from services.api.viapol.catalog import parse_page
+
+    schedule = '''
+      <tr class=tourTrcrushnewyear>
+      <td class=tourTdcrushnewyear2><a id="VApublish_ahref_t10" href="/tour.htm">Holiday tour</a>
+      <td class=tourTdcrushnewyear4>Minsk hotel
+      <td class=tourTdcrushnewyear5>Minsk and Nesvizh
+      <td class=tourTdcrushnewyear5>400 BYN
+      <td class=tourTdcrushnewyear7><div id="VApublish_pldc_2032-12-31">5</div>
+      <tr>'''
+    row, = parse_page(schedule, "https://viapol.by/crush_newyear.htm")
+    assert (row["route"], row["date"], row["price"], row["seats"]) == (
+        "Minsk and Nesvizh", "2032-12-31", "400 BYN", "5")

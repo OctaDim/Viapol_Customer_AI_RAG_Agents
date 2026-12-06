@@ -1,0 +1,50 @@
+<!doctype html><html lang="ru"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Управление · Виаполь</title>
+<style>body{font:16px system-ui;color:#202d24;background:#f4f4ec;max-width:72rem;margin:auto;padding:2rem}header{display:flex;align-items:center;justify-content:space-between}h1{font:2.5rem Georgia}textarea,pre{box-sizing:border-box;width:100%;padding:1rem;background:white;border:1px solid #bdc5b8;border-radius:8px;overflow:auto}textarea{height:52vh}button,label{margin:.3rem;padding:.55rem}button{border:1px solid #496553;background:#eef4ed;border-radius:6px;cursor:pointer}</style>
+<header><h1>Виаполь</h1><b>Администрирование</b></header><h2>Настройки</h2>
+<textarea id="cfg" aria-label="Настройки TOML"></textarea><div><input id="file" type="file" accept=".toml"><button id="exp">Экспорт TOML</button><label><input type="checkbox" id="replace">Полная замена</label><button id="preview">Просмотр изменений</button><button id="apply" disabled>Подтвердить</button></div>
+<pre id="result" aria-live="polite"></pre><h2>Обращения администратора</h2><pre id="cases"></pre>
+<section><h2>События Telegram, требующие внимания</h2><button id="failurelist">Обновить события</button><div id="failures"></div></section><section><h2>Задания Airflow</h2><button id="joblist">Обновить статусы</button><div id="jobs"></div></section><section id="users" hidden><h2>Учётные записи</h2><div id="accounts"></div><form id="add"><input name="login" placeholder="Логин" required><input name="password" placeholder="Пароль" type="password" required><button>Создать администратора</button></form></section>
+<script>
+const $=id=>document.getElementById(id);let revision,proposed;
+async function api(path,data){let r=await fetch('/admin/'+path,data?{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(data)}:{});if(!r.ok)throw Error(r.status+' '+await r.text());return r.json()}
+async function load(){let c=await api('config');$('cfg').value=c.toml;revision=c.revision;$('cases').textContent=JSON.stringify(await api('cases'),null,2);if(c.role==='super'){$('users').hidden=false;await loadAccounts()}}
+function operationKey(){return Array.from(crypto.getRandomValues(new Uint8Array(16)), n=>n.toString(16).padStart(2,"0")).join("")}
+function invalidate(){proposed=null;$('apply').disabled=true}
+$('cfg').oninput=$('replace').onchange=invalidate;
+$('file').onchange=async e=>{if(e.target.files[0]){$('cfg').value=await e.target.files[0].text();invalidate()}};
+$('exp').onclick=()=>{let u=URL.createObjectURL(new Blob([$('cfg').value]));let a=document.createElement('a');a.href=u;a.download='settings.toml';a.click();setTimeout(()=>URL.revokeObjectURL(u),0)};
+$('preview').onclick=async()=>{invalidate();let body={text:$('cfg').value,revision,replace:$('replace').checked};let v=await api('preview',body);$('result').textContent=v.changes.map(x=>x.action+' '+x.key+' '+JSON.stringify(x.old)+' → '+JSON.stringify(x.new)).join('\n');proposed=body;$('apply').disabled=false};
+$('apply').onclick=async()=>{let v=await api('apply',proposed);invalidate();await load();$('result').textContent='Сохранена версия '+v.revision};
+$('add').onsubmit=async e=>{e.preventDefault();await api('accounts',Object.fromEntries(new FormData(e.target)));e.target.reset();await load()};
+$('joblist').onclick=async()=>{const list=await api('jobs');$('jobs').replaceChildren();for(const j of list){let row=document.createElement('p'),b=document.createElement('button');row.textContent=j.name+' · '+(j.latest||'—')+' ';b.textContent='Запустить сейчас';let key=operationKey();b.onclick=async()=>{b.disabled=true;try{const r=await fetch('/admin/jobs/'+j.name,{method:'POST',headers:{'Idempotency-Key':key}});if(!r.ok)throw Error('Airflow '+r.status);row.append(' '+(await r.json()).dag_run_id);key=operationKey()}finally{b.disabled=false}};row.append(b);$('jobs').append(row)}};
+
+async function loadAccounts(){
+  const accounts=await api('accounts');
+  $('accounts').replaceChildren();
+  for(const account of accounts){
+    const row=document.createElement('p'),input=document.createElement('input'),save=document.createElement('button');
+    row.textContent=account.login+' · '+account.role+' · ';
+    input.setAttribute('aria-label','Telegram ID для '+account.login);
+    input.placeholder='Telegram ID';input.value=account.telegram_chat??'';
+    save.textContent='Сохранить Telegram ID';
+    save.onclick=async()=>{const v=input.value.trim();if(v&&!/^\d+$/.test(v))throw Error('Проверьте Telegram ID');
+      await api('accounts/'+account.id+'/telegram',{telegram_chat:v?Number(v):null});await loadAccounts()};
+    row.append(input,save);$('accounts').append(row);
+  }
+}
+async function loadFailures(){
+  const rows=await api('event-failures');
+  $('failures').replaceChildren();
+  for(const event of rows){
+    const row=document.createElement('p');
+    row.textContent=event.bot+' · событие '+event.seq+' · '+(event.completed?'Завершено · '+event.actor:event.actor?'Повтор запустил '+event.actor:'Требует внимания')+' ';
+    if(!event.actor){const retry=document.createElement('button');retry.textContent='Повторить обработку';
+      retry.onclick=async()=>{retry.disabled=true;try{await api('event-failures/'+event.id+'/retry',{});await loadFailures()}finally{retry.disabled=false}};
+      row.append(retry)}
+    $('failures').append(row);
+  }
+}
+$('failurelist').onclick=loadFailures;
+
+window.onunhandledrejection=e=>{$('result').textContent=e.reason.message};load().then(loadFailures);
+</script></html>

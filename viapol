@@ -1,0 +1,95 @@
+#!/bin/sh
+set -eu
+
+cd "$(dirname "$0")"
+root=$PWD
+state=${VIAPOL_RUN_DIRECTORY:-"$root/.viapol-run"}
+umask 077
+
+if [ "${1:-}" != up ] || [ "$#" -ne 1 ]; then
+    echo "Usage: ./viapol up" >&2
+    exit 2
+fi
+
+command -v uv >/dev/null
+command -v docker >/dev/null
+command -v curl >/dev/null
+command -v pg_dump >/dev/null
+command -v pg_restore >/dev/null
+docker compose version >/dev/null
+mkdir -p "$state"
+exec 9>"$state/up.lock"
+flock 9
+
+launch() {
+    name=$1
+    folder=$2
+    pidfile="$state/$name.pid"
+    if [ -s "$pidfile" ] && kill -0 "$(cat "$pidfile")" 2>/dev/null; then
+        return
+    fi
+    (
+        cd "$root/services/$folder"
+        exec ./run
+    ) 9>&- >>"$state/$name.log" 2>&1 &
+    echo "$!" >"$pidfile"
+}
+
+check_process() {
+    name=$1
+    if ! kill -0 "$(cat "$state/$name.pid")" 2>/dev/null; then
+        echo "$name did not start. See $state/$name.log." >&2
+        return 1
+    fi
+}
+
+export AIRFLOW_DB_HOST=${AIRFLOW_DB_HOST:-host.docker.internal}
+# Docker containers reach host services via the host gateway in this local profile.
+export AIRFLOW_DB_BIND=${AIRFLOW_DB_BIND:-0.0.0.0}
+export VIAPOL_API_BIND=${VIAPOL_API_BIND:-0.0.0.0}
+export VIAPOL_MINIO_BIND=${VIAPOL_MINIO_BIND:-0.0.0.0}
+
+echo 'Starting PostgreSQL and MinIO'
+services/database/run
+services/airflow/metadata-db/run
+services/minio/run
+
+(
+    cd services/api
+    if [ -f .env ]; then set -a; . ./.env; set +a; fi
+    uv sync --locked --extra nlp
+    uv run --locked --extra nlp python -m viapol.cli init
+)
+
+launch api api
+api_ready_url=${VIAPOL_API_HEALTH_URL:-http://127.0.0.1:8100/health}
+remaining=${VIAPOL_STARTUP_ATTEMPTS:-60}
+until curl -fsS --max-time 2 "$api_ready_url" >/dev/null 2>&1; do
+    check_process api
+    remaining=$((remaining - 1))
+    if [ "$remaining" -le 0 ]; then
+        echo "API readiness timed out. See $state/api.log." >&2
+        exit 1
+    fi
+    sleep 1
+done
+
+services/airflow/run
+launch public-bot public_bot
+launch staff-bot staff_bot
+launch pwa pwa
+launch widget widget
+for name in public-bot staff-bot pwa widget; do check_process "$name"; done
+for url in "${VIAPOL_PWA_HEALTH_URL:-http://127.0.0.1:8101/runtime.json}"            "${VIAPOL_WIDGET_HEALTH_URL:-http://127.0.0.1:8102/runtime.json}"; do
+    remaining=${VIAPOL_STARTUP_ATTEMPTS:-60}
+    until curl -fsS --max-time 2 "$url" >/dev/null 2>&1; do
+        remaining=$((remaining - 1))
+        if [ "$remaining" -le 0 ]; then
+            echo "Web endpoint is not ready: $url. See $state." >&2
+            exit 1
+        fi
+        sleep 1
+    done
+done
+for name in public-bot staff-bot; do check_process "$name"; done
+echo "API is ready. Component logs: $state"

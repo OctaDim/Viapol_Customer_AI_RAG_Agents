@@ -1,0 +1,15 @@
+[backup.application]
+enabled = true
+endpoint = "http://127.0.0.1:9000"
+bucket = "viapol-postgres"
+installation = "viapol"
+retention_days = 30
+interval_minutes = 1440
+
+[backup.metadata]
+enabled = true
+endpoint = "http://host.docker.internal:9000"
+bucket = "airflow-postgres"
+installation = "viapol"
+retention_days = 30
+interval_minutes = 1440

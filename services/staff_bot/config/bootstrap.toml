@@ -1,0 +1,6 @@
+[bootstrap]
+api_url = "http://127.0.0.1:8100"
+service_token_env = "VIAPOL_STAFF_SERVICE_TOKEN"
+bot_token_env = "VIAPOL_STAFF_BOT_TOKEN"
+request_timeout_seconds = 30.0
+retry_seconds = 2.0

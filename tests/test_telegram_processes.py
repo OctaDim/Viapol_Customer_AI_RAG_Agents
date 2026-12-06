@@ -1,0 +1,297 @@
+"""Exercise the real API and both bot entry points against loopback test providers."""
+import json
+import os
+import shutil
+import socket
+import subprocess
+import sys
+import time
+from contextlib import ExitStack, closing, contextmanager
+from datetime import date, datetime, timedelta
+from zoneinfo import ZoneInfo
+from email import policy
+from email.parser import BytesParser
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from threading import Condition, Thread
+from urllib.parse import parse_qs
+from uuid import uuid4
+
+import httpx
+import psycopg
+import pytest
+from psycopg import sql
+
+
+ROOT = Path(__file__).resolve().parents[1]
+TOKENS = {"public": "100000:A-test-token", "staff": "200000:B-test-token"}
+
+
+class Providers:
+    def __init__(self):
+        self.changed = Condition()
+        self.updates = {role: [] for role in TOKENS}
+        self.sent = []
+        self.offsets = {}
+        self.day = (date.today() + timedelta(days=12)).isoformat()
+        self.model_calls = []
+
+    def push(self, role, chat, text=None, topic=None, callback=None):
+        with self.changed:
+            seq = len(self.updates[role]) + 1
+            author = dict(id=chat, first_name="Tester", is_bot=False,
+                          language_code="en" if chat == 102 else "ru")
+            msg = {"message_id": seq, "from": author, "chat": {"id": chat, "type": "private"},
+                   "date": int(time.time())}
+            if topic:
+                msg["message_thread_id"] = topic
+            if callback:
+                content = {"callback_query": {"id": str(seq), "from": author, "message": msg,
+                                               "data": callback, "chat_instance": "integration"}}
+            else:
+                content = {"message": dict(msg, text=text)}
+            self.updates[role].append(dict(content, update_id=seq))
+            self.changed.notify_all()
+
+    def telegram(self, role, method, args):
+        with self.changed:
+            if method == "getUpdates":
+                offset = int(args.get("offset", 0))
+                self.offsets[role] = max(offset, self.offsets.get(role, 0))
+                queue = self.updates[role]
+                self.changed.wait_for(lambda: queue and queue[-1]["update_id"] >= offset, timeout=0.25)
+                return [item for item in queue if item["update_id"] >= offset]
+            entry = dict(args)
+            for key in ("chat_id", "message_thread_id"):
+                if key in entry:
+                    entry[key] = int(entry[key])
+            if isinstance(entry.get("reply_markup"), str):
+                entry["reply_markup"] = json.loads(entry["reply_markup"])
+            message_id = len(self.sent) + 1
+            self.sent.append((role, method, entry))
+            self.changed.notify_all()
+            if method == "createForumTopic":
+                return dict(message_thread_id=message_id, name=args["name"], icon_color=7322096)
+            if method == "sendMessage":
+                return dict(message_id=message_id, date=int(time.time()),
+                            chat={"id": entry["chat_id"], "type": "private"}, text=args["text"])
+            if method == "getMe":
+                return dict(id=1234, first_name="Test bot", is_bot=True, username="viapol_test_bot")
+            return True
+
+    def wait_for(self, role, chat, predicate, count=1):
+        def matches():
+            return [args for sender, method, args in self.sent
+                    if sender == role and method == "sendMessage" and args["chat_id"] == chat and predicate(args)]
+        with self.changed:
+            assert self.changed.wait_for(lambda: len(matches()) >= count, timeout=20), (
+                role, chat, [(sender, method, msg) for sender, method, msg in self.sent])
+            return matches()
+
+    def schedule(self):
+        rows = []
+        for idx, route in enumerate(["Несвиж"] * 3 + ["Мир"] * 3):
+            rows.append(f'<tr class="tourTrbelassmb"><td><a id="VApublish_ahref_t{idx}" '
+                        f'href="https://viapol.by/t{idx}">{route} {idx}</a>'
+                        f'<div id="VApublish_pldc_{self.day}">5</div>'
+                        f'<td class=tourTdbelassmb5>{route}<td class=tourTdbelassmb6>180<tr>')
+        return "".join(rows).encode()
+
+
+@contextmanager
+def test_providers(state):
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def reply(self, content, content_type):
+            self.send_response(200)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Content-Length", str(len(content)))
+            self.end_headers()
+            try:
+                self.wfile.write(content)
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+
+        def do_GET(self):
+            self.reply(state.schedule(), "text/html; charset=utf-8")
+
+        def do_POST(self):
+            body = self.rfile.read(int(self.headers.get("Content-Length", 0)))
+            media = self.headers.get("Content-Type", "")
+            if media.startswith("application/json"):
+                fields = json.loads(body)
+            elif media.startswith("multipart/"):
+                mime = BytesParser(policy=policy.default).parsebytes(
+                    f"Content-Type: {media}\r\n\r\n".encode() + body)
+                fields = {part.get_param("name", header="content-disposition"): part.get_payload(decode=True).decode(part.get_content_charset() or "utf-8")
+                          for part in mime.iter_parts()}
+            else:
+                fields = {k: v[-1] for k, v in parse_qs(body.decode()).items()}
+            if self.path.endswith("/chat/completions"):
+                state.model_calls.append(fields["model"])
+                result = "SAFE" if fields["model"] == "controller" else "How many people / Сколько человек?"
+                response = {"id": "test", "object": "chat.completion", "created": 0, "model": fields["model"],
+                            "choices": [{"index": 0, "finish_reason": "stop",
+                                         "message": {"role": "assistant", "content": result}}]}
+            else:
+                token, method = self.path.strip("/").split("/")
+                role = next(name for name, value in TOKENS.items() if "bot" + value == token)
+                response = {"ok": True, "result": state.telegram(role, method, fields)}
+            self.reply(json.dumps(response).encode(), "application/json")
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
+        thread = Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            yield f"http://127.0.0.1:{server.server_port}"
+        finally:
+            server.shutdown()
+            thread.join()
+
+
+test_providers.__test__ = False
+
+
+def free_port():
+    with closing(socket.socket()) as sock:
+        sock.bind(("127.0.0.1", 0))
+        return sock.getsockname()[1]
+
+
+def start_process(stack, cmd, cwd, env):
+    process = subprocess.Popen(cmd, cwd=cwd, env=env)
+    def stop():
+        if process.poll() is None:
+            process.terminate()
+            try:
+                process.wait(timeout=8)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait()
+    stack.callback(stop)
+    return stop
+
+
+def test_two_isolated_bots_keep_the_original_chats_after_restart(tmp_path):
+    dsn = os.getenv("VIAPOL_TEST_DATABASE_URL")
+    if not dsn:
+        pytest.skip("Requires an isolated VIAPOL_TEST_DATABASE_URL")
+    schema = "process_" + uuid4().hex
+    state = Providers()
+    with psycopg.connect(dsn, autocommit=True) as pg, ExitStack() as stack:
+        pg.execute(sql.SQL("CREATE SCHEMA {}").format(sql.Identifier(schema)))
+        stack.callback(pg.execute, sql.SQL("DROP SCHEMA {} CASCADE").format(sql.Identifier(schema)))
+        endpoint = stack.enter_context(test_providers(state))
+        folders = {}
+        for name in ("api", "public_bot", "staff_bot"):
+            folders[name] = shutil.copytree(ROOT / "services" / name, tmp_path / name,
+                ignore=shutil.ignore_patterns(".venv", "__pycache__", "*.local.toml", "local", ".env"))
+        local = folders["api"] / "config/local"
+        local.mkdir(exist_ok=True)
+        office_date = datetime.now(ZoneInfo("Europe/Minsk")).date().isoformat()
+        (local / "test.toml").write_text(f'''
+[staff]
+telegram_ids = [700]
+[source]
+excursions = "{endpoint}/schedule"
+tours = "{endpoint}/schedule"
+seasonal = "{endpoint}/schedule"
+[work_calendar.exceptions."{office_date}"]
+hours = ["00:00-23:59"]
+[transport]
+assignment_wait_seconds = 1
+lease_seconds = 8
+request_timeout_seconds = 5
+delivery_concurrency = 2
+telegram_url = "{endpoint}"
+poll_seconds = 1
+retry_seconds = 0.1
+idle_poll_seconds = 0.05
+[models.primary]
+url = "{endpoint}/v1"
+name = "primary"
+[models.controller]
+name = "controller"
+''')
+        api_base = f"http://127.0.0.1:{free_port()}"
+        clean = {k:v for k,v in os.environ.items() if not k.startswith(
+            ("VIAPOL_", "OPENAI_", "LANGSMITH_", "LANGCHAIN_", "PYTHONPATH"))}
+        api_env = dict(clean, VIAPOL_DATABASE_URL=dsn, PGOPTIONS=f"-c search_path={schema}",
+                       VIAPOL_LLM_PRIMARY_KEY="test-provider", VIAPOL_AIRFLOW_SERVICE_TOKEN="test-airflow",
+                       VIAPOL_PUBLIC_SERVICE_TOKEN="test-public", VIAPOL_STAFF_SERVICE_TOKEN="test-staff")
+        api_python = os.getenv("VIAPOL_TEST_API_PYTHON") or str(ROOT / "services/api/.venv/bin/python")
+        if not Path(api_python).is_file():
+            api_python = sys.executable
+        def launch_api():
+            stop = start_process(stack, [api_python, "-m", "uvicorn", "viapol.app:app", "--port",
+                    api_base.rsplit(":",1)[1], "--log-level", "warning"], folders["api"], api_env)
+            with httpx.Client(timeout=1, trust_env=False) as client:
+                for _ in range(200):
+                    try:
+                        if client.get(api_base+"/health").is_success:
+                            return stop
+                    except httpx.TransportError:
+                        pass
+                    time.sleep(0.1)
+            pytest.fail("Isolated API did not become ready")
+        api_stop = launch_api()
+        def launch_bot(role):
+            interpreter = os.getenv("VIAPOL_TEST_BOT_PYTHON") or str(ROOT / "services" / (role+"_bot") / ".venv/bin/python")
+            env = dict(clean, VIAPOL_API_URL=api_base)
+            env[f"VIAPOL_{role.upper()}_SERVICE_TOKEN"] = "test-"+role
+            env[f"VIAPOL_{role.upper()}_BOT_TOKEN"] = TOKENS[role]
+            return start_process(stack, [interpreter, "main.py"], folders[role+"_bot"], env)
+        public_stop = launch_bot("public")
+        staff_stop = launch_bot("staff")
+        with httpx.Client(timeout=10, trust_env=False) as client:
+            client.post(api_base + "/internal/jobs/health-check", headers={
+                "Authorization": "Bearer test-airflow", "Idempotency-Key": "first-shift"
+            }).raise_for_status()
+        checkin = state.wait_for("staff", 700, lambda msg: "reply_markup" in msg)[0]
+        callback = checkin["reply_markup"]["inline_keyboard"][0][0]["callback_data"]
+        state.push("staff", 700, callback=callback)
+        state.wait_for("staff", 700, lambda msg: "принимаете" in msg["text"])
+        for chat, question in [(101,"Подберите поездку"), (102,"Help me choose a tour")]:
+            state.push("public", chat, question)
+            state.wait_for("public", chat, lambda msg: bool(msg["text"]))
+        for chat, request in [(101,"Несвиж, нас 4"), (102,"Mir, 2 adults")]:
+            state.push("public", chat, request+" "+state.day)
+        topics = {}
+        for chat, route in [(101, "Несвиж"), (102, "Мир")]:
+            cards = state.wait_for("public", chat, lambda msg: "reply_markup" in msg and route in msg["text"], 3)
+            state.push("public", chat, callback=cards[0]["reply_markup"]["inline_keyboard"][0][0]["callback_data"])
+            summary = state.wait_for("staff", 700, lambda msg: route in msg["text"] and
+                    msg["text"].startswith(("Просьба", "Request")))[0]
+            topics[chat] = summary["message_thread_id"]
+        assert topics[101] != topics[102]
+        staff_stop()
+        api_stop()
+        folders["staff_bot"] = folders["staff_bot"].rename(tmp_path / "relocated-staff")
+        api_base = f"http://127.0.0.1:{free_port()}"
+        launch_api()
+        # The public process is also relocated so it reads the new endpoint.
+        public_stop()
+        folders["public_bot"] = folders["public_bot"].rename(tmp_path / "relocated-public")
+        launch_bot("public")
+        launch_bot("staff")
+        for chat, answer in [(101,"Сколько лет ребёнку?"), (102,"Meeting point?")]:
+            state.push("staff", 700, answer, topic=topics[chat])
+        for chat, answer in [(102,"Meeting point?"), (101,"Сколько лет ребёнку?")]:
+            received = state.wait_for("public", chat, lambda msg: answer in msg["text"])
+            assert len(received) == 1
+        for chat, answer in [(101,"Семь лет"), (102,"At the station?")]:
+            state.push("public", chat, answer)
+            try:
+                received = state.wait_for("staff", 700, lambda msg: msg["text"] == answer)
+            except AssertionError:
+                with pg.cursor() as cur:
+                    cur.execute(sql.SQL("SET search_path TO {}").format(sql.Identifier(schema)))
+                    print("INPUT", cur.execute("SELECT bot,seq,case_id,done,failed,attempts FROM inbox ORDER BY created_at").fetchall())
+                    print("CASES", cur.execute("SELECT id,mode,owner FROM cases").fetchall())
+                    print("OUTPUT", cur.execute("SELECT id,bot,target,case_id,status,method,send_started,failure_outcome FROM outbox ORDER BY id").fetchall())
+                    print("TG", [(b,m,a.get("message_thread_id"),a.get("text","")[:100]) for b,m,a in state.sent])
+                raise
+            assert [msg["message_thread_id"] for msg in received] == [topics[chat]]
+        assert all(state.offsets.get(role,0) > 0 for role in TOKENS)

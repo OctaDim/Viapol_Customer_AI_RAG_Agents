@@ -1,0 +1,52 @@
+name: viapol-airflow
+x-airflow: &base
+  image: ${VIAPOL_AIRFLOW_IMAGE:-viapol-airflow:3.1.3-backup}
+  build:
+    context: .
+    dockerfile: backup/Dockerfile.airflow
+  environment: &env
+    AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg2://airflow:${AIRFLOW_DB_PASSWORD:?Set AIRFLOW_DB_PASSWORD}@${AIRFLOW_DB_HOST:-host.docker.internal}:${AIRFLOW_DB_PORT:-5433}/airflow
+    AIRFLOW__CORE__EXECUTOR: LocalExecutor
+    AIRFLOW__CORE__LOAD_EXAMPLES: "false"
+    AIRFLOW__CORE__DAGS_ARE_PAUSED_AT_CREATION: "false"
+    AIRFLOW__CORE__EXECUTION_API_SERVER_URL: http://api:8080/execution/
+    AIRFLOW__CORE__SIMPLE_AUTH_MANAGER_USERS: viapol:admin
+    AIRFLOW__CORE__SIMPLE_AUTH_MANAGER_PASSWORDS_FILE: /opt/airflow/state/passwords.json
+    AIRFLOW__API_AUTH__JWT_SECRET: ${AIRFLOW_JWT_SECRET:?Set AIRFLOW_JWT_SECRET}
+    AIRFLOW__CORE__FERNET_KEY: ${AIRFLOW_FERNET_KEY:?Set AIRFLOW_FERNET_KEY}
+    AIRFLOW__CORE__PARALLELISM: 4
+    VIAPOL_API_URL: ${VIAPOL_API_URL:?Set VIAPOL_API_URL}
+    AIRFLOW_BACKUP_DATABASE_URL: ${AIRFLOW_BACKUP_DATABASE_URL:-}
+    AIRFLOW_BACKUP_ACCESS_KEY: ${AIRFLOW_BACKUP_ACCESS_KEY:-}
+    AIRFLOW_BACKUP_SECRET_KEY: ${AIRFLOW_BACKUP_SECRET_KEY:-}
+    AIRFLOW_BACKUP_ENCRYPTION_KEY: ${AIRFLOW_BACKUP_ENCRYPTION_KEY:-}
+    VIAPOL_AIRFLOW_SERVICE_TOKEN: ${VIAPOL_AIRFLOW_SERVICE_TOKEN:?Set VIAPOL_AIRFLOW_SERVICE_TOKEN}
+  extra_hosts: ["host.docker.internal:host-gateway"]
+  volumes:
+    - ./dags:/opt/airflow/dags:ro
+    - state:/opt/airflow/state
+    - logs:/opt/airflow/logs
+  depends_on:
+    init:
+      condition: service_completed_successfully
+services:
+  init:
+    <<: *base
+    environment:
+      <<: *env
+      VIAPOL_AIRFLOW_PASSWORD: ${VIAPOL_AIRFLOW_PASSWORD:?Set VIAPOL_AIRFLOW_PASSWORD}
+    command: ["bash","-c","python /opt/airflow/dags/bootstrap_auth.py && airflow db migrate"]
+    depends_on: {}
+  api:
+    <<: *base
+    command: api-server
+    ports: ["${AIRFLOW_BIND:-127.0.0.1}:${AIRFLOW_PORT:-8080}:8080"]
+  parser:
+    <<: *base
+    command: dag-processor
+  scheduler:
+    <<: *base
+    command: scheduler
+volumes:
+  logs:
+  state:

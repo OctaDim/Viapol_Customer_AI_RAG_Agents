@@ -1,0 +1,20 @@
+# Начальные параметры приёма событий. Адрес нужен при включении webhook.
+[telegram_ingress]
+# От первой подтверждённой ошибки текущего сбоя у конкретного бота.
+webhook_failure_timeout_minutes = 5
+# Интервал плановых вызовов API для восстановления незавершённой обработки.
+recovery_interval_minutes = 1
+# Лимит одного цикла обработки, включая первую попытку при ручном перезапуске.
+max_processing_attempts = 10
+
+# Право исполнить шаг и период его продления, в секундах.
+attempt_lease_seconds = 90
+attempt_heartbeat_seconds = 20
+
+[telegram_ingress.tourist]
+mode = "long_polling"
+webhook_url = ""
+
+[telegram_ingress.staff]
+mode = "long_polling"
+webhook_url = ""

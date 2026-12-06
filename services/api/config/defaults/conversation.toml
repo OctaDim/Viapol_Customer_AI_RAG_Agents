@@ -7,3 +7,5 @@ history_retention_days = 180
 admin_history_retention_days = 365
 # От первого нажатия «Отправить» до истечения срока автоматической отправки.
 pending_message_ttl_hours = 24
+# От последней правки локального черновика туристом в виджете или PWA.
+draft_ttl_hours = 24

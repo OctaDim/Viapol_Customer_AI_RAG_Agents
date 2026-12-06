@@ -1,0 +1,22 @@
+# Подключение дополнительного источника фактов. Адрес задаётся на сервере API.
+[knowledge_base]
+enabled = false
+api_url = ""
+# Основной формат результата поиска: фрагменты документов с указанием источника.
+response_format = "document_fragments"
+# Сколько последовательных быстрых успешных запросов подтверждают восстановление.
+recovery_success_count = 2
+# Интервал контрольных поисков при открытом предупреждении, в минутах.
+recovery_probe_interval_minutes = 1
+# Заполняются для конкретной базы знаний. Запрос проходит обычный путь поиска.
+recovery_probe_query = ""
+# Устойчивый идентификатор документа в источниках поисковой выдачи.
+recovery_probe_document_id = ""
+# Имена полей прикладного контракта поиска. Адрес указывает на конкретный поисковый эндпойнт.
+[knowledge_base.contract]
+results = "fragments"
+document_id = "document_id"
+title = "title"
+text = "text"
+route = "route"
+departure = "departure_date"

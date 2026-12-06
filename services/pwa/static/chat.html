@@ -1,0 +1,6 @@
+<!DOCTYPE html><html lang="ru"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="theme-color" content="#173c34"><link rel="manifest" href="/manifest.webmanifest"><link rel="stylesheet" href="/style.css"><title>Подбор поездки · Виаполь</title></head><body>
+<header><strong>ВИАПОЛЬ</strong><select id="lang" aria-label="Язык / Language"><option value="ru">Русский</option><option value="en">English</option></select></header>
+<main><h1 id="title">Куда поедем?</h1><p id="intro">Подберём экскурсию или тур по Беларуси.</p><section id="history" aria-live="polite"></section><section id="options"></section></main>
+<footer><div class="controls"><button id="manual">По параметрам</button><button id="call">Связаться с сотрудником</button></div>
+<form id="params" hidden><input id="day" type="date" required><input id="size" type="number" min="1" required placeholder="Участники" aria-label="Group size"><button id="search">Найти</button></form>
+<form id="compose"><textarea rows="2" required id="text" aria-label="Ваше сообщение"></textarea><button id="send">Отправить</button></form><output id="status" aria-live="polite"></output></footer><script type="module" src="/app.js"></script></body></html>

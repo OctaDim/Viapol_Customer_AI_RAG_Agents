@@ -1,0 +1,400 @@
+"""Exercise case-scoped input, topic ordering and restart on an isolated PostgreSQL."""
+import os
+from concurrent.futures import ThreadPoolExecutor
+from threading import Event
+from unittest.mock import patch
+from uuid import uuid4
+
+import pytest
+from fastapi.testclient import TestClient
+
+from services.api.viapol import store
+from services.api.viapol.app import app
+
+
+@pytest.fixture
+def client(monkeypatch):
+    dsn = os.environ.get("VIAPOL_TEST_DATABASE_URL")
+    if not dsn:
+        pytest.skip("Provide an isolated VIAPOL_TEST_DATABASE_URL")
+    monkeypatch.setenv("VIAPOL_DATABASE_URL", dsn)
+    monkeypatch.setenv("VIAPOL_PUBLIC_SERVICE_TOKEN", "test-public")
+    monkeypatch.setenv("VIAPOL_STAFF_SERVICE_TOKEN", "test-staff")
+    schema = "test_" + uuid4().hex
+    with store.connect() as db:
+        db.execute("CREATE SCHEMA " + schema)
+    with monkeypatch.context() as local:
+        local.setenv("PGOPTIONS", "-c search_path=" + schema)
+        class BotClient(TestClient):
+            def post(self, url, **kwargs):
+                role = url.split("/")[3]
+                return super().post(url, headers={"Authorization": "Bearer test-" + role}, **kwargs)
+        with BotClient(app) as api:
+            yield api
+    with store.connect() as db:
+        db.execute("DROP SCHEMA " + schema + " CASCADE")
+
+
+def update(seq, chat, text):
+    return {"update_id": seq, "message": {"chat": {"type": "private", "id": chat},
+            "from": {"id": chat}, "text": text}}
+
+
+def test_slow_search_does_not_delay_second_case(client):
+    started, proceed, finished = Event(), Event(), Event()
+
+    def search(db, cfg):
+        started.set()
+        assert proceed.wait(6)
+        return []
+
+    with patch("services.api.viapol.catalog.refresh", search), ThreadPoolExecutor(2) as pool:
+        first = pool.submit(client.post, "/internal/telegram/public/updates",
+                            json=update(1, 101, "Несвиж, нас 4, 2032-01-01"))
+        try:
+            assert started.wait(3), "API did not start the accepted search"
+            second = pool.submit(client.post, "/internal/telegram/public/updates",
+                                 json=update(2, 102, "Help me choose a tour"))
+            second.add_done_callback(lambda _: finished.set())
+            assert finished.wait(2), "The second case waited for the first"
+            assert second.result().status_code == 200
+            with store.connect() as db:
+                assert db.execute("SELECT done FROM inbox WHERE seq='2'").fetchone()["done"]
+        finally:
+            proceed.set()
+        assert first.result().status_code == 200
+
+
+def test_one_leased_topic_does_not_block_other_topic(client):
+    with store.connect() as db:
+        for chat in [101, 102]:
+            case = store.channel_case(db, "telegram", str(chat), "ru")["id"]
+            db.execute("INSERT INTO outbox(bot,target,method,args,case_id) VALUES ('staff',700,'createForumTopic','{}',%s)", (case,))
+    first = client.post("/internal/telegram/staff/next").json()
+    second = client.post("/internal/telegram/staff/next").json()
+    assert second.get("id") and second["id"] != first["id"]
+
+
+def test_restart_keeps_unprocessed_event_and_lease_fences_old_attempt(client):
+    from services.api.viapol import ingress
+    with store.connect() as db:
+        ingress.accept(db, "public", update(12, 101, "Привет"))
+    first = ingress.claim("public")
+    assert first
+    with store.connect() as db:
+        db.execute("UPDATE inbox SET attempt_until=now()-interval '1 second' WHERE seq='12'")
+    second = ingress.claim("public")
+    assert second and second["attempt_id"] != first["attempt_id"]
+    assert not ingress.execute(first)
+    assert ingress.execute(second)
+    with store.connect() as db:
+        assert db.execute("SELECT count(*) AS n FROM messages WHERE author='tourist'").fetchone()["n"] == 1
+        assert db.execute("SELECT done FROM inbox WHERE seq='12'").fetchone()["done"]
+
+
+def test_crashed_last_attempt_exhausts_only_its_stream(client):
+    from services.api.viapol import ingress
+    with store.connect() as db:
+        db.execute("""UPDATE settings SET value=jsonb_set(value,
+                   '{telegram_ingress,max_processing_attempts}', '1'::jsonb)""")
+        ingress.accept(db, "public", update(21, 101, "Подберите поездку"))
+    first = ingress.claim("public")
+    with store.connect() as db:
+        db.execute("UPDATE inbox SET attempt_until=now()-interval '1 second' WHERE seq='21'")
+        ingress.accept(db, "public", update(22, 102, "Help me choose a trip"))
+    next_one = ingress.claim("public")
+    assert next_one["seq"] == "22"
+    assert ingress.execute(next_one)
+    assert not ingress.execute(first)
+    with store.connect() as db:
+        row = db.execute("SELECT attempts,failed FROM inbox WHERE seq='21'").fetchone()
+        assert row == {"attempts": 1, "failed": True}
+
+
+def test_midflight_change_supersedes_old_pick(client):
+    started, proceed = Event(), Event()
+    calls = []
+
+    def search(db, cfg):
+        calls.append(True)
+        if len(calls) == 1:
+            started.set()
+            assert proceed.wait(8)
+        return [dict(key="one",date="2032-01-01",price="180 BYN",seats="4",route="Несвиж",
+                     title="Семейный Несвиж",photo="",url="https://viapol.by/test",cached=False,
+                     checked="2032-01-01")]
+
+    with patch("services.api.viapol.catalog.refresh", search), ThreadPoolExecutor(2) as pool:
+        first = pool.submit(client.post,"/internal/telegram/public/updates",
+                            json=update(31, 101, "Несвиж, нас 4, 2032-01-01"))
+        try:
+            assert started.wait(3)
+            change = client.post("/internal/telegram/public/updates",json=update(32,101,"Нас пятеро"))
+            assert change.status_code == 200
+        finally:
+            proceed.set()
+        assert first.result().status_code == 200
+    with store.connect() as db:
+        case=db.execute("SELECT state FROM cases").fetchone()
+        assert case["state"]["people"] == 5 and case["state"]["options"] == []
+        texts=[r["body"] for r in db.execute("SELECT body FROM messages WHERE author='ai' ORDER BY id")]
+        assert any("вас 5" in body for body in texts)
+        assert not any("Семейный Несвиж" in body for body in texts)
+
+
+def test_only_current_healthcheck_can_set_available(client):
+    from services.api.viapol import jobs
+    from datetime import datetime,timedelta
+    from zoneinfo import ZoneInfo
+    from psycopg.types.json import Jsonb
+    with store.connect() as db:
+        cfg=store.config(db)
+        now=datetime.now(ZoneInfo(cfg["work_calendar"]["timezone"]))
+        cfg["staff"]["telegram_ids"]=[700,701]
+        cfg["work_calendar"]["exceptions"][now.date().isoformat()]={"hours":["00:00-23:59"]}
+        db.execute("UPDATE settings SET value=%s",(Jsonb(cfg),)); store.sync_staff(db,cfg)
+        jobs.run(db,"health-check")
+        cmd=db.execute("SELECT args FROM outbox WHERE target=700").fetchone()["args"]
+        callback=cmd["reply_markup"]["inline_keyboard"][0][0]["callback_data"]
+    def act(seq,who,text,callback_button=False):
+        m=update(seq,who,text)
+        if callback_button:
+            msg=m.pop("message")
+            m["callback_query"]={"message":msg,"from":msg["from"],"data":text,"id":str(seq)}
+        assert client.post("/internal/telegram/staff/updates",json=m).status_code==200
+    act(101,700,"/ready")
+    act(102,701,callback,True)
+    with store.connect() as db:
+        assert not any(r["available"] for r in db.execute("SELECT available FROM staff"))
+    act(103,700,callback,True)
+    act(104,700,"/break")
+    act(105,700,callback,True)
+    with store.connect() as db:
+        assert db.execute("SELECT available FROM staff WHERE chat=700").fetchone()["available"] is False
+    act(106,700,"/resume")
+    with store.connect() as db:
+        row=db.execute("SELECT available,checked FROM staff WHERE chat=700").fetchone()
+        assert row=={"available":True,"checked":now.date()}
+
+
+def test_manual_restart_from_two_interfaces_replays_once(client):
+    from services.api.viapol import ingress
+    with store.connect() as db:
+        db.execute("""INSERT INTO accounts(login,password,role,telegram_chat)
+                   VALUES('anna',%s,'admin',700),('ivan',%s,'super',701)""",
+                   (store.password_hash('test'),store.password_hash('test')))
+        db.execute("UPDATE settings SET value=jsonb_set(value,'{telegram_ingress,max_processing_attempts}','1')")
+        ingress.accept(db,"public",update(90,201,"Подберите поездку"))
+    ingress.fail(ingress.claim("public"))
+    with store.connect() as db:
+        failure=db.execute("SELECT id FROM failures").fetchone()['id']
+        commands=db.execute("SELECT id,target FROM outbox WHERE bot='staff' AND method='sendMessage' ORDER BY target").fetchall()
+        assert [c['target'] for c in commands] == [700,701]
+    for c in commands:
+        claim=client.post('/internal/telegram/staff/next').json()
+        client.post(f"/internal/telegram/staff/{claim['id']}/ack",json={"lease":claim["lease"],"message_id":c['target']+10}).raise_for_status()
+    query={"update_id":91,"callback_query":{"id":"91","data":f"/retry {failure}","from":{"id":700},
+          "message":{"message_id":710,"chat":{"id":700,"type":"private"}}}}
+    with ThreadPoolExecutor(2) as callers:
+        bot=callers.submit(client.post,'/internal/telegram/staff/updates',json=query)
+        panel=callers.submit(client.post,f'/admin/event-failures/{failure}/retry',auth=('ivan','test'))
+        assert bot.result().is_success and panel.result().is_success
+    with store.connect() as db:
+        assert db.execute("SELECT attempts,done FROM inbox WHERE bot='public' AND seq='90'").fetchone()=={'attempts':1,'done':True}
+        row=db.execute('SELECT actor,completed FROM failures WHERE id=%s',(failure,)).fetchone()
+        assert row['actor'] in ('anna','ivan') and row['completed']
+        edits=db.execute("SELECT target,args FROM outbox WHERE method='editMessageText' ORDER BY id").fetchall()
+        assert len(edits)==4
+        for e in edits:
+            assert e['args']['message_id']==e['target']+10 and row['actor'] in e['args']['text']
+
+
+def test_previous_owner_grace_reassigns_without_resetting_deadline(client):
+    from datetime import datetime, timedelta
+    from zoneinfo import ZoneInfo
+    from services.api.viapol import availability
+    with store.connect() as db:
+        cfg=store.config(db)
+        zone=ZoneInfo(cfg["work_calendar"]["timezone"])
+        today=datetime.now(zone).replace(hour=9,minute=0,second=0,microsecond=0)
+        cfg["staff"]["telegram_ids"]=[700,701]
+        cfg["work_calendar"]["exceptions"][today.date().isoformat()]={"hours":["09:00-17:00"]}
+        cfg["work_calendar"]["previous_owner_check_grace_minutes"]=15
+        store.sync_staff(db,cfg)
+        db.execute("UPDATE staff SET checked=%s,check_date=%s,available=true WHERE chat=701",(today.date(),today.date()))
+        case=store.channel_case(db,"telegram","201","ru")
+        db.execute("UPDATE cases SET mode='human',owner=700 WHERE id=%s",(case['id'],))
+        db.execute("UPDATE cases SET assigned_at=%s WHERE id=%s",(today-timedelta(days=1),case['id']))
+        deadline=today+timedelta(hours=2)
+        db.execute("INSERT INTO transfers(id,case_id,requested,due_at,revision) VALUES(%s,%s,'Звонок',%s,1)",
+                   (uuid4(),case['id'],deadline))
+        availability.health_check(db,cfg,now=today+timedelta(minutes=14))
+        assert db.execute("SELECT owner FROM cases WHERE id=%s",(case['id'],)).fetchone()['owner']==700
+        availability.health_check(db,cfg,now=today+timedelta(minutes=15))
+        availability.health_check(db,cfg,now=today+timedelta(minutes=16))
+        assert db.execute("SELECT owner,mode FROM cases WHERE id=%s",(case['id'],)).fetchone()=={"owner":None,"mode":"waiting"}
+        transfers=db.execute("SELECT due_at FROM transfers WHERE case_id=%s",(case['id'],)).fetchall()
+        assert len(transfers)==2 and all(transfer["due_at"]==deadline for transfer in transfers)
+        assert db.execute("SELECT count(*) AS n FROM transfer_recipients WHERE chat=701").fetchone()["n"]==1
+
+
+
+def test_unmapped_staff_topic_enters_recovery_without_public_reply(client):
+    from psycopg.types.json import Jsonb
+    from services.api.viapol import ingress
+    with store.connect() as db:
+        cfg=store.config(db)
+        cfg['staff']['telegram_ids']=[700]
+        cfg['telegram_ingress']['max_processing_attempts']=1
+        db.execute("UPDATE settings SET value=%s",(Jsonb(cfg),))
+        store.sync_staff(db,cfg)
+        event=update(912,700,'Цена за ребёнка?')
+        event['message']['message_thread_id']=25
+        ingress.accept(db,'staff',event)
+    result=ingress.process_one('staff')
+    assert result['retry']
+    with store.connect() as db:
+        assert db.execute("SELECT failed FROM inbox WHERE bot='staff' AND seq='912'").fetchone()['failed']
+        assert db.execute("SELECT count(*) AS n FROM outbox WHERE bot='public'").fetchone()['n']==0
+
+def test_existing_prototype_migrates_in_place_with_pending_topic(client,monkeypatch):
+    """Exercise the production adoption path, including a pre-Alembic unfinished event."""
+    from psycopg.types.json import Jsonb
+    from services.api.viapol import ingress
+    schema='legacy_'+uuid4().hex
+    with store.connect() as db:
+        db.execute("CREATE SCHEMA "+schema)
+    try:
+        with monkeypatch.context() as local:
+            local.setenv("PGOPTIONS","-c search_path="+schema)
+            with store.connect() as db:
+                db.execute((store.ROOT/'viapol/schema.sql').read_text())
+                cfg=store.local_defaults()
+                cfg['transport'].pop('assignment_wait_seconds')
+                cfg['telegram_ingress'].pop('attempt_lease_seconds')
+                cfg['telegram_ingress'].pop('attempt_heartbeat_seconds')
+                cfg['staff']['telegram_ids']=[700]
+                db.execute("INSERT INTO settings(value,revision) VALUES(%s,7)",(Jsonb(cfg),))
+                store.sync_staff(db,cfg)
+                case=store.channel_case(db,'telegram','201','ru')
+                db.execute("INSERT INTO topics(staff_id,case_id,thread) VALUES(700,%s,2011)",(case['id'],))
+                db.execute("INSERT INTO inbox(bot,seq,event) VALUES('public','915',%s)",(Jsonb(update(915,201,'Здравствуйте')),))
+            store.setup(); store.setup()
+            claimed=ingress.claim('public')
+            assert claimed['stream_key']=='201' and ingress.execute(claimed)
+            with store.connect() as db:
+                assert db.execute("SELECT count(*) AS n FROM cases").fetchone()['n']==1
+                assert db.execute("SELECT thread FROM topics WHERE case_id=%s",(case['id'],)).fetchone()['thread']==2011
+                assert db.execute("SELECT revision FROM settings").fetchone()['revision']==7
+                assert db.execute("SELECT done FROM inbox WHERE seq='915'").fetchone()['done']
+                assert db.execute("SELECT count(*) AS n FROM messages WHERE author='tourist'").fetchone()['n']==1
+    finally:
+        with store.connect() as db:
+            db.execute("DROP SCHEMA "+schema+" CASCADE")
+
+def test_targeted_wakeup_waits_for_duplicate_event_lock(client):
+    """A concurrent command must not silently consume the only targeted wake-up."""
+    from services.api.viapol import ingress
+    with store.connect() as db:
+        ingress.accept(db,'public',update(916,202,'Здравствуйте'))
+    called=Event()
+    def wake():
+        called.set()
+        return ingress.run_stream('public','202')
+    with ThreadPoolExecutor(1) as pool:
+        with store.connect() as held:
+            held.execute("SELECT seq FROM inbox WHERE bot='public' AND seq='916' FOR UPDATE")
+            running=pool.submit(wake)
+            assert called.wait(3)
+            assert ingress.claim('public') is None
+        running.result(timeout=10)
+    with store.connect() as db:
+        assert db.execute("SELECT done FROM inbox WHERE seq='916'").fetchone()['done']
+
+
+def test_expired_callback_never_blocks_public_text(client):
+    with store.connect() as db:
+        from services.api.viapol.routing import queue
+
+        queue(db, "public", 101, "answerCallbackQuery", {"callback_query_id": "expired"})
+        queue(db, "public", 101, "sendMessage", {"text": "Staff answer"})
+    callback = client.post("/internal/telegram/public/next").json()
+    assert callback["method"] == "answerCallbackQuery"
+    assert client.post(f"/internal/telegram/public/{callback['id']}/begin",
+                       json={"lease": callback["lease"]}).json()["send"]
+    answer = client.post("/internal/telegram/public/next").json()
+    assert answer["args"]["text"] == "Staff answer"
+    assert client.post(f"/internal/telegram/public/{callback['id']}/fail",
+                       json={"lease": callback["lease"], "outcome": "retry"}).json()["recorded"]
+    with store.connect() as db:
+        assert db.execute("SELECT status FROM outbox WHERE id=%s",
+                          (callback["id"],)).fetchone()["status"] == "expired"
+
+
+def test_change_after_handoff_keeps_deadline_and_topic(client):
+    from psycopg.types.json import Jsonb
+    from services.api.viapol.routing import publish_turn
+
+    with store.connect() as db:
+        cfg = store.config(db)
+        store.channel_case(db, "telegram", "111", "ru")
+        case = db.execute("UPDATE cases SET mode='waiting', state=%s RETURNING *",
+                          (Jsonb({"people": 4}),)).fetchone()
+        transfer = uuid4()
+        db.execute("INSERT INTO staff(chat) VALUES (777)")
+        db.execute("INSERT INTO topics(staff_id,case_id,thread) VALUES (777,%s,55)", (case["id"],))
+        db.execute("INSERT INTO transfers(id,case_id,requested,alert_at,due_at,revision) "
+                   "VALUES (%s,%s,'Хочу Несвиж',now(),now()+interval '1 hour',1)",
+                   (transfer,case["id"]))
+        db.execute("INSERT INTO transfer_recipients VALUES (%s,777)", (transfer,))
+        old = db.execute("SELECT due_at FROM transfers").fetchone()["due_at"]
+        publish_turn(db, case, "Нас пятеро, позвоните", cfg, {
+            "profile": {"people": 5}, "reply": "Уточнение принято", "handoff": True})
+        current = db.execute("SELECT id,due_at FROM transfers").fetchall()
+        assert current == [{"id": transfer, "due_at": old}]
+        command = db.execute("SELECT args,case_id FROM outbox WHERE bot='staff'").fetchone()
+        assert "Участники: 5" in command["args"]["text"]
+        assert "позвоните" in command["args"]["text"]
+        assert command["case_id"] == case["id"]
+
+
+def test_delayed_catalog_response_cannot_replace_fresh_snapshot(client, monkeypatch):
+    import httpx
+    from services.api.viapol import catalog
+
+    started, release = Event(), Event()
+    url = "https://viapol.by/fixture"
+    request = httpx.Request("GET", url)
+    cfg = {"source": {"tours": url}, "timeouts": {"viapol_website_seconds": 1}}
+
+    def schedule(seats):
+        html = ('<tr class="tourTrbelassmb"><td><a id="VApublish_ahref_t12" href="/trip.htm">Tour</a>'
+                f'<div id="VApublish_pldc_2032-01-01">{seats}</div>'
+                '<td class=tourTdbelassmb5>Несвиж<td class=tourTdbelassmb6>180<tr>')
+        return httpx.Response(200, text=html, request=request)
+
+    def source(*args, **kwargs):
+        if not started.is_set():
+            started.set()
+            assert release.wait(5)
+            return schedule(5)
+        return schedule(2)
+
+    monkeypatch.setattr(catalog.httpx, "get", source)
+
+    def refresh():
+        with store.connect() as db:
+            db.autocommit = True
+            return catalog.refresh(db, cfg)
+
+    with ThreadPoolExecutor(2) as pool:
+        older = pool.submit(refresh)
+        try:
+            assert started.wait(3)
+            assert refresh()[0]["seats"] == "2"
+        finally:
+            release.set()
+        assert older.result()[0]["seats"] == "5"
+    with store.connect() as db:
+        saved = db.execute("SELECT rows FROM snapshots WHERE source=%s", (url,)).fetchone()["rows"]
+        assert saved[0]["seats"] == "2"

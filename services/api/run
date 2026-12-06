@@ -1,0 +1,10 @@
+#!/bin/sh
+set -eu
+cd "$(dirname "$0")"
+if [ -f .env ]; then
+    set -a
+    . ./.env
+    set +a
+fi
+uv sync --locked --project backup
+exec uv run --locked --extra nlp python -m uvicorn viapol.app:app --host "${VIAPOL_API_BIND:-127.0.0.1}" --port "${VIAPOL_API_PORT:-8100}"

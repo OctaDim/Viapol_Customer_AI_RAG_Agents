@@ -1,0 +1,9 @@
+FROM apache/airflow:3.1.3
+USER root
+# Use the client major version of the supplied PostgreSQL servers for dump/restore.
+RUN apt-get update && apt-get install -y --no-install-recommends postgresql-client-16 && \
+    rm -rf /var/lib/apt/lists/*
+COPY --chown=airflow:0 backup/pyproject.toml backup/uv.lock backup/archive.py backup/backup.toml /opt/airflow/backup/
+USER airflow
+RUN cd /opt/airflow/backup && uv sync --locked --no-dev --no-cache
+ENV PATH="/usr/lib/postgresql/16/bin:${PATH}"

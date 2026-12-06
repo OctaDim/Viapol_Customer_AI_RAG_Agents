@@ -1,0 +1,26 @@
+[project]
+name = "viapol-api"
+version = "0.1.0"
+requires-python = ">=3.12,<3.14"
+dependencies = [
+    "alembic>=1.14,<2",
+    "argon2-cffi>=23.1,<26",
+    "beautifulsoup4>=4.12,<5",
+    "fastapi>=0.115,<1",
+    "httpx>=0.27,<1",
+    "langchain-openai>=1,<2",
+    "langgraph>=1,<2",
+    "presidio-analyzer>=2.2,<3",
+    "psycopg[binary]>=3.2,<4",
+    "python-multipart>=0.0.20,<1",
+    "spacy>=3.8,<4",
+    "sqlalchemy>=2,<3",
+    "tomli-w>=1,<2",
+    "uvicorn>=0.30,<1",
+]
+
+[project.optional-dependencies]
+nlp = [
+    "en-core-web-sm @ https://github.com/explosion/spacy-models/releases/download/en_core_web_sm-3.8.0/en_core_web_sm-3.8.0-py3-none-any.whl",
+    "ru-core-news-sm @ https://github.com/explosion/spacy-models/releases/download/ru_core_news_sm-3.8.0/ru_core_news_sm-3.8.0-py3-none-any.whl",
+]
