@@ -1,4 +1,7 @@
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta, timezone
+
+import pytest
+
 from services.api.viapol import dialogue
 
 START = (date.today() + timedelta(days=10)).isoformat()
@@ -15,6 +18,50 @@ def graph_turn(monkeypatch, catalog, profile, text):
     monkeypatch.setattr(dialogue.catalog, "refresh", lambda db, cfg: catalog)
     return dialogue.build_graph(None).invoke({"text":text,"lang":"ru","cfg":{"itinerary":{"recommended_options":3}},
                                               "profile":profile,"case_id":1042})
+
+
+@pytest.fixture
+def minsk_december_7(monkeypatch):
+    class FrozenDatetime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return cls(2026, 12, 6, 21, 26, tzinfo=timezone.utc).astimezone(tz)
+
+    monkeypatch.setattr(dialogue, "datetime", FrozenDatetime)
+
+
+@pytest.mark.parametrize("text", ["завтра", "8 декабря", "8 декабря 2026 года"])
+def test_date_reply_starts_search_for_existing_group(monkeypatch, minsk_december_7, text):
+    monkeypatch.setattr(dialogue, "consult_model", lambda turn, missing: "Уточните дату поездки.")
+    first = graph_turn(monkeypatch, [], {}, "Хочу на экскурсию 2 человека")
+    assert first["reply"] == "Уточните дату поездки."
+
+    day = "2026-12-08"
+    result = graph_turn(monkeypatch, [row(day), row("2026-12-09")], first["profile"], text)
+    assert result["profile"]["people"] == 2
+    assert result["profile"]["start"] == result["profile"]["end"] == day
+    assert [card["date"] for card in result["cards"]] == [day]
+
+
+def test_complete_request_with_tomorrow_starts_search(monkeypatch, minsk_december_7):
+    monkeypatch.setattr(dialogue, "consult_model", lambda turn, missing: "Уточните дату поездки.")
+    day = "2026-12-08"
+    result = graph_turn(monkeypatch, [row(day)], {}, "Хочу на завтра на экскурсию 2 человека")
+    assert result["profile"]["people"] == 2
+    assert [card["date"] for card in result.get("cards", [])] == [day]
+
+
+@pytest.mark.parametrize(("text", "expected"), [
+    ("сегодня", ("2026-12-07", "2026-12-07")),
+    ("2 января", ("2027-01-02", "2027-01-02")),
+    ("31 февраля 2027 года", (None, None)),
+    ("завтрак", (None, None)),
+    ("2027-01-02 — 2027-01-03", ("2027-01-02", "2027-01-03")),
+    ("ближайшие даты", ("2026-12-07", None)),
+])
+def test_trip_date_formats_and_boundaries(minsk_december_7, text, expected):
+    profile = dialogue.understand({"text": text, "profile": {}})["profile"]
+    assert (profile.get("start"), profile.get("end")) == expected
 
 
 def test_disappeared_departure_cannot_book_same_program_different_date(monkeypatch):

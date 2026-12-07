@@ -2,11 +2,11 @@ import hashlib
 import json
 import logging
 from time import monotonic
-from datetime import datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 import os
 import re
-from datetime import date
 from typing import TypedDict
+from zoneinfo import ZoneInfo
 
 from langchain_openai import ChatOpenAI
 from langgraph.graph import END, START, StateGraph
@@ -22,12 +22,20 @@ COUNTS = {"двое": 2, "двоих": 2, "трое": 3, "троих": 3, "че�
           "пятеро": 5, "two": 2, "three": 3, "four": 4, "five": 5}
 PHONE = re.compile(r'(?<!\w)\+\d[\d ()-]{7,}\d')
 PEOPLE = re.compile(r'(?:нас|group of|there are|we are)\s+(\d+)\b|\b(\d+)\s*(?:чел|взросл|турист|people|adults|guests)', re.I)
+MINSK = ZoneInfo("Europe/Minsk")
+RUSSIAN_MONTHS = ("января", "февраля", "марта", "апреля", "мая", "июня", "июля", "августа",
+                  "сентября", "октября", "ноября", "декабря")
+TRIP_DATE = re.compile(
+    r"\b(?:(?P<iso>\d{4}-\d{2}-\d{2})|(?P<day>\d{1,2})\s+(?P<month>"
+    + "|".join(RUSSIAN_MONTHS) + r")\b(?:\s+(?P<year>\d{4})\b(?!-\d))?)\b"
+)
 
 
 class Turn(TypedDict, total=False):
     case_id: int
     program_context: dict | None
     text: str
+    posted_at: datetime
     lang: str
     profile: dict
     cfg: dict
@@ -143,6 +151,34 @@ def consult_model(t, missing):
     return None
 
 
+def trip_dates(text, today):
+    dates = list(TRIP_DATE.finditer(text))
+    if dates:
+        endpoints = []
+        try:
+            for match in (dates[0], dates[-1]):
+                if match['iso']:
+                    day = date.fromisoformat(match['iso'])
+                else:
+                    month = RUSSIAN_MONTHS.index(match['month']) + 1
+                    number = int(match['day'])
+                    year = int(match['year']) if match['year'] else today.year + (
+                        (month, number) < (today.month, today.day))
+                    day = date(year, month, number)
+                endpoints.append(day.isoformat())
+        except ValueError:
+            return None
+        return tuple(endpoints)
+    if re.search(r'\b(?:завтра|tomorrow)\b', text):
+        tomorrow = (today + timedelta(days=1)).isoformat()
+        return tomorrow, tomorrow
+    if re.search(r'\b(?:сегодня|today)\b', text):
+        return today.isoformat(), today.isoformat()
+    if re.search(r'ближайш|любые даты|any date|next available|flexible', text):
+        return today.isoformat(), None
+    return None
+
+
 def understand(t):
     text = t['text'].strip()
     low = text.casefold()
@@ -170,14 +206,13 @@ def understand(t):
         if p.get("chosen"):
             p["combine"] = True
             p["selected_departures"] = p.get("selected_departures") or [p["chosen"]]
-    days=re.findall(r'\b\d{4}-\d{2}-\d{2}\b',text)
-    if days:
-        try:
-            p['start']=date.fromisoformat(days[0]).isoformat()
-            p['end']=date.fromisoformat(days[-1]).isoformat()
-        except ValueError: pass
-    if re.search(r'ближайш|любые даты|any date|next available|flexible',low):
-        p['start']=date.today().isoformat(); p.pop('end',None)
+    posted_at = t.get('posted_at') or datetime.now(MINSK)
+    if dates := trip_dates(low, posted_at.astimezone(MINSK).date()):
+        p['start'], end = dates
+        if end is None:
+            p.pop('end', None)
+        else:
+            p['end'] = end
     if re.search(r'без предпочт|любой маршрут|any route|surprise me',low):
         p.pop('route',None)
     allow_switch = t.get('cfg', {}).get('conversation', {}).get('allow_mode_switch', True)
@@ -213,7 +248,8 @@ def clarify(t):
         return {}
     p['awaiting_people']=not p.get('people')
     prompts={'group size':tr(t,'Сколько человек поедет?','How many people are travelling?'),
-             'dates or flexible dates':tr(t,'Какие даты вам удобны? Напишите дату в формате ГГГГ-ММ-ДД или «ближайшие».','Which dates work for you? Enter YYYY-MM-DD or “next available”.')}
+             'dates or flexible dates':tr(t,'Какие даты вам удобны? Можно написать «завтра», «8 декабря», дату в формате ГГГГ-ММ-ДД или «ближайшие».',
+                                          'Which dates work for you? You can enter “tomorrow”, YYYY-MM-DD or “next available”.')}
     reply = None if p.get('manual') else consult_model(t, required)
     actions = []
     if not reply:
@@ -256,7 +292,7 @@ def _option(row):
 
 
 def _matching(rows, profile, limit, connection=None):
-    earliest = max(profile["start"], date.today().isoformat())
+    earliest = max(profile["start"], datetime.now(MINSK).date().isoformat())
     chosen = []
     titles = set()
     for row in sorted(rows, key=lambda r: (r["date"], r["title"], r["key"])):

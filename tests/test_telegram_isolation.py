@@ -1,6 +1,7 @@
 """Exercise case-scoped input, topic ordering and restart on an isolated PostgreSQL."""
 import os
 from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timezone
 from threading import Event
 from unittest.mock import patch
 from uuid import uuid4
@@ -42,6 +43,34 @@ def update(seq, chat, text):
             "from": {"id": chat}, "text": text}}
 
 
+def test_queued_tomorrow_uses_message_date_after_minsk_midnight(client, monkeypatch):
+    from services.api.viapol import dialogue, ingress
+
+    class FrozenDatetime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return cls(2026, 12, 7, 21, 15, tzinfo=timezone.utc).astimezone(tz)
+
+    monkeypatch.setattr(dialogue, "datetime", FrozenDatetime)
+    monkeypatch.setattr(dialogue, "consult_model", lambda turn, missing: "Уточните дату поездки.")
+    day = "2026-12-08"
+    departure = dict(key="one", date=day, price="180 BYN", seats="2", route="Несвиж",
+                     title="Несвиж", photo="", url="https://viapol.by/test", cached=False, checked=day)
+    monkeypatch.setattr(dialogue.catalog, "refresh", lambda db, cfg: [departure])
+
+    with store.connect() as db:
+        for seq, text in [(1, "Хочу на экскурсию 2 человека"), (2, "завтра")]:
+            event = update(seq, 101, text)
+            event["message"]["date"] = int(datetime(2026, 12, 7, 20, 45, tzinfo=timezone.utc).timestamp())
+            assert ingress.accept(db, "public", event)
+    assert ingress.execute(ingress.claim("public"))
+    with store.connect() as db:
+        profile = db.execute("SELECT state FROM cases").fetchone()["state"]
+        assert (profile["people"], profile.get("start"), profile.get("end")) == (2, day, day)
+        assert [card["date"] for card in profile["options"]] == [day]
+        assert db.execute("SELECT bool_and(done) AS done FROM inbox").fetchone()["done"]
+
+
 def test_slow_search_does_not_delay_second_case(client):
     started, proceed, finished = Event(), Event(), Event()
 
@@ -77,10 +106,13 @@ def test_one_leased_topic_does_not_block_other_topic(client):
     assert second.get("id") and second["id"] != first["id"]
 
 
-def test_restart_keeps_unprocessed_event_and_lease_fences_old_attempt(client):
+@pytest.mark.parametrize("legacy_parts", [False, True])
+def test_restart_keeps_unprocessed_event_and_lease_fences_old_attempt(client, legacy_parts):
     from services.api.viapol import ingress
     with store.connect() as db:
         ingress.accept(db, "public", update(12, 101, "Привет"))
+        if legacy_parts:
+            db.execute("UPDATE inbox SET turn_parts=jsonb_build_array(work_text) WHERE seq='12'")
     first = ingress.claim("public")
     assert first
     with store.connect() as db:

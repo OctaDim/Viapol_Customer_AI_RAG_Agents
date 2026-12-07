@@ -1,5 +1,6 @@
 """Durable Telegram intake; network work never holds the conversation lock."""
 from contextlib import contextmanager
+from datetime import datetime, timezone
 from threading import Event, Thread
 from uuid import uuid4
 
@@ -42,14 +43,16 @@ def accept(db, bot, update):
 
 
 def bind_tourist_turn(db, seq, update, stream):
-    callback, _, chat, sender, text = fields(update)
+    callback, message, chat, sender, text = fields(update)
     if not text or routing.public_navigation(text):
         return
     lang = "en" if sender.get("language_code", "").startswith("en") else "ru"
     case = store.channel_case(db, "telegram", str(chat["id"]), lang)
     if callback:
         routing.queue(db, "public", chat["id"], "answerCallbackQuery", {"callback_query_id":callback["id"]})
-    bind_turn(db, case, "public", seq, text)
+    timestamp = message.get("date") if not callback else None
+    posted_at = datetime.fromtimestamp(timestamp, timezone.utc) if timestamp else None
+    bind_turn(db, case, "public", seq, text, posted_at=posted_at)
 
 
 def accept_web(db, case, text, lang, program_context, mode=None):
@@ -62,17 +65,19 @@ def accept_web(db, case, text, lang, program_context, mode=None):
     bind_turn(db, case, "web", seq, text)
 
 
-def bind_turn(db, case, bot, seq, text):
+def bind_turn(db, case, bot, seq, text, *, posted_at=None):
+    posted_at = posted_at or datetime.now(timezone.utc)
+    part = {"text": text, "posted_at": posted_at.isoformat()}
     message_id = store.message(db, case["id"], "tourist", text)
     db.execute("UPDATE cases SET last_tourist=clock_timestamp() WHERE id=%s", (case["id"],))
     db.execute("""
         UPDATE inbox SET case_id=%s,work_text=%s,turn_parts=%s,phase='queued',created_at=clock_timestamp(),event=event || jsonb_build_object('public_input_id',%s::bigint)
         WHERE bot=%s AND seq=%s
-    """, (case["id"], text, Jsonb([text]), message_id, bot, seq))
+    """, (case["id"], text, Jsonb([part]), message_id, bot, seq))
     if case["mode"] != "ai" or text.startswith(("/", "pick:")):
         return
     # Only fold explicit trip constraints. Independent questions retain their own turn.
-    probe = dialogue.understand({"text": text, "profile": {}})
+    probe = dialogue.understand({"text": text, "profile": {}, "posted_at": posted_at})
     facts = {key: value for key, value in probe["profile"].items()
              if key in ("people", "route", "start", "end")}
     if not facts or probe["intent"] != "plan" or "?" in text:
@@ -94,7 +99,7 @@ def bind_turn(db, case, bot, seq, text):
         db.execute("""
             UPDATE inbox SET turn_parts=%s,attempt_id=NULL,attempt_until=NULL,
                    next_attempt=NULL,attempts=0,phase='queued',event=event || jsonb_build_object('public_input_id',%s::bigint) WHERE bot=%s AND seq=%s AND NOT failed
-        """, (Jsonb([*(previous["turn_parts"] or [previous["work_text"]]),text]),
+        """, (Jsonb([*(previous["turn_parts"] or [previous["work_text"]]),part]),
               message_id,previous["bot"],previous["seq"]))
         db.execute("UPDATE inbox SET done=true WHERE bot=%s AND seq=%s", (bot,seq))
     elif not case["state"].get("options"):
@@ -186,14 +191,24 @@ def complete(db,item):
                (item["bot"],item["seq"],item["attempt_id"]))
 
 
+def turn_parts(item):
+    for part in item["turn_parts"] or [item["work_text"]]:
+        if isinstance(part, str):
+            # Older queued turns recorded only the text of each part.
+            yield part, item["created_at"]
+        else:
+            yield part["text"], datetime.fromisoformat(part["posted_at"])
+
+
 def calculate(case, cfg, item):
-    parts=item["turn_parts"] or [item["work_text"]]
+    parts = list(turn_parts(item))
     profile=dict(case["state"])
     mode = item["event"].get("mode") if item["bot"] == "web" else None
     if mode and cfg["conversation"]["allow_mode_switch"]:
         profile["manual"] = mode == "manual"
-    for part in parts[:-1]:
-        profile=dialogue.understand({"text":part, "profile":profile})["profile"]
+    for text, posted_at in parts[:-1]:
+        profile = dialogue.understand({"text": text, "profile": profile, "posted_at": posted_at})["profile"]
+    text, posted_at = parts[-1]
     with store.connect() as io:
         io.autocommit=True
         def progress(phase):
@@ -201,7 +216,7 @@ def calculate(case, cfg, item):
                        (phase,item["bot"],item["seq"],item["attempt_id"]))
         with catalog.report_progress(progress):
             return dialogue.build_graph(io).invoke({
-                "text":parts[-1], "lang":case["lang"], "profile":profile,"cfg":cfg,
+                "text":text, "posted_at":posted_at, "lang":case["lang"], "profile":profile,"cfg":cfg,
                 "case_id":case["id"], "program_context":item["event"].get("program_context"),
             })
 
@@ -244,8 +259,8 @@ def execute(item):
             case["lang"] = requested_lang
             db.execute("UPDATE cases SET lang=%s WHERE id=%s", (requested_lang,case_id))
         if case["mode"]=="human":
-            for part in item["turn_parts"] or [item["work_text"]]:
-                routing.forward_to_owner(db,case,part)
+            for text, _ in turn_parts(item):
+                routing.forward_to_owner(db,case,text)
             complete(db,item)
             return True
         cfg=store.config(db)
@@ -259,8 +274,8 @@ def execute(item):
         if not current or not held(db,item):
             return False
         if current["mode"]=="human":
-            for part in item["turn_parts"] or [item["work_text"]]:
-                routing.forward_to_owner(db,current,part)
+            for text, _ in turn_parts(item):
+                routing.forward_to_owner(db,current,text)
         elif (current["assignment_version"],current["selection_version"],current["state"]) != (
               case["assignment_version"],case["selection_version"],case["state"]):
             db.execute("UPDATE inbox SET attempt_id=NULL,attempt_until=NULL WHERE bot=%s AND seq=%s",
