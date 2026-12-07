@@ -486,6 +486,12 @@ def test_telegram_departure_handoff_reaches_staff_and_both_linked_web_chats(brow
     provider.day = (datetime.now(ZoneInfo("Europe/Minsk")).date() + timedelta(days=1)).isoformat()
     request = "Хочу на завтра на экскурсию 2 человека"
     provider.push("public", 101, request)
+    navigation = provider.wait_for("public", 101, lambda m: any(
+        button.get("callback_data", "").startswith("/continue ")
+        for row in m.get("reply_markup", {}).get("inline_keyboard", []) for button in row
+    ))[0]
+    buttons = {button["text"]: button["callback_data"]
+               for row in navigation["reply_markup"]["inline_keyboard"] for button in row}
     card = provider.wait_for("public", 101, lambda m: provider.day in m["text"] and "reply_markup" in m)[0]
     provider.push("public", 101, callback=card["reply_markup"]["inline_keyboard"][0][0]["callback_data"])
 
@@ -499,8 +505,8 @@ def test_telegram_departure_handoff_reaches_staff_and_both_linked_web_chats(brow
     with browser.new_context(viewport={"width": 768, "height": 800}, service_workers="block") as context:
         context.route(re.compile(r"^https?://(?!127\.0\.0\.1(?=[:/]))"), lambda route: route.abort())
         chats = []
-        for role in ("pwa", "widget"):
-            provider.push("public", 101, f"/continue {role}")
+        for role, label in (("pwa", "Продолжить в приложении"), ("widget", "Продолжить на сайте")):
+            provider.push("public", 101, callback=buttons[label])
             link = provider.wait_for("public", 101, lambda m: m["text"].startswith(servers[role]))[0]["text"]
             page = context.new_page()
             assert page.goto(link).ok

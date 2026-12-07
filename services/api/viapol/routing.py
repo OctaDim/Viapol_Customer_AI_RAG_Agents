@@ -221,6 +221,15 @@ def forward_to_owner(db,c,text):
     refresh_cards(db,c['id'],[c['owner']],config(db))
 
 
+def continue_buttons(lang):
+    website, app = ("Continue on the website", "Continue in the app") if lang == "en" else (
+        "Продолжить на сайте", "Продолжить в приложении")
+    return [
+        [{"text": website, "callback_data": "/continue widget"}],
+        [{"text": app, "callback_data": "/continue pwa"}],
+    ]
+
+
 def publish_turn(db,c,text,cfg,turn):
     lang=c['lang']; en=lang=='en'; p=turn['profile'];reply=turn['reply']
     selection_version = c['selection_version'] if turn.get('cards') else None
@@ -236,7 +245,7 @@ def publish_turn(db,c,text,cfg,turn):
     else:
         p.pop('actions', None)
     if first_reply:
-        buttons.append([{'text':'Continue in…' if en else 'Продолжить в…','callback_data':'/continue'}])
+        buttons.extend(continue_buttons(lang))
     primary_answer = turn.get('primary_answer', True)
     reply_id = public(db,c,'ai',reply,buttons=buttons,selection_version=selection_version,primary_answer=primary_answer)
     if primary_answer and c['mode'] == 'ai':
@@ -371,11 +380,8 @@ def handle(db,bot,update):
             if text == '/continue':
                 en = c['lang'] == 'en'
                 queue(db,bot,chat_id,'sendMessage',{
-                    'text': 'Continue in…' if en else 'Продолжить в…',
-                    'reply_markup': {'inline_keyboard': [[
-                        {'text':'PWA','callback_data':'/continue pwa'},
-                        {'text':'Website widget' if en else 'Виджет','callback_data':'/continue widget'},
-                    ]]},
+                    'text': 'Choose where to continue.' if en else 'Выберите, где продолжить диалог.',
+                    'reply_markup': {'inline_keyboard': continue_buttons(c['lang'])},
                 })
                 return
             if text.split(' ',1)[0] == '/history':

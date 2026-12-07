@@ -162,16 +162,18 @@ def test_retention_blocks_expired_history_before_cleanup(client, days, admin_cop
 
 @pytest.mark.parametrize('web_channel', ['widget', 'pwa'])
 @pytest.mark.parametrize('source', ['web', 'telegram'])
-def test_telegram_web_connection_requires_source_confirmation(client, web_channel, source):
+@pytest.mark.parametrize('lang', ['ru', 'en'])
+def test_telegram_web_connection_requires_source_confirmation(client, web_channel, source, lang):
     chat = 1042
-    web_case, headers = new_session(client, web_channel, 'en')
+    web_case, headers = new_session(client, web_channel, lang)
     with store.connect() as db:
         cfg = store.config(db)
         cfg['channels']['public_bot_username'] = 'viapol_test_bot'
         db.execute('UPDATE settings SET value=%s', (Jsonb(cfg),))
-        tg_case = store.channel_case(db, 'telegram', str(chat), 'en')['id']
+        tg_case = store.channel_case(db, 'telegram', str(chat), lang)['id']
         case = web_case if source == 'web' else tg_case
-        store.message(db, case, 'tourist', 'Test route in Nesvizh')
+        if source == 'web':
+            store.message(db, case, 'tourist', 'Test route in Nesvizh')
         store.message(db, case, 'staff_note', 'Team only', public=False)
 
     def telegram(seq, text):
@@ -192,17 +194,37 @@ def test_telegram_web_connection_requires_source_confirmation(client, web_channe
         assert client.post('/v1/links/confirm', headers=headers, json={'code':code}).status_code == 410
         assert telegram(2, '/history').status_code == 200
         text = latest_tg_message()['text']
-        assert 'You · Test route in Nesvizh' in text and 'Team only' not in text
+        assert ('You' if lang == 'en' else 'Вы') + ' · Test route in Nesvizh' in text
+        assert 'Team only' not in text
     else:
-        assert telegram(1, f'/continue {web_channel}').status_code == 200
+        assert telegram(1, 'Test route in Nesvizh').status_code == 200
+        buttons = latest_tg_message()['reply_markup']['inline_keyboard']
+        website, app = (('Continue on the website', 'Continue in the app') if lang == 'en' else
+                        ('Продолжить на сайте', 'Продолжить в приложении'))
+        expected = {
+            website: '/continue widget',
+            app: '/continue pwa',
+        }
+        assert {button['text']: button['callback_data'] for row in buttons for button in row
+                if button['callback_data'].startswith('/continue')} == expected
+        staff = "Talk to Viapol staff" if lang == "en" else "Поговорить с сотрудником"
+        assert [button["text"] for row in buttons for button in row
+                if button["callback_data"] == "/staff"] == [staff]
+        callback = {"id": "choose-channel", "from": {"id": chat},
+                    "data": expected[website if web_channel == 'widget' else app],
+                    "message": {"chat": {"id": chat, "type": "private"}}}
+        response = client.post('/internal/telegram/public/updates',
+                               json={"update_id": 2, "callback_query": callback})
+        assert response.json() == {"stored": True}
         token = urlsplit(latest_tg_message()['text']).fragment.removeprefix('continue=')
         claim = client.post('/v1/links/claim', headers=headers, json={'target':web_channel,'token':token})
         assert claim.status_code == 200
         assert client.get(f'/v1/history?case={case}', headers=headers).status_code == 403
-        assert telegram(2, '/confirm ' + claim.json()['code']).status_code == 200
+        assert telegram(3, '/confirm ' + claim.json()['code']).status_code == 200
         history = client.get('/v1/history', headers=headers).json()
         assert history['case'] == case
-        assert [msg['body'] for msg in history['messages']] == ['Test route in Nesvizh']
+        assert [msg['body'] for msg in history['messages'] if msg['author'] == 'tourist'] == [
+            'Test route in Nesvizh']
 
 
 def test_browser_origin_follows_saved_settings_without_restart(client):

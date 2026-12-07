@@ -319,7 +319,7 @@ def clarify(t):
         elif not p.get('start'):
             actions.append({'text':tr(t,'Ближайшие даты','Next available dates'),
                             'action':tr(t,'Ближайшие даты','Next available dates')})
-        actions.append({'text':tr(t,'Позвать сотрудника','Ask Viapol staff'),'action':'/staff'})
+        actions.append({'text':tr(t,'Поговорить с сотрудником','Talk to Viapol staff'),'action':'/staff'})
     return {'reply':reply,'profile':p,'actions':actions}
 
 
