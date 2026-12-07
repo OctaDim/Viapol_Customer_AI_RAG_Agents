@@ -13,7 +13,7 @@ from psycopg.errors import UniqueViolation
 from psycopg.types.json import Jsonb
 from pydantic import BaseModel, ConfigDict, Field, SecretStr
 
-from . import admin_sessions, admin_settings, staff_access, store, telegram_receivers
+from . import admin_sessions, admin_settings, routing, staff_access, store, telegram_receivers
 from .delivery import CASE_NOT_EXPIRED, retention_parameters
 
 router = APIRouter(prefix="/admin")
@@ -338,7 +338,10 @@ def case_details(ident: int, account=Depends(admin)):
             SELECT author,body,public,actor,created_at FROM messages
             WHERE case_id=%s AND author!='draft' ORDER BY id
         """, (ident,)).fetchall()
+        messages = [routing.visible_message(row, case["lang"]) for row in messages]
         transfers = db.execute("SELECT * FROM transfers WHERE case_id=%s ORDER BY opened,id", (ident,)).fetchall()
+        transfers = [row | {"requested": routing.tourist_turn_text(row["requested"], case["lang"])}
+                     for row in transfers]
         deliveries = db.execute("""
             SELECT target,status,opened,sent_at,first_failure,attempts,transfer FROM outbox
             WHERE case_id=%s AND bot='staff' AND method='sendMessage' AND transfer IS NOT NULL

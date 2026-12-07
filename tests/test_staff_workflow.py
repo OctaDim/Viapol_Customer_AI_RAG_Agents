@@ -260,6 +260,7 @@ def test_handoff_buttons_confirm_assignment_show_history_and_allow_reply(client)
         case_id, cfg = arrange(db)
         case = db.execute("SELECT * FROM cases WHERE id=%s", (case_id,)).fetchone()
         store.message(db, case_id, "tourist", "Есть места на этот выезд?")
+        store.message(db, case_id, "tourist", "pick:old-selection")
         routing.handoff(db, case, case["state"], "Уточнить выезд", cfg)
     summary = client.post("/internal/telegram/staff/next").json()
     assert summary["args"]["chat_id"] == 700
@@ -303,6 +304,8 @@ def test_handoff_buttons_confirm_assignment_show_history_and_allow_reply(client)
         assert len(replies) == 4
         assert replies[3]["target"] == 700
         assert "Турист · Есть места на этот выезд?" in replies[3]["text"]
+        assert "Турист · Хочу поехать" in replies[3]["text"]
+        assert "pick:old-selection" not in replies[3]["text"]
 
     reply = update(305, 700, "На этот выезд есть места.")
     reply["message"]["message_thread_id"] = 30

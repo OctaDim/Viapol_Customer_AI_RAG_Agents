@@ -3,7 +3,7 @@ import re
 from uuid import uuid4
 
 from . import dialogue, privacy
-from .routing import staff_text, summary
+from .routing import staff_text, summary, visible_message
 from .store import message
 
 
@@ -41,11 +41,11 @@ def staff_translation(db, case, chat, action, arg, cfg):
         if not arg.isdecimal() or len(arg) >= 19:
             return
         entry = db.execute("""
-            SELECT body FROM messages WHERE id=%s AND case_id=%s AND public
+            SELECT author,body FROM messages WHERE id=%s AND case_id=%s AND public
         """, (int(arg), case["id"])).fetchone()
         if not entry:
             return
-        source = entry["body"]
+        source = visible_message(entry, case["lang"])["body"]
         language = "ru" if re.search(r"[a-zA-Z]", source) and not re.search(r"[А-Яа-яЁё]", source) else "en"
     else:
         if not arg:

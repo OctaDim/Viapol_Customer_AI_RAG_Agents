@@ -6,7 +6,7 @@ from zoneinfo import ZoneInfo
 
 from psycopg.types.json import Jsonb
 
-from .routing import ensure_topic, handoff, public, queue, staff_text, summary
+from .routing import ensure_topic, handoff, public, queue, staff_text, summary, tourist_turn_text, visible_message
 from .staff_access import administrator_chats
 from .store import message
 
@@ -136,7 +136,7 @@ def send_invitations(db, case, chat, arg, cfg):
         latest = db.execute("""SELECT body FROM messages WHERE case_id=%s AND author='tourist'
                              ORDER BY id DESC LIMIT 1""", (case["id"],)).fetchone()
         if latest:
-            text += "\nПоследний вопрос туриста: " + latest["body"]
+            text += "\nПоследний вопрос туриста: " + tourist_turn_text(latest["body"], case["lang"])
         staff_text(db, recipient, case["id"], text, [[
             {"text": "Принять", "callback_data": f"/accept {invitation}"},
             {"text": "Отклонить", "callback_data": f"/decline {invitation}"},
@@ -277,7 +277,7 @@ def history(db, case, chat, cfg, cursor=""):
         label = labels.get(row["author"], row["author"])
         if row["actor"] and row["author"] in ("staff", "admin", "staff_note"):
             label += " · " + staff_name(db, row["actor"])
-        lines.append(f"{label} · {row['body']}")
+        lines.append(f"{label} · {visible_message(row, case['lang'])['body']}")
     text = "\n\n".join(lines)
     buttons = [[{"text": "Показать предыдущие", "callback_data": f"/history {visible[-1]['id']}"}]] if len(rows) > limit else []
     original = next((row for row in visible if row["author"] == "tourist"), None)

@@ -5,7 +5,7 @@ from uuid import UUID, uuid4
 from psycopg.types.json import Jsonb
 
 from .delivery import CASE_NOT_EXPIRED, retention_parameters
-from .routing import ensure_topic, queue
+from .routing import ensure_topic, handoff_request_text, queue, tourist_turn_text, visible_message
 from .staff_access import administrator_chats
 from .store import config
 from .team import public_reply, staff_name
@@ -60,22 +60,24 @@ def case_card(db, case, chat, cfg, *, existing_only=False):
     message = db.execute("""
         SELECT body FROM messages WHERE case_id=%s AND author='tourist' ORDER BY id DESC LIMIT 1
     """, (case["id"],)).fetchone()
-    if message:
-        lines.append("Последнее сообщение туриста: " + message["body"])
+    latest_text = tourist_turn_text(message["body"], case["lang"]) if message else None
+    if latest_text:
+        lines.append("Последнее сообщение туриста: " + latest_text)
     waits = db.execute("""
-        SELECT t.staff_id,t.kind,m.body FROM tasks t LEFT JOIN messages m ON m.id=t.question
+        SELECT t.staff_id,t.kind,m.author,m.body FROM tasks t LEFT JOIN messages m ON m.id=t.question
         WHERE t.case_id=%s AND t.closed IS NULL ORDER BY t.opened,t.id
     """, (case["id"],)).fetchall()
     if waits:
         values = [f"{staff_name(db, task['staff_id'])} — {task_label(task['kind'])}" for task in waits]
         lines.append("Ожидается: " + ", ".join(values))
-        question = next((task["body"] for task in waits if task["body"]), None)
-        if not question and message and any(task["kind"] == "reply" for task in waits):
-            question = message["body"]
+        question = next((visible_message(task, case["lang"])["body"] for task in waits if task["body"]), None)
+        if not question and any(task["kind"] == "reply" for task in waits):
+            question = latest_text
         if not question and case["mode"] == "waiting":
             handoff = db.execute("SELECT requested FROM transfers WHERE case_id=%s ORDER BY opened DESC,id DESC LIMIT 1",
                                  (case["id"],)).fetchone()
-            question = handoff["requested"] if handoff else None
+            if handoff:
+                question = handoff_request_text(case, case["state"], handoff["requested"])
         if question:
             lines.append("Открытый вопрос: " + question)
     pending = db.execute("""

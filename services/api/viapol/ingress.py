@@ -68,7 +68,7 @@ def accept_web(db, case, text, lang, program_context, mode=None):
 def bind_turn(db, case, bot, seq, text, *, posted_at=None):
     posted_at = posted_at or datetime.now(timezone.utc)
     part = {"text": text, "posted_at": posted_at.isoformat()}
-    message_id = store.message(db, case["id"], "tourist", text)
+    message_id = store.message(db, case["id"], "tourist", routing.tourist_turn_text(text, case["lang"]))
     db.execute("UPDATE cases SET last_tourist=clock_timestamp() WHERE id=%s", (case["id"],))
     db.execute("""
         UPDATE inbox SET case_id=%s,work_text=%s,turn_parts=%s,phase='queued',created_at=clock_timestamp(),event=event || jsonb_build_object('public_input_id',%s::bigint)

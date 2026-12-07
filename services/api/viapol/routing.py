@@ -10,6 +10,20 @@ from .store import channel_case, config, message
 from .staff_access import administrator_chats
 
 
+def departure_button_text(lang):
+    return "I want to go" if lang == "en" else "Хочу поехать"
+
+
+def tourist_turn_text(text, lang):
+    return departure_button_text(lang) if text.startswith("pick:") else text
+
+
+def visible_message(row, lang):
+    if row["author"] == "tourist":
+        return row | {"body": tourist_turn_text(row["body"], lang)}
+    return row
+
+
 def queue(db, bot, chat, method, args, case=None, topic=False, transfer=None, selection_version=None, public_message=None, admin_summary=False):
     result=db.execute('INSERT INTO outbox(bot,target,method,args,case_id,in_topic,transfer,selection_version,public_message,admin_summary) VALUES(%s,%s,%s,%s,%s,%s,%s,%s,%s,%s) RETURNING id',
                (bot,chat,method,Jsonb(args),case,topic,transfer,selection_version,public_message,admin_summary)).fetchone()
@@ -69,16 +83,20 @@ def card_text(card,lang):
     return '\n'.join(lines)
 
 
+def handoff_request_text(c, p, request):
+    en = c["lang"] == "en"
+    if request.startswith('pick:'):
+        if p.get('move_requested'):
+            return 'Move the booking to this departure' if en else 'Перенести бронь на выбранный выезд'
+        return 'Reserve this departure' if en else 'Зарезервировать выезд'
+    return request
+
+
 def summary(c, p, request):
     en = c['lang'] == 'en'
     card = p.get('chosen')
-    if request.startswith('pick:'):
-        if p.get('move_requested'):
-            request = 'Move the booking to this departure' if en else 'Перенести бронь на выбранный выезд'
-        else:
-            request = 'Reserve this departure' if en else 'Зарезервировать выезд'
     lines = [
-        ('Request: ' if en else 'Просьба: ') + request,
+        ('Request: ' if en else 'Просьба: ') + handoff_request_text(c, p, request),
         f"№{c['id']} · " + (card['title'] if card else p.get('route', 'Виаполь')),
         ('Group: ' if en else 'Участники: ') + str(p.get('people', '?')),
         ('Contact: ' if en else 'Контакт: ') + p.get('phone', '—'),
@@ -194,7 +212,7 @@ def handoff(db,c,p,request,cfg,*,reopening=None):
 
 def tourist(db,c,text,cfg):
     lang=c['lang']; en=lang=='en';p=c['state'].copy()
-    message(db,c['id'],'tourist',text)
+    message(db,c['id'],'tourist',tourist_turn_text(text, lang))
     db.execute('UPDATE cases SET last_tourist=now() WHERE id=%s',(c['id'],))
     if c['mode']=='human':
         forward_to_owner(db, c, text)
@@ -204,6 +222,7 @@ def tourist(db,c,text,cfg):
 
 
 def forward_to_owner(db,c,text):
+    text = tourist_turn_text(text, c["lang"])
     if re.search(r'ответь\w* (?:здесь|в чате)|reply (?:here|in chat)|answer (?:here|in chat)', text, re.I):
         resumed = db.execute("""
             UPDATE transfers SET outcome=NULL,answered=NULL
@@ -258,7 +277,7 @@ def publish_turn(db,c,text,cfg,turn):
         book_answer_audit(db,c,p,text,reply,turn['answer_basis'])
     for card in turn.get('cards',[]):
         body=card_text(card,lang)
-        label='I want to go' if en else 'Хочу поехать'
+        label=departure_button_text(c['lang'])
         card_buttons = [[{'text':label,'callback_data':'pick:'+card['key']}]]
         if cfg["catalog"]["show_website_link"] and card.get("url"):
             card_buttons.append([{"text": "Viapol website" if en else "На сайт Виаполь", "url": card["url"]}])
@@ -344,7 +363,8 @@ def tourist_history(db, case, arg, cfg):
               'admin': 'Viapol administrator' if en else 'Администратор Виаполя',
               'system': 'Viapol' if en else 'Виаполь'}
     page = rows[:count]
-    lines = [labels.get(row['author'], labels['system']) + ' · ' + row['body'] for row in reversed(page)]
+    lines = [labels.get(row['author'], labels['system']) + ' · ' + visible_message(row, case['lang'])['body']
+             for row in reversed(page)]
     args = {'text': ('\n\n'.join(lines) or ('No messages yet.' if en else 'В диалоге пока нет сообщений.'))
                    [:cfg['transport']['message_characters']]}
     if len(rows)>count:

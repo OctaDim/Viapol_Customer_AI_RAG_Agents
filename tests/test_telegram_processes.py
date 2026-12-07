@@ -288,6 +288,10 @@ name = "controller"
                     msg["text"].startswith(("Просьба", "Request")))[0]
             topics[chat] = summary["message_thread_id"]
             summaries[chat] = summary
+            card = state.wait_for("staff", 700, lambda msg: msg.get("message_thread_id") == topics[chat]
+                                  and "Последнее сообщение туриста:" in msg["text"])[0]
+            assert "pick:" not in card["text"]
+            assert f"Последнее сообщение туриста: {pick['text']}" in card["text"]
         assert topics[101] != topics[102]
         staff_stop()
         api_stop()
@@ -311,6 +315,9 @@ name = "controller"
                                      and f" · {request} {state.day}" in msg["text"])[0]["text"]
             other_request = "Mir, 2 adults" if chat == 101 else "Несвиж, нас 4"
             assert other_request not in history
+            chosen = "Хочу поехать" if chat == 101 else "I want to go"
+            assert "pick:" not in history
+            assert f"Турист · {chosen}" in history
         for chat, answer in [(101,"Сколько лет ребёнку?"), (102,"Meeting point?")]:
             state.push("staff", 700, answer, topic=topics[chat])
         for chat, answer in [(102,"Meeting point?"), (101,"Сколько лет ребёнку?")]:

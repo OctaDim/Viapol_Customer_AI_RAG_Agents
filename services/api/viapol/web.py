@@ -11,7 +11,7 @@ from fastapi import APIRouter, BackgroundTasks, Depends, Header, HTTPException, 
 from pydantic import AwareDatetime, BaseModel, Field
 from starlette.responses import StreamingResponse
 
-from . import ingress, links, store, web_receipts
+from . import ingress, links, routing, store, web_receipts
 from .delivery import CASE_NOT_EXPIRED, retention_parameters
 
 router = APIRouter(prefix="/v1")
@@ -164,10 +164,11 @@ def message_status(operation: UUID, case: int | None = None, key=Depends(session
 
 
 def history(db, case, after):
-    return db.execute("""
+    rows = db.execute("""
         SELECT id, author, body, created_at FROM messages
         WHERE case_id=%s AND public AND id>%s ORDER BY id
-    """, (case, after)).fetchall()
+    """, (case["id"], after)).fetchall()
+    return [routing.visible_message(row, case["lang"]) for row in rows]
 
 
 def settings(cfg):
@@ -193,15 +194,15 @@ def get_history(after: int = 0, case: int | None = None, key=Depends(session_key
         cfg = settings(store.config(db))
         return {"case": row["id"], "lang": row["lang"], "mode": row["mode"],
                 "manual": bool(row["state"].get("manual")), "settings": cfg,
-                "messages": history(db, row["id"], after),
+                "messages": history(db, row, after),
                 "options": cards(row["state"], cfg["show_website_link"]),
                 "actions": row["state"].get("actions", [])}
 
 
 def stream_batch(key, case, after, notice_after):
     with store.connect() as db:
-        case_for(db, key, case)
-        rows = history(db, case, after)
+        row = case_for(db, key, case)
+        rows = history(db, row, after)
         notices = db.execute(f"""
             SELECT m.id, m.case_id AS case
             FROM messages m JOIN memberships a ON a.case_id=m.case_id
