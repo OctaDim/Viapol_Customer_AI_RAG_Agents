@@ -644,6 +644,7 @@ window.addEventListener('offline', () => {
 
 applySettings(settings);
 language();
+$('lang').disabled = false;
 restoreDraft();
 expireLocalText();
 document.body.dataset.ready = '';

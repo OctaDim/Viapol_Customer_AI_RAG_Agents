@@ -218,7 +218,25 @@ def test_pwa_english_comparison_idempotent_resume_and_link(browser, web_servers)
     with browser.new_context(viewport={"width": 1440, "height": 900}, service_workers="block") as context:
         fixture.install(context)
         page = context.new_page()
-        page.goto(web_servers["pwa"])
+        page.add_init_script("""
+            if (!sessionStorage.getItem('testRuntimeReleased')) {
+                const fetchOriginal = window.fetch.bind(window);
+                const startup = new Promise(resolve => {
+                    window.resumeTestStartup = () => {
+                        sessionStorage.setItem('testRuntimeReleased', 'true');
+                        resolve();
+                    };
+                });
+                window.fetch = (resource, ...options) => resource === '/runtime.json'
+                    ? startup.then(() => fetchOriginal(resource, ...options))
+                    : fetchOriginal(resource, ...options);
+            }
+        """)
+        page.goto(web_servers["pwa"], wait_until="commit")
+        language = page.locator("#lang")
+        language.wait_for(state="attached")
+        assert language.is_disabled()
+        page.evaluate("window.resumeTestStartup()")
         page.get_by_label("Язык").select_option("en")
         page.get_by_role("button", name="Search by preferences").click()
         page.get_by_label("Travel date").fill("2027-04-01")
