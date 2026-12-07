@@ -153,6 +153,42 @@ def test_queued_tomorrow_uses_message_date_after_minsk_midnight(client, monkeypa
         assert db.execute("SELECT bool_and(done) AS done FROM inbox").fetchone()["done"]
 
 
+def test_partial_catalog_refresh_preserves_unseen_departure_and_its_check_time(client, monkeypatch):
+    import httpx
+
+    from services.api.viapol import catalog
+
+    url = "https://viapol.by/test"
+
+    def published(day, seats):
+        return (f'<tr class=tourTrbelassmb><td><a id="VApublish_ahref_t45" href="/tour.htm">Несвиж</a>'
+                f'<div id="VApublish_pldc_{day}">{seats}</div><td class=tourTdbelassmb5>Несвиж'
+                "<td class=tourTdbelassmb6>180")
+
+    friday, saturday = "2032-01-02", "2032-01-03"
+    pages = iter([
+        "<html>" + published(friday, 5) + published(saturday, 4) + "</html>",
+        "<html>" + published(saturday, 3),
+        "<html>" + published(saturday, 2) + "</html>",
+    ])
+    monkeypatch.setattr(catalog.httpx, "get", lambda *_args, **_kwargs: httpx.Response(
+        200, request=httpx.Request("GET", url), text=next(pages)))
+    with store.connect() as db:
+        config = store.config(db) | {"source": {"test": url}}
+        first = {row["date"]: row for row in catalog.refresh(db, config)}
+        observed = catalog.refresh(db, config)
+        assert not observed.complete_sources
+        partial = {row["date"]: row for row in observed}
+        assert partial[friday]["cached"]
+        assert partial[friday]["checked"] == first[friday]["checked"]
+        assert not partial[saturday]["cached"]
+        assert partial[saturday]["seats"] == "3"
+        complete = catalog.refresh(db, config)
+        assert complete.complete_sources == {url}
+        assert [row["date"] for row in complete] == [saturday]
+        assert complete[0]["seats"] == "2"
+
+
 def test_slow_search_does_not_delay_second_case(client):
     started, proceed, finished = Event(), Event(), Event()
 
@@ -525,7 +561,7 @@ def test_delayed_catalog_response_cannot_replace_fresh_snapshot(client, monkeypa
             assert refresh()[0]["seats"] == "2"
         finally:
             release.set()
-        assert older.result()[0]["seats"] == "5"
+        assert older.result()[0]["seats"] == "2"
     with store.connect() as db:
         saved = db.execute("SELECT rows FROM snapshots WHERE source=%s", (url,)).fetchone()["rows"]
         assert saved[0]["seats"] == "2"

@@ -512,7 +512,9 @@ def build_graph(db):
             questions.record_list(p, cards)
             p["unconfirmed_departure"] = current or previous
             reply = tr(t, "Выезд на ", "The departure on ") + previous["date"]
-            if current is None:
+            if current is None and previous.get("source") in getattr(rows, "complete_sources", ()):
+                reply += tr(t, " отсутствует в полученном расписании.", " is missing from the current timetable.")
+            elif current is None:
                 reply += tr(t, " сейчас подтвердить не удалось.", " could not be confirmed.")
             elif current.get("cached"):
                 reply += tr(t, ". На момент проверки ", ". At the last check on ") + current["checked"]

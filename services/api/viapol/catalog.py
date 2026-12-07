@@ -99,36 +99,75 @@ def parse_page(text, url):
     return rows
 
 
+class Departures(list):
+    def __init__(self, rows, complete_sources):
+        super().__init__(rows)
+        self.complete_sources = complete_sources
+
+
+def departure_identity(row):
+    return row["key"], row["url"], row["date"], row.get("start_time", "")
+
+
+def snapshot_rows(saved, source, *, cached=False):
+    return [row | {"checked": row.get("checked") or saved["checked"].isoformat(),
+                   "cached": cached or row.get("cached", False), "source": source}
+            for row in saved["rows"]]
+
+
+def store_observation(db, source, rows, observation, complete):
+    checked = datetime.now(timezone.utc)
+    current = [row | {"checked": checked.isoformat(), "cached": False, "source": source} for row in rows]
+    with db.transaction():
+        db.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s,0))", ("catalog:" + source,))
+        saved = db.execute("SELECT * FROM snapshots WHERE source=%s", (source,)).fetchone()
+        if saved and saved["observation"] >= observation:
+            return snapshot_rows(saved, source), False
+        if saved and not complete:
+            observed = {departure_identity(row) for row in current}
+            current.extend(row for row in snapshot_rows(saved, source, cached=True)
+                           if departure_identity(row) not in observed)
+        db.execute("""
+            INSERT INTO snapshots(source,checked,rows,observation) VALUES(%s,%s,%s,%s)
+            ON CONFLICT(source) DO UPDATE SET checked=excluded.checked,rows=excluded.rows,
+                observation=excluded.observation
+            WHERE snapshots.observation < excluded.observation
+        """, (source, checked, Jsonb(current), observation))
+    return current, complete
+
+
 def refresh(db, cfg):
     all_rows = {}
-    for url in cfg["source"].values():
+    complete_sources = set()
+    for url in dict.fromkeys(cfg["source"].values()):
         phase("searching")
         try:
             observation = db.execute("SELECT nextval('catalog_observations') AS id").fetchone()["id"]
             response = httpx.get(url, timeout=cfg["timeouts"]["viapol_website_seconds"])
             response.raise_for_status()
             encoding = 'cp1251' if b'windows-1251' in response.content[:3000].lower() else 'utf-8'
-            rows = parse_page(response.content.decode(encoding), url)
-            stamp = datetime.now(timezone.utc)
-            db.execute("""
-                INSERT INTO snapshots(source,checked,rows,observation) VALUES(%s,%s,%s,%s)
-                ON CONFLICT(source) DO UPDATE SET checked=excluded.checked,rows=excluded.rows,
-                    observation=excluded.observation
-                WHERE snapshots.observation < excluded.observation
-            """, (url, stamp, Jsonb(rows), observation))
-            cached = False
+            html = response.content.decode(encoding)
+            rows = parse_page(html, url)
+            entries = list(re.finditer(r'\bid="VApublish_ahref_t\d+"', html, re.I))
+            complete = (len(entries) == len(rows) and
+                        re.search(r'</html\s*>', html[entries[-1].end():], re.I) is not None)
+            departures, confirmed = store_observation(db, url, rows, observation, complete)
+            if confirmed:
+                complete_sources.add(url)
+            elif any(row["cached"] for row in departures):
+                phase("saved_schedule")
         except (httpx.HTTPError, ValueError):
             phase("saved_schedule")
             saved = db.execute("SELECT * FROM snapshots WHERE source=%s", (url,)).fetchone()
             if not saved:
                 continue
-            stamp, rows, cached = saved["checked"], saved["rows"], True
-        for row in rows:
-            identity = (row["key"], row["url"], row["date"], row.get("start_time", ""))
-            departure = dict(row, checked=stamp.isoformat(), cached=cached)
+            departures = snapshot_rows(saved, url, cached=True)
+        for departure in departures:
+            identity = departure_identity(departure)
             prior = all_rows.get(identity)
             # A live source wins over an unreachable overlapping calendar.
-            if prior is None or (not cached and prior["cached"]) or (
-                    cached == prior["cached"] and departure["checked"] > prior["checked"]):
+            if prior is None or (not departure["cached"] and prior["cached"]) or (
+                    departure["cached"] == prior["cached"]
+                    and datetime.fromisoformat(departure["checked"]) > datetime.fromisoformat(prior["checked"])):
                 all_rows[identity] = departure
-    return list(all_rows.values())
+    return Departures(all_rows.values(), complete_sources)
