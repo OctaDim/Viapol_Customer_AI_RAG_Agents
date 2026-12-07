@@ -53,16 +53,18 @@ def card_text(card,lang):
     lines=[card['title'],card['route'],card['date']+' · '+card['price'],
            ('Published availability: ' if en else 'На сайте мест: ')+card['seats']]
     from .pricing import explanation
-    estimate = explanation(card.get("cost_estimate"), lang).strip()
+    groups = card.get("party_availability", [])
+    estimate = explanation(card.get("cost_estimate"), lang).strip() if not groups else ""
     if estimate:
         lines.append(estimate)
-    for group in card.get("party_availability", []):
+    for group in groups:
         status = {
             "available": ("мест достаточно", "enough places"),
             "unavailable": ("мест недостаточно", "too few places"),
             "unknown": ("количество мест не подтверждено", "availability is unconfirmed"),
         }[group["status"]][en]
-        lines.append(f"{'For' if en else 'Для'} {group['people']}: {status}")
+        lines.append(f"{'For' if en else 'Для'} {group['people']}: {status}." +
+                     explanation(group.get("cost_estimate"), lang))
     if card.get('cached'):lines.append(('Last checked: ' if en else 'Сохранённые данные от ')+card['checked'])
     return '\n'.join(lines)
 
@@ -78,11 +80,20 @@ def summary(c, p, request):
     lines = [
         ('Request: ' if en else 'Просьба: ') + request,
         f"№{c['id']} · " + (card['title'] if card else p.get('route', 'Виаполь')),
-        ('Group: ' if en else 'Участники: ') +
-        (' / '.join(map(str, p['party_sizes'])) if p.get('party_sizes') else str(p.get('people', '?'))),
+        ('Group: ' if en else 'Участники: ') + str(p.get('people', '?')),
         ('Contact: ' if en else 'Контакт: ') + p.get('phone', '—'),
         card_text(card, c['lang']) if card else p.get('start', '—'),
     ]
+    if sizes := p.get("party_sizes"):
+        confirmed, possible = sizes
+        additional = possible - confirmed
+        group = (f"{confirmed} confirmed, {additional} more may join." if en else
+                 f"{confirmed} подтвердили, ещё {additional} могут присоединиться.")
+        if date := p.get("party_decision_date"):
+            group += (" Decision expected on " if en else " Срок решения — ") + date + "."
+        group += (" Please verify whether participants can join later." if en else
+                  " Уточнить возможность присоединиться позже.")
+        lines.insert(3, group)
     if len(p.get("selected_departures", [])) > 1:
         label = "Combined itinerary" if en else "Совместный маршрут"
         lines.append(label + ": " + "; ".join(

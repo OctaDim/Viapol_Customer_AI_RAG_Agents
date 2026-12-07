@@ -81,6 +81,23 @@ def test_two_possible_group_sizes_prefer_departure_for_both(monkeypatch):
     assert "party_sizes" not in updated["profile"]
 
 
+def test_two_group_sizes_keep_distinct_fare_estimates_and_decision_date(monkeypatch, minsk_december_7):
+    from services.api.viapol.routing import summary
+
+    profile = {"route": "Несвиж", "start": "2026-12-09"}
+    departure = row("2026-12-09") | {"price_basis": "person"}
+    turn = graph_turn(monkeypatch, [departure], profile,
+                      "Двое едут точно, ещё двое решат завтра, бюджет 500 BYN за всех")
+    card, = turn["cards"]
+    first, second = card["party_availability"]
+    assert (first["cost_estimate"]["amount"], first["cost_estimate"]["status"]) == ("360", "within_budget")
+    assert (second["cost_estimate"]["amount"], second["cost_estimate"]["status"]) == ("720", "above_budget")
+    assert turn["profile"]["party_decision_date"] == "2026-12-08"
+    handoff = summary({"id": 1, "lang": "ru"}, turn["profile"] | {"chosen": card}, "Уточнить места")
+    assert "2 подтвердили, ещё 2 могут присоединиться" in handoff
+    assert "2026-12-08" in handoff
+
+
 @pytest.mark.parametrize(("text", "expected"), [
     ("сегодня", ("2026-12-07", "2026-12-07")),
     ("2 января", ("2027-01-02", "2027-01-02")),

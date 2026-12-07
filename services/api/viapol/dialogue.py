@@ -29,13 +29,16 @@ GROUP_ALTERNATIVES = re.compile(
     rf"\s+(?:или|or)\s+(?P<two>{COUNT_WORD})\b"
 )
 OPTIONAL_PEOPLE = re.compile(r"\b(?:реш\w*|возможн\w*|может|могут|не точно|might|may|possibly|decide)\b")
-DECISION_DATE = re.compile(r"\b(?:реш\w*|decide)\s+(?:сегодня|завтра|послезавтра|today|tomorrow|the day after tomorrow)\b")
 MINSK = ZoneInfo("Europe/Minsk")
 RUSSIAN_MONTHS = ("января", "февраля", "марта", "апреля", "мая", "июня", "июля", "августа",
                   "сентября", "октября", "ноября", "декабря")
 TRIP_DATE = re.compile(
     r"\b(?:(?P<iso>\d{4}-\d{2}-\d{2})|(?P<day>\d{1,2})\s+(?P<month>"
     + "|".join(RUSSIAN_MONTHS) + r")\b(?:\s+(?P<year>\d{4})\b(?!-\d))?)\b"
+)
+DECISION_DATE = re.compile(
+    r"\b(?:реш\w*|decide)\s+(?:(?:до|к|by|on)\s+)?(?P<when>" + TRIP_DATE.pattern
+    + r"|сегодня|завтра|послезавтра|today|tomorrow|the day after tomorrow)\b"
 )
 
 
@@ -222,6 +225,7 @@ def understand(t):
     if count is not None and not options:
         p["people"] = count
         p.pop("party_sizes", None)
+        p.pop("party_decision_date", None)
     pricing.extract(p, text)
     if options:
         p["people"] = options[0]
@@ -229,6 +233,7 @@ def understand(t):
             p["party_sizes"] = options
         else:
             p.pop("party_sizes", None)
+            p.pop("party_decision_date", None)
     phone=PHONE.search(text)
     if phone: p['phone']=phone[0].strip()
     routes=[dest for word,dest in ROUTES.items() if re.search(r'\b'+word,low)]
@@ -251,8 +256,15 @@ def understand(t):
             p["combine"] = True
             p["selected_departures"] = p.get("selected_departures") or [p["chosen"]]
     posted_at = t.get('posted_at') or datetime.now(MINSK)
+    today = posted_at.astimezone(MINSK).date()
+    if p.get("party_sizes") and options and (decision := DECISION_DATE.search(low)):
+        when = decision["when"]
+        if when in {"послезавтра", "the day after tomorrow"}:
+            p["party_decision_date"] = (today + timedelta(days=2)).isoformat()
+        elif deadline := trip_dates(when, today):
+            p["party_decision_date"] = deadline[0]
     date_text = DECISION_DATE.sub("", low) if options else low
-    if dates := trip_dates(date_text, posted_at.astimezone(MINSK).date()):
+    if dates := trip_dates(date_text, today):
         p['start'], end = dates
         if end is None:
             p.pop('end', None)
@@ -350,6 +362,22 @@ def retained_departures(profile):
             if departing is None or _identity(card) != _identity(departing)]
 
 
+def price_card(card, profile, cfg, rates):
+    card["cost_estimate"] = pricing.estimate(card, profile, cfg, rates)
+    adults, children = profile.get("adults"), profile.get("children", 0)
+    for group in card.get("party_availability", []):
+        people = group["people"]
+        group_profile = profile | {"people": people}
+        if adults is not None and adults + children > people:
+            group["cost_estimate"] = {"status": "unknown"}
+            continue
+        result = pricing.estimate(card, group_profile, cfg, rates)
+        if (result and adults is not None and adults + children < people and
+                result["status"] in {"within_budget", "missing_child_fare"}):
+            result["status"] = "missing_participant_fare"
+        group["cost_estimate"] = result
+
+
 def _matching(rows, profile, limit, connection=None):
     earliest = max(profile["start"], datetime.now(MINSK).date().isoformat())
     chosen = []
@@ -422,7 +450,7 @@ def build_graph(db):
         if p.get("budget"):
             rates = {}
             for card in cards:
-                card["cost_estimate"] = pricing.estimate(card, p, t["cfg"], rates)
+                price_card(card, p, t["cfg"], rates)
             cards.sort(key=lambda card: card["cost_estimate"]["status"] == "above_budget")
             cards = cards[:limit]
         elif p.get("reference_price"):
@@ -495,7 +523,7 @@ def build_graph(db):
             if conflict:
                 return conflict_reply(t, p, card, conflict)
         if p.get("budget"):
-            card["cost_estimate"] = pricing.estimate(card, p, t["cfg"], {})
+            price_card(card, p, t["cfg"], {})
         if previous["price"] != card["price"]:
             options = p.get("options", [])
             if any(option["key"] == key for option in options):

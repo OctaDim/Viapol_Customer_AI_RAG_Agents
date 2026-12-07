@@ -41,10 +41,34 @@ export function showCases(cases, activeCase, t) {
   control.value = activeCase ?? '';
 }
 
+function fareDetails(estimate, t) {
+  if (!estimate) return '';
+  const messages = {
+    unknown: 'fareUnknown',
+    missing_child_fare: 'fareMissingChild',
+    missing_participant_fare: 'fareMissingParticipant',
+    rate_unavailable: 'fareMissingRate',
+    above_budget: 'fareAboveBudget',
+    within_budget: 'fareWithinBudget',
+  };
+  return [
+    estimate.amount && `${t('fareSubtotal')} ${estimate.amount} ${estimate.currency}`,
+    messages[estimate.status] && t(messages[estimate.status]),
+    estimate.rate_date && `${t('fareRateDate')} ${estimate.rate_date}`,
+  ].filter(Boolean).join(' · ');
+}
+
 function partyAvailability(option, t) {
   const labels = {available: 'partyAvailable', unavailable: 'partyUnavailable', unknown: 'partyUnknown'};
   return (option.party_availability || []).map(group =>
     `${t('partyFor')} ${group.people}: ${t(labels[group.status])}`);
+}
+
+function fareRows(option, t) {
+  const groups = option.party_availability || [];
+  if (!groups.length) return [fareDetails(option.cost_estimate, t)].filter(Boolean);
+  return groups.filter(group => group.cost_estimate).map(group =>
+    `${t('partyFor')} ${group.people}: ${fareDetails(group.cost_estimate, t)}`);
 }
 
 export function showOptions(options, compare, settings, lang, t, pick) {
@@ -69,7 +93,7 @@ export function showOptions(options, compare, settings, lang, t, pick) {
       ['itinerary', option => option.route],
       ['date', option => formatDate(option.date, lang)],
       ['duration', option => option.duration_days],
-      ['price', option => option.price],
+      ['price', option => [option.price, ...fareRows(option, t)].filter(Boolean).join(' · ')],
       ['seats', option => [option.seats, ...partyAvailability(option, t)].filter(Boolean).join(' · ')],
     ];
     for (const [key, value] of columns) {
@@ -103,6 +127,7 @@ export function showOptions(options, compare, settings, lang, t, pick) {
       ].filter(Boolean).join(' · ')));
     }
     for (const group of partyAvailability(option, t)) card.append(tag('p', group));
+    for (const fare of fareRows(option, t)) card.append(tag('p', fare));
     const select = tag('button', t('pick'));
     select.type = 'button';
     select.addEventListener('click', () => pick(option));

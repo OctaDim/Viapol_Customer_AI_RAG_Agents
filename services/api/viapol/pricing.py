@@ -119,6 +119,9 @@ def explanation(estimate, lang):
     if status == "missing_child_fare":
         body += (" The child fare is not published. Staff will confirm whether the trip fits your budget." if en else
                  " Детский тариф не опубликован. Сотрудник уточнит его и проверит, укладывается ли поездка в ваш бюджет.")
+    elif status == "missing_participant_fare":
+        body += (" Staff will verify fares for the remaining participants." if en else
+                 " Сотрудник уточнит тарифы остальных участников.")
     elif status == "above_budget":
         body += (" Above the stated budget." if en else " Этот вариант превышает указанный бюджет.")
     elif status == "rate_unavailable":
