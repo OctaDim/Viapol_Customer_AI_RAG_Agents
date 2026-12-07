@@ -285,6 +285,11 @@ def finish_late(query_id,future):
                                [[{"text":"Основание ответа","callback_data":f"/kbsource {query_id}"}]])
                 else:
                     public(db,c,'ai',excerpt)
+                    if c['mode'] == 'ai':
+                        db.execute("""
+                            UPDATE cases SET state=jsonb_set(state,'{handoff_addendum}',to_jsonb(%s::text))
+                            WHERE id=%s
+                        """, (excerpt, c['id']))
                     resolve_waiting_question(db,c,query_id,row['turn_id'],fragment,excerpt)
                 selected=True
         db.execute("UPDATE kb_queries SET state='done',completed=now(),selected=%s WHERE id=%s",(Jsonb(fragment) if selected else None,query_id))

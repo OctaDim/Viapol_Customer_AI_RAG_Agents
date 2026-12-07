@@ -107,6 +107,52 @@ def test_late_result_rechecks_current_question_and_hides_document(client, follow
     assert source["selected"] == (fragment if expected else None)
 
 
+def test_late_knowledge_does_not_postpone_inactivity_handoff(client):
+    from services.api.viapol import jobs, routing
+
+    query_id = uuid4()
+    request = {"question": "lunch", "route": "Nesvizh", "departure": "2032-06-01"}
+    state = {"phone": "+375 00 000 00 00", "chosen": {
+        "date": request["departure"], "route": request["route"],
+        "title": "Nesvizh", "price": "100 BYN", "seats": "6",
+    }}
+    with store.connect() as db:
+        case = store.channel_case(db, "telegram", "100", "en")
+        case_id = case["id"]
+        cfg = store.config(db)
+        cfg["team"]["administrator_telegram_ids"] = [800]
+        db.execute("UPDATE settings SET value=%s", (Jsonb(cfg),))
+        store.sync_staff(db, cfg)
+        db.execute("UPDATE cases SET last_tourist=now()-interval '61 minutes' WHERE id=%s", (case_id,))
+        tourist = store.message(db, case_id, "tourist", "Is lunch included?")
+        db.execute("UPDATE messages SET created_at=now()-interval '61 minutes' WHERE id=%s", (tourist,))
+        db.execute("INSERT INTO kb_queries(id,case_id,turn_id,query,state) VALUES(%s,%s,%s,%s,'pending')",
+                   (query_id, case_id, tourist, Jsonb(request)))
+        db.execute("ALTER TABLE messages ALTER COLUMN created_at SET DEFAULT now()-interval '60 minutes'")
+        routing.publish_turn(db, case, "Is lunch included?", cfg, {"profile": state, "reply": "I will check."})
+        db.execute("ALTER TABLE messages ALTER COLUMN created_at SET DEFAULT now()-interval '15 minutes'")
+
+    fragment = request | {"document_id": "DOC-19", "title": "June menu",
+                          "text": "Lunch includes a vegetarian option."}
+    result = Future()
+    result.set_result([fragment])
+    knowledge.finish_late(query_id, result)
+    with store.connect() as db:
+        db.execute("ALTER TABLE messages ALTER COLUMN created_at SET DEFAULT now()")
+        messages = db.execute("SELECT body, primary_answer FROM messages WHERE author='ai' ORDER BY id").fetchall()
+        assert messages == [
+            {"body": "I will check.", "primary_answer": True},
+            {"body": fragment["text"], "primary_answer": False},
+        ]
+        cfg["handoff"]["tourist_inactivity_minutes"] = 120
+        db.execute("UPDATE settings SET value=%s", (Jsonb(cfg),))
+        assert jobs.run(db, "inactivity") == 1
+        assert jobs.run(db, "inactivity") == 0
+        assert db.execute("SELECT count(*) AS n FROM transfers WHERE case_id=%s", (case_id,)).fetchone()["n"] == 1
+        summary = db.execute("SELECT args->>'text' AS text FROM outbox WHERE transfer IS NOT NULL").fetchone()
+        assert fragment["text"] in summary["text"]
+
+
 def test_incident_edits_the_existing_administrator_message(client):
     with store.connect() as db:
         cfg = store.config(db)

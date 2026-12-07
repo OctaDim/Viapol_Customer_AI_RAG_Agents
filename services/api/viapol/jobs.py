@@ -55,9 +55,11 @@ def run(db,name,scheduled=False,*,operation=None):
     if name=='health-check':
         from .availability import health_check
         return health_check(db,cfg)
-    cases=db.execute("""SELECT c.* FROM cases c WHERE mode='ai' AND state ? 'phone' AND last_tourist <=
-        (SELECT max(created_at) FROM messages WHERE case_id=c.id AND author='ai') AND
-        (SELECT max(created_at) FROM messages WHERE case_id=c.id AND author='ai')<=now()-%s*interval '1 minute' FOR UPDATE SKIP LOCKED""",(cfg['handoff']['tourist_inactivity_minutes'],)).fetchall()
+    cases=db.execute("""
+        SELECT c.* FROM cases c WHERE mode='ai' AND state ? 'phone' AND inactivity_due_at<=now()
+            AND last_tourist <= (SELECT max(created_at) FROM messages WHERE case_id=c.id AND primary_answer)
+        FOR UPDATE SKIP LOCKED
+    """).fetchall()
     for c in cases:routing.handoff(db,c,c['state'],'Обратный звонок / Callback',cfg)
     return len(cases)
 

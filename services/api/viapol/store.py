@@ -101,13 +101,13 @@ def password_ok(value, encoded):
     return secrets.compare_digest(actual, expected)
 
 
-def message(db, case_id, author, body, public=True, actor=None):
+def message(db, case_id, author, body, public=True, actor=None, *, primary_answer=False):
     if public and author in {"staff","admin"}:
         # Cross-case browser notifications need an ID ordered with visible commits.
         db.execute("SELECT pg_advisory_xact_lock(58291341)")
     return db.execute(
-        "INSERT INTO messages(case_id,author,body,public,actor) VALUES(%s,%s,%s,%s,%s) RETURNING id",
-        (case_id, author, body, public, actor),
+        "INSERT INTO messages(case_id,author,body,public,actor,primary_answer) VALUES(%s,%s,%s,%s,%s,%s) RETURNING id",
+        (case_id, author, body, public, actor, primary_answer),
     ).fetchone()["id"]
 
 

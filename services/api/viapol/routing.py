@@ -16,9 +16,9 @@ def queue(db, bot, chat, method, args, case=None, topic=False, transfer=None, se
     return result['id']
 
 
-def public(db,c,author,body,buttons=None,selection_version=None,actor=None):
+def public(db,c,author,body,buttons=None,selection_version=None,actor=None,*,primary_answer=False):
     actor = actor if actor is not None else c.get("owner") if author == "staff" else None
-    ident = message(db,c['id'],author,body,actor=actor)
+    ident = message(db,c['id'],author,body,actor=actor,primary_answer=primary_answer)
     for channel in db.execute("SELECT identity FROM channels WHERE kind='telegram' AND case_id=%s",(c['id'],)):
         args={'text':body}
         if buttons:args['reply_markup']={'inline_keyboard':buttons}
@@ -86,6 +86,9 @@ def summary(c, p, request):
         label = "Combined itinerary" if en else "Совместный маршрут"
         lines.append(label + ": " + "; ".join(
             item["title"] + " · " + item["date"] for item in p["selected_departures"]))
+    if addendum := p.get("handoff_addendum"):
+        label = "Additional information already sent" if en else "Дополнение уже отправлено туристу"
+        lines.append(label + "\n" + addendum)
     if p.get("budget"):
         budget = p["budget"]
         label = "Declared budget" if en else "Бюджет туриста"
@@ -222,7 +225,14 @@ def publish_turn(db,c,text,cfg,turn):
         p.pop('actions', None)
     if first_reply:
         buttons.append([{'text':'Continue in…' if en else 'Продолжить в…','callback_data':'/continue'}])
-    reply_id = public(db,c,'ai',reply,buttons=buttons,selection_version=selection_version)
+    primary_answer = turn.get('primary_answer', True)
+    reply_id = public(db,c,'ai',reply,buttons=buttons,selection_version=selection_version,primary_answer=primary_answer)
+    if primary_answer and c['mode'] == 'ai':
+        p.pop('handoff_addendum', None)
+        db.execute("""
+            UPDATE cases c SET inactivity_due_at=m.created_at+%s*interval '1 minute'
+            FROM messages m WHERE c.id=%s AND m.id=%s
+        """, (cfg['handoff']['tourist_inactivity_minutes'], c['id'], reply_id))
     if turn.get('answer_basis'):
         book_answer_audit(db,c,p,text,reply,turn['answer_basis'])
     for card in turn.get('cards',[]):
