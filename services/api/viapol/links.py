@@ -1,4 +1,5 @@
 import secrets
+from .delivery import CASE_NOT_EXPIRED, retention_parameters
 from .store import config,digest
 
 
@@ -17,15 +18,21 @@ def create(db,case,kind,identity,target):
 
 def claim(db,raw,target,identity):
     code=secrets.token_hex(4)
-    claimed=db.execute('UPDATE links SET claimant=%s,code_hash=%s WHERE token=%s AND target=%s AND claimant IS NULL AND expires>now() AND NOT used RETURNING case_id',
-                       (identity,digest(code),digest(raw),target)).fetchone()
+    claimed=db.execute(f"""
+        UPDATE links l SET claimant=%s,code_hash=%s FROM cases c
+        WHERE l.case_id=c.id AND token=%s AND target=%s AND claimant IS NULL AND expires>now()
+          AND NOT used AND ({CASE_NOT_EXPIRED}) RETURNING l.case_id
+    """, (identity,digest(code),digest(raw),target,*retention_parameters(config(db)))).fetchone()
     if not claimed:raise ValueError('Link expired or used')
     return code
 
 
 def confirm(db,kind,identity,code):
-    link=db.execute('UPDATE links SET used=true WHERE source_kind=%s AND source_identity=%s AND code_hash=%s AND NOT used AND expires>now() RETURNING *',
-                    (kind,identity,digest(code.strip()))).fetchone()
+    link=db.execute(f"""
+        UPDATE links l SET used=true FROM cases c
+        WHERE l.case_id=c.id AND source_kind=%s AND source_identity=%s AND code_hash=%s AND NOT used
+          AND expires>now() AND ({CASE_NOT_EXPIRED}) RETURNING l.*
+    """, (kind,identity,digest(code.strip()),*retention_parameters(config(db)))).fetchone()
     if not link:raise ValueError('Invalid or expired code')
     target='telegram' if link['target']=='telegram' else 'web'
     row=db.execute('SELECT case_id FROM channels WHERE kind=%s AND identity=%s FOR UPDATE',(target,link['claimant'])).fetchone()

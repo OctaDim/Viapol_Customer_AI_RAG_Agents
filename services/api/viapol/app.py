@@ -13,6 +13,7 @@ from starlette.datastructures import Headers
 
 from . import catalog, ingress, routing, store, telegram_receivers
 from .admin import router as admin_router
+from .delivery import CASE_NOT_EXPIRED, retention_parameters
 from .web import router as web_router
 
 
@@ -140,6 +141,12 @@ def next_command(bot:Bot, wait:bool=False):
 
 def claim_command(bot):
     with store.connect() as db:
+        cfg = store.config(db)
+        db.execute(f"""
+            UPDATE outbox o SET status='expired' FROM cases c
+            WHERE o.bot=%s AND o.case_id=c.id AND o.status='ready'
+                AND NOT ({CASE_NOT_EXPIRED}) AND (NOT o.send_started OR o.deadline<now())
+        """, (bot, *retention_parameters(cfg)))
         # A recommendation revoked before Telegram delivery must neither be sent
         # nor block the following up-to-date selection.
         db.execute("""UPDATE outbox o SET status='superseded' FROM cases c
@@ -164,7 +171,7 @@ def claim_command(bot):
         if cmd['method']!='answerCallbackQuery':args['chat_id']=cmd['target']
         lease=uuid.uuid4()
         db.execute("UPDATE outbox SET lease=%s,send_started=false,deadline=now()+%s*interval '1 second' WHERE id=%s",
-                   (lease,store.config(db)['transport']['lease_seconds'],cmd['id']))
+                   (lease,cfg['transport']['lease_seconds'],cmd['id']))
         return {'id':cmd['id'],'lease':str(lease),'method':cmd['method'],'args':args}
 
 
@@ -183,10 +190,16 @@ def begin(bot:Bot,command:int,body:Ack):
             raise HTTPException(409)
         if cmd['status']!='ready' or cmd['send_started']:
             return {'send':False}
+        cfg = store.config(db)
+        if cmd["case_id"] and not db.execute(f"""
+            SELECT 1 FROM cases c WHERE c.id=%s AND ({CASE_NOT_EXPIRED})
+        """, (cmd["case_id"], *retention_parameters(cfg))).fetchone():
+            db.execute("UPDATE outbox SET status='expired' WHERE id=%s", (command,))
+            return {'send':False}
         if bot == 'staff' and (cmd['admin_summary'] or db.execute(
             'SELECT 1 FROM failure_notices WHERE command=%s',(command,)).fetchone()):
             from .staff_access import administrator_chats
-            if cmd['target'] not in administrator_chats(db,store.config(db)):
+            if cmd['target'] not in administrator_chats(db,cfg):
                 db.execute("UPDATE outbox SET status='revoked' WHERE id=%s",(command,))
                 return {'send':False}
         if cmd['selection_version'] is not None:

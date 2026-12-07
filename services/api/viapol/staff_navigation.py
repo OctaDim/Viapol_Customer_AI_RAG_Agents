@@ -4,6 +4,7 @@ from uuid import UUID, uuid4
 
 from psycopg.types.json import Jsonb
 
+from .delivery import CASE_NOT_EXPIRED, retention_parameters
 from .routing import ensure_topic, queue
 from .staff_access import administrator_chats
 from .store import config
@@ -177,8 +178,9 @@ def list_cases(db, chat, name, arg, cfg):
     buttons = []
     lines = []
     if name == "/all":
-        records = db.execute("SELECT * FROM cases ORDER BY last_tourist DESC,id DESC LIMIT %s OFFSET %s",
-                             (limit + 1, offset)).fetchall()
+        records = db.execute(f"""
+            SELECT c.* FROM cases c WHERE ({CASE_NOT_EXPIRED}) ORDER BY last_tourist DESC,id DESC LIMIT %s OFFSET %s
+        """, (*retention_parameters(cfg), limit + 1, offset)).fetchall()
         heading = "Все диалоги"
         for case in records[:limit]:
             label = f"№{case['id']} · {route(case)}"
@@ -186,13 +188,13 @@ def list_cases(db, chat, name, arg, cfg):
             buttons.append([case_button(db, case, chat, label, cfg)])
     else:
         urgent = name == "/urgent"
-        records = db.execute("""
+        records = db.execute(f"""
             SELECT t.id AS task_id,t.kind,t.urgent,m.actor AS waiting_actor,c.*
             FROM tasks t JOIN cases c ON c.id=t.case_id
             LEFT JOIN messages m ON m.id=t.question
-            WHERE t.staff_id=%s AND t.closed IS NULL AND (%s=false OR t.urgent)
+            WHERE t.staff_id=%s AND t.closed IS NULL AND (%s=false OR t.urgent) AND ({CASE_NOT_EXPIRED})
             ORDER BY t.opened,t.id LIMIT %s OFFSET %s
-        """, (chat, urgent, limit + 1, offset)).fetchall()
+        """, (chat, urgent, *retention_parameters(cfg), limit + 1, offset)).fetchall()
         heading = "Нужен мой ответ · только срочные" if urgent else "Нужен мой ответ"
         for case in records[:limit]:
             label = f"№{case['id']} · {route(case)}"
@@ -221,11 +223,11 @@ def list_cases(db, chat, name, arg, cfg):
 def save_draft(db, chat, text, cfg):
     ident = uuid4()
     db.execute("INSERT INTO staff_drafts(id,chat,body) VALUES(%s,%s,%s)", (ident, chat, text))
-    cases = db.execute("""
+    cases = db.execute(f"""
         SELECT c.* FROM cases c JOIN topics t ON t.case_id=c.id AND t.staff_id=%s
-        WHERE (c.mode='human' AND c.owner=%s) OR c.mode='waiting'
+        WHERE ((c.mode='human' AND c.owner=%s) OR c.mode='waiting') AND ({CASE_NOT_EXPIRED})
         ORDER BY c.last_tourist DESC,c.id DESC LIMIT %s
-    """, (chat, chat, cfg["handoff"]["staff_history_page_size"])).fetchall()
+    """, (chat, chat, *retention_parameters(cfg), cfg["handoff"]["staff_history_page_size"])).fetchall()
     buttons = [[{"text": f"№{case['id']} · {route(case)}"[:64],
                  "callback_data": f"/draft {ident} {case['id']}"}] for case in cases]
     buttons.append([{"text": "Все диалоги", "callback_data": "/all"}])
@@ -245,10 +247,10 @@ def draft_action(db, chat, name, arg, cfg):
     case_id = (int(choice) if choice.isdecimal() and len(choice) < 19 else None) if name == "/draft" else draft["case_id"]
     if case_id is None:
         return
-    case = db.execute("""
+    case = db.execute(f"""
         SELECT c.* FROM cases c JOIN topics t ON t.case_id=c.id
-        WHERE c.id=%s AND t.staff_id=%s AND t.thread IS NOT NULL FOR UPDATE OF c
-    """, (case_id, chat)).fetchone()
+        WHERE c.id=%s AND t.staff_id=%s AND t.thread IS NOT NULL AND ({CASE_NOT_EXPIRED}) FOR UPDATE OF c
+    """, (case_id, chat, *retention_parameters(cfg))).fetchone()
     if not case or case["mode"] not in ("human", "waiting") or case["owner"] not in (None, chat):
         private_message(db, chat, "Эта тема недоступна. Черновик сохранён.")
         return
@@ -286,7 +288,8 @@ def navigate(db, chat, text, thread, cfg):
         list_cases(db, chat, name, arg, cfg)
     elif name == "/open":
         if arg.isdecimal() and len(arg) < 19:
-            case = db.execute("SELECT * FROM cases WHERE id=%s", (int(arg),)).fetchone()
+            case = db.execute(f"SELECT c.* FROM cases c WHERE c.id=%s AND ({CASE_NOT_EXPIRED})",
+                              (int(arg), *retention_parameters(cfg))).fetchone()
             if case:
                 case_card(db, case, chat, cfg)
     elif name in ("/draft", "/send-draft", "/edit-draft"):

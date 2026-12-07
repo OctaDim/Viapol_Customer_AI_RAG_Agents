@@ -5,6 +5,7 @@ from zoneinfo import ZoneInfo
 
 from psycopg.types.json import Jsonb
 from . import dialogue
+from .delivery import CASE_NOT_EXPIRED, retention_parameters
 from .store import channel_case, config, message
 from .staff_access import administrator_chats
 
@@ -376,10 +377,11 @@ def handle(db,bot,update):
                 elif text.startswith('/confirm '):
                     links.confirm(db,'telegram',str(chat_id),text.split()[1]);reply='OK'
                 elif text=='/cases':
-                    nums = db.execute("""
-                        SELECT case_id FROM memberships WHERE kind='telegram' AND identity=%s
-                        ORDER BY case_id DESC LIMIT %s
-                    """, (str(chat_id), cfg['handoff']['staff_history_page_size'])).fetchall()
+                    nums = db.execute(f"""
+                        SELECT m.case_id FROM memberships m JOIN cases c ON c.id=m.case_id
+                        WHERE m.kind='telegram' AND m.identity=%s AND ({CASE_NOT_EXPIRED})
+                        ORDER BY m.case_id DESC LIMIT %s
+                    """, (str(chat_id), *retention_parameters(cfg), cfg['handoff']['staff_history_page_size'])).fetchall()
                     choices = [[{'text':f"№{row['case_id']}", 'callback_data':f"/switch {row['case_id']}"}] for row in nums]
                     queue(db,bot,chat_id,'sendMessage',{
                         'text':'My conversations' if c['lang']=='en' else 'Мои диалоги',
@@ -388,9 +390,13 @@ def handle(db,bot,update):
                     return
                 elif text.startswith('/switch '):
                     num=int(text.split()[1])
-                    if not db.execute("SELECT FROM memberships WHERE kind='telegram' AND identity=%s AND case_id=%s",(str(chat_id),num)).fetchone():raise ValueError()
+                    active = db.execute(f"""
+                        SELECT c.* FROM memberships m JOIN cases c ON c.id=m.case_id
+                        WHERE m.kind='telegram' AND m.identity=%s AND m.case_id=%s AND ({CASE_NOT_EXPIRED})
+                    """, (str(chat_id), num, *retention_parameters(cfg))).fetchone()
+                    if not active:
+                        raise ValueError()
                     db.execute("UPDATE channels SET case_id=%s WHERE kind='telegram' AND identity=%s",(num,str(chat_id)))
-                    active = db.execute('SELECT * FROM cases WHERE id=%s',(num,)).fetchone()
                     queue(db,bot,chat_id,'sendMessage',tourist_history(db,active,'',cfg),num)
                     return
                 else:
@@ -413,11 +419,16 @@ def handle(db,bot,update):
     from .staff_navigation import navigate, refresh_cards
     if navigate(db,chat_id,text,m.get('message_thread_id'),cfg):
         return
-    c=db.execute('SELECT c.* FROM topics t JOIN cases c ON c.id=t.case_id WHERE t.staff_id=%s AND t.thread=%s FOR UPDATE OF c',(chat_id,m.get('message_thread_id'))).fetchone()
+    c=db.execute(f"""
+        SELECT c.*, ({CASE_NOT_EXPIRED}) AS history_available FROM topics t JOIN cases c ON c.id=t.case_id
+        WHERE t.staff_id=%s AND t.thread=%s FOR UPDATE OF c
+    """, (*retention_parameters(cfg), chat_id, m.get('message_thread_id'))).fetchone()
     if not c:
         if m.get('message_thread_id') is not None:
             # Recovery may resolve the association after a delayed creation receipt.
             raise ValueError('Unmapped staff message thread')
+        return
+    if not c["history_available"]:
         return
     from .team import command
     if command(db,c,chat_id,text,cfg):

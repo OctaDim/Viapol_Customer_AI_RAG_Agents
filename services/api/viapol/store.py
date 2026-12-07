@@ -112,10 +112,19 @@ def message(db, case_id, author, body, public=True, actor=None, *, primary_answe
 
 
 def channel_case(db, kind, identity, lang):
+    from .delivery import CASE_NOT_EXPIRED, retention_parameters
+
     # Serialise creation and updates for the same external identity.
     db.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s,0))", (kind + ":" + identity,))
-    case = db.execute("SELECT c.* FROM cases c JOIN channels h ON c.id=h.case_id WHERE h.kind=%s AND h.identity=%s FOR UPDATE OF c", (kind, identity)).fetchone()
+    retention = retention_parameters(config(db))
+    case = db.execute(f"""
+        SELECT c.* FROM cases c JOIN channels h ON c.id=h.case_id
+        WHERE h.kind=%s AND h.identity=%s AND ({CASE_NOT_EXPIRED}) FOR UPDATE OF c
+    """, (kind, identity, *retention)).fetchone()
     if case is None:
         case = db.execute("INSERT INTO cases(lang) VALUES(%s) RETURNING *", (lang,)).fetchone()
-        db.execute("INSERT INTO channels VALUES(%s,%s,%s)", (kind, identity, case["id"]))
+        db.execute("""
+            INSERT INTO channels VALUES(%s,%s,%s)
+            ON CONFLICT (kind,identity) DO UPDATE SET case_id=excluded.case_id
+        """, (kind, identity, case["id"]))
     return case

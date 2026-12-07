@@ -3,6 +3,17 @@ from . import store
 from .staff_access import administrator_chats
 
 
+CASE_NOT_EXPIRED = """
+    c.last_tourist > now() - (CASE WHEN c.admin_delivered_at IS NULL
+        THEN %s ELSE %s END) * interval '1 day'
+"""
+
+
+def retention_parameters(cfg):
+    limits = cfg["conversation"]
+    return limits["history_retention_days"], limits["admin_history_retention_days"]
+
+
 def record_public_delivery(db, ident, delivered_at):
     message = db.execute(
         "SELECT case_id,created_at,author FROM messages WHERE id=%s AND public", (ident,)
@@ -76,14 +87,12 @@ def case_totals(db, zone):
 
 
 def expire_cases(db, cfg):
-    limits = cfg["conversation"]
     zone = cfg["work_calendar"]["timezone"]
     # Lock cases first, so a concurrent input either extends retention or sees expiry.
     deleted = db.execute(f"""
         WITH eligible AS (
             SELECT c.id FROM cases c
-            WHERE last_tourist<now() - (CASE WHEN admin_delivered_at IS NULL
-                THEN %s ELSE %s END) * interval '1 day'
+            WHERE NOT ({CASE_NOT_EXPIRED})
             FOR UPDATE SKIP LOCKED
         ), aggregation AS (
             {CASE_METRIC_ROWS}
@@ -96,7 +105,7 @@ def expire_cases(db, cfg):
                 SET total=monthly_case_totals.total+excluded.total
         )
         DELETE FROM cases WHERE id IN (SELECT id FROM eligible)
-    """, (limits["history_retention_days"], limits["admin_history_retention_days"], zone, zone)).rowcount
+    """, (*retention_parameters(cfg), zone, zone)).rowcount
     db.execute("""
         DELETE FROM web_sessions w WHERE NOT EXISTS (
             SELECT 1 FROM channels h WHERE h.kind='web' AND h.identity=w.identity

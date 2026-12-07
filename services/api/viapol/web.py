@@ -12,6 +12,7 @@ from pydantic import AwareDatetime, BaseModel, Field
 from starlette.responses import StreamingResponse
 
 from . import ingress, links, store, web_receipts
+from .delivery import CASE_NOT_EXPIRED, retention_parameters
 
 router = APIRouter(prefix="/v1")
 Channel = Literal["widget", "pwa"]
@@ -61,13 +62,18 @@ def session_key(authorization: str = Header("")):
 
 
 def case_for(db, key, number=None, lock=False):
-    active = db.execute("SELECT case_id FROM channels WHERE kind='web' AND identity=%s",
-                        (key,)).fetchone()
-    if not active:
-        active = db.execute("""
+    retention = retention_parameters(store.config(db))
+    active = db.execute(f"""
+        SELECT h.case_id, ({CASE_NOT_EXPIRED}) AS live FROM channels h JOIN cases c ON c.id=h.case_id
+        WHERE h.kind='web' AND h.identity=%s
+    """, (*retention, key)).fetchone()
+    if not active or (number is None and not active["live"]):
+        fallback = db.execute(f"""
             SELECT m.case_id FROM memberships m JOIN cases c ON c.id=m.case_id
-            WHERE m.kind='web' AND m.identity=%s ORDER BY c.last_tourist DESC, m.case_id DESC LIMIT 1
-        """, (key,)).fetchone()
+            WHERE m.kind='web' AND m.identity=%s AND ({CASE_NOT_EXPIRED})
+            ORDER BY c.last_tourist DESC, m.case_id DESC LIMIT 1
+        """, (key, *retention)).fetchone()
+        active = fallback or active
     if not active:
         raise HTTPException(401)
     case = active["case_id"] if number is None else number
@@ -78,8 +84,8 @@ def case_for(db, key, number=None, lock=False):
         ).fetchone()
         if not accessible:
             raise HTTPException(403)
-    row = db.execute("SELECT * FROM cases WHERE id=%s" + (" FOR UPDATE" if lock else ""),
-                     (case,)).fetchone()
+    row = db.execute(f"SELECT c.* FROM cases c WHERE c.id=%s AND ({CASE_NOT_EXPIRED})"
+                     + (" FOR UPDATE" if lock else ""), (case, *retention)).fetchone()
     if not row:
         raise HTTPException(410)
     return row
@@ -196,16 +202,18 @@ def stream_batch(key, case, after, notice_after):
     with store.connect() as db:
         case_for(db, key, case)
         rows = history(db, case, after)
-        notices = db.execute("""
+        notices = db.execute(f"""
             SELECT m.id, m.case_id AS case
             FROM messages m JOIN memberships a ON a.case_id=m.case_id
+            JOIN cases c ON c.id=m.case_id
             WHERE a.kind='web' AND a.identity=%s AND m.case_id<>%s AND m.public
                 AND m.author IN ('staff','admin') AND m.id>%s
+                AND ({CASE_NOT_EXPIRED})
                 AND NOT EXISTS (
                     SELECT 1 FROM web_receipts receipt JOIN web_sessions w ON w.channel=receipt.channel
                     WHERE receipt.message=m.id AND w.identity=a.identity
                 ) ORDER BY m.id
-        """, (key, case, notice_after)).fetchall()
+        """, (key, case, notice_after, *retention_parameters(store.config(db)))).fetchall()
         active = db.execute("""
             SELECT phase,failed,attempt_id FROM inbox
             WHERE case_id=%s AND NOT done ORDER BY created_at,seq::numeric LIMIT 1
@@ -309,10 +317,10 @@ def link_claim(body: ClaimLink, key=Depends(session_key)):
 def link_status(body: ClaimLink, key=Depends(session_key)):
     with store.connect() as db:
         case_for(db,key)
-        link = db.execute("""
-            SELECT case_id,used,expires>now() AS active FROM links
-            WHERE token=%s AND target=%s AND claimant=%s
-        """, (store.digest(body.token),body.target,key)).fetchone()
+        link = db.execute(f"""
+            SELECT case_id,used,expires>now() AS active FROM links l JOIN cases c ON c.id=l.case_id
+            WHERE token=%s AND target=%s AND claimant=%s AND ({CASE_NOT_EXPIRED})
+        """, (store.digest(body.token),body.target,key, *retention_parameters(store.config(db)))).fetchone()
         if not link or not (link["active"] or link["used"]):
             raise HTTPException(410)
         return ({"confirmed": True,"case": link["case_id"]} if link["used"]
@@ -333,8 +341,10 @@ def link_confirm(body: Code, key=Depends(session_key)):
 def cases(key=Depends(session_key)):
     with store.connect() as db:
         current = case_for(db, key)
-        memberships = db.execute(
-            "SELECT case_id FROM memberships WHERE kind='web' AND identity=%s", (key,))
+        memberships = db.execute(f"""
+            SELECT m.case_id FROM memberships m JOIN cases c ON c.id=m.case_id
+            WHERE m.kind='web' AND m.identity=%s AND ({CASE_NOT_EXPIRED})
+        """, (key, *retention_parameters(store.config(db))))
         return sorted({current["id"], *(row["case_id"] for row in memberships)})
 
 

@@ -132,6 +132,34 @@ def test_expired_active_case_preserves_linked_access(client):
     assert client.post(f"/v1/cases/{first}", headers=widget).status_code == 200
 
 
+@pytest.mark.parametrize(("days", "admin_copy", "allowed"), [
+    (179, False, True),
+    (180, False, False),
+    (364, True, True),
+    (365, True, False),
+])
+def test_retention_blocks_expired_history_before_cleanup(client, days, admin_copy, allowed):
+    current, pwa = new_session(client, "pwa")
+    previous, widget = new_session(client, "widget")
+    assert link(client, widget, pwa, "pwa") == previous
+    with store.connect() as db:
+        db.execute("""
+            UPDATE cases SET last_tourist=now()-%s*interval '1 day',
+                admin_delivered_at=CASE WHEN %s THEN now() END
+            WHERE id=%s
+        """, (days, admin_copy, previous))
+        store.message(db, previous, "tourist", "Earlier conversation")
+    history = client.get(f"/v1/history?case={previous}", headers=pwa)
+    listing = client.get("/v1/cases", headers=pwa)
+    if allowed:
+        assert history.json()["messages"][0]["body"] == "Earlier conversation"
+        assert listing.json() == sorted([current, previous])
+    else:
+        assert history.status_code == 410
+        assert listing.json() == [current]
+        assert client.get("/v1/history", headers=pwa).json()["case"] == current
+
+
 @pytest.mark.parametrize('web_channel', ['widget', 'pwa'])
 @pytest.mark.parametrize('source', ['web', 'telegram'])
 def test_telegram_web_connection_requires_source_confirmation(client, web_channel, source):

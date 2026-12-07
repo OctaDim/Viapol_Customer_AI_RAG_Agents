@@ -404,7 +404,8 @@ def test_existing_prototype_migrates_in_place_with_pending_topic(client,monkeypa
                 cfg['staff']['telegram_ids']=[700]
                 db.execute("INSERT INTO settings(value,revision) VALUES(%s,7)",(Jsonb(cfg),))
                 store.sync_staff(db,cfg)
-                case=store.channel_case(db,'telegram','201','ru')
+                case = db.execute("INSERT INTO cases(lang) VALUES('ru') RETURNING id").fetchone()
+                db.execute("INSERT INTO channels VALUES('telegram','201',%s)", (case["id"],))
                 db.execute("INSERT INTO topics(staff_id,case_id,thread) VALUES(700,%s,2011)",(case['id'],))
                 db.execute("INSERT INTO inbox(bot,seq,event) VALUES('public','915',%s)",(Jsonb(update(915,201,'Здравствуйте')),))
             store.setup(); store.setup()

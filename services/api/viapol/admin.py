@@ -14,6 +14,7 @@ from psycopg.types.json import Jsonb
 from pydantic import BaseModel, ConfigDict, Field, SecretStr
 
 from . import admin_sessions, admin_settings, staff_access, store, telegram_receivers
+from .delivery import CASE_NOT_EXPIRED, retention_parameters
 
 router = APIRouter(prefix="/admin")
 basic = HTTPBasic(auto_error=False)
@@ -300,7 +301,8 @@ CASE_FILTER = """
 @router.get("/cases")
 def cases(category: str = "", account=Depends(admin)):
     with store.connect() as db:
-        admins = staff_access.historical_administrator_chats(db, store.config(db))
+        cfg = store.config(db)
+        admins = staff_access.historical_administrator_chats(db, cfg)
         return db.execute("""
             SELECT c.id,c.lang,c.mode,c.owner,c.last_tourist,c.escalated,c.escalated_at,
                    c.escalation_reason,c.state->>'route' AS route,
@@ -308,10 +310,10 @@ def cases(category: str = "", account=Depends(admin)):
             FROM cases c LEFT JOIN LATERAL (
                 SELECT outcome,alerted,answered,due_at,delivery_alerted_at FROM transfers
                 WHERE case_id=c.id ORDER BY opened DESC,id DESC LIMIT 1
-            ) t ON true WHERE """ + CASE_FILTER + """
-              AND (%s='' OR c.escalated=(%s='timeout'))
+            ) t ON true WHERE """ + CASE_FILTER + f"""
+              AND (%s='' OR c.escalated=(%s='timeout')) AND ({CASE_NOT_EXPIRED})
             ORDER BY c.last_tourist DESC
-        """, (admins, category, category)).fetchall()
+        """, (admins, category, category, *retention_parameters(cfg))).fetchall()
 
 
 @router.get("/reports/cases")
@@ -327,8 +329,9 @@ def case_report(account=Depends(admin)):
 def case_details(ident: int, account=Depends(admin)):
     with store.connect() as db:
         cfg = store.config(db)
-        case = db.execute("SELECT c.* FROM cases c WHERE c.id=%s AND " + CASE_FILTER,
-                          (ident, staff_access.historical_administrator_chats(db, cfg))).fetchone()
+        case = db.execute(f"SELECT c.* FROM cases c WHERE c.id=%s AND {CASE_FILTER} AND ({CASE_NOT_EXPIRED})",
+                          (ident, staff_access.historical_administrator_chats(db, cfg),
+                           *retention_parameters(cfg))).fetchone()
         if case is None:
             raise HTTPException(404)
         messages = db.execute("""
@@ -358,9 +361,11 @@ def review_case(ident: int, body: CaseReview, account=Depends(admin)):
         cfg = store.config(db)
         if body.reason not in cfg["team"]["escalation_reasons"]:
             raise HTTPException(422, "Выберите причину из настроенного списка")
-        row = db.execute("UPDATE cases c SET escalation_reason=%s,escalation_comment=%s WHERE c.id=%s AND "
-                         + CASE_FILTER + " RETURNING id", (body.reason, body.comment or None, ident,
-                                                           staff_access.historical_administrator_chats(db, cfg))).fetchone()
+        row = db.execute(f"""
+            UPDATE cases c SET escalation_reason=%s,escalation_comment=%s
+            WHERE c.id=%s AND {CASE_FILTER} AND ({CASE_NOT_EXPIRED}) RETURNING id
+        """, (body.reason, body.comment or None, ident, staff_access.historical_administrator_chats(db, cfg),
+              *retention_parameters(cfg))).fetchone()
         if not row:
             raise HTTPException(404)
     return row

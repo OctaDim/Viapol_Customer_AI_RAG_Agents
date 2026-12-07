@@ -5,6 +5,7 @@ from datetime import datetime
 from pathlib import Path
 from zoneinfo import ZoneInfo
 from . import catalog, routing
+from .delivery import CASE_NOT_EXPIRED, retention_parameters
 from .store import config
 from .staff_access import administrator_chats
 
@@ -55,11 +56,12 @@ def run(db,name,scheduled=False,*,operation=None):
     if name=='health-check':
         from .availability import health_check
         return health_check(db,cfg)
-    cases=db.execute("""
+    cases=db.execute(f"""
         SELECT c.* FROM cases c WHERE mode='ai' AND state ? 'phone' AND inactivity_due_at<=now()
             AND last_tourist <= (SELECT max(created_at) FROM messages WHERE case_id=c.id AND primary_answer)
+            AND ({CASE_NOT_EXPIRED})
         FOR UPDATE SKIP LOCKED
-    """).fetchall()
+    """, retention_parameters(cfg)).fetchall()
     for c in cases:routing.handoff(db,c,c['state'],'Обратный звонок / Callback',cfg)
     return len(cases)
 
@@ -68,7 +70,7 @@ def alert_cases(db, cfg):
     from .staff_access import administrator_chats
 
     admins = administrator_chats(db, cfg)
-    pending = db.execute("""
+    pending = db.execute(f"""
         SELECT c.*, t.id AS transfer_id, t.requested,
                t.answered IS NULL AND t.alerted IS NULL AND t.alert_at<=now() AS overdue,
                t.delivery_alerted_at IS NULL AND NOT EXISTS (
@@ -81,8 +83,9 @@ def alert_cases(db, cfg):
             SELECT * FROM transfers WHERE case_id=c.id ORDER BY opened DESC,id DESC LIMIT 1
         ) t ON true
         WHERE c.mode!='closed' AND (t.answered IS NULL OR t.delivery_alerted_at IS NULL)
+            AND ({CASE_NOT_EXPIRED})
         FOR UPDATE OF c SKIP LOCKED
-    """, (cfg['telegram_delivery']['attention_minutes'],)).fetchall()
+    """, (cfg['telegram_delivery']['attention_minutes'], *retention_parameters(cfg))).fetchall()
     count = 0
     for case in pending:
         if not (case["overdue"] or case["delivery_failure"]):
