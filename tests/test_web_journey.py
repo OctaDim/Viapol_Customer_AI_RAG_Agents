@@ -191,7 +191,12 @@ def test_telegram_web_connection_requires_source_confirmation(client, web_channe
         code = latest_tg_message()['text'].split()[-1]
         assert 'Test route in Nesvizh' not in latest_tg_message()['text']
         assert client.post('/v1/links/confirm', headers=headers, json={'code':code}).json()['case'] == case
-        assert client.post('/v1/links/confirm', headers=headers, json={'code':code}).status_code == 410
+        linked = latest_tg_message()
+        retry = client.post('/v1/links/confirm', headers=headers, json={'code':code})
+        assert retry.status_code == 200 and retry.json()['case'] == case
+        assert latest_tg_message() == linked
+        _, unrelated = new_session(client, 'widget', lang)
+        assert client.post('/v1/links/confirm', headers=unrelated, json={'code':code}).status_code == 410
         assert telegram(2, '/history').status_code == 200
         text = latest_tg_message()['text']
         assert ('You' if lang == 'en' else 'Вы') + ' · Test route in Nesvizh' in text

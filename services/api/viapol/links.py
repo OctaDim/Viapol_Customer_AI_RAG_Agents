@@ -29,11 +29,19 @@ def claim(db,raw,target,identity):
 
 def confirm(db,kind,identity,code):
     link=db.execute(f"""
-        UPDATE links l SET used=true FROM cases c
-        WHERE l.case_id=c.id AND source_kind=%s AND source_identity=%s AND code_hash=%s AND NOT used
-          AND expires>now() AND ({CASE_NOT_EXPIRED}) RETURNING l.*
+        SELECT l.* FROM links l JOIN cases c ON l.case_id=c.id
+        WHERE source_kind=%s AND source_identity=%s AND code_hash=%s
+          AND (used OR expires>now()) AND ({CASE_NOT_EXPIRED})
+          AND (EXISTS (SELECT 1 FROM channels h WHERE h.kind=l.source_kind
+                       AND h.identity=l.source_identity AND h.case_id=c.id)
+               OR EXISTS (SELECT 1 FROM memberships m WHERE m.kind=l.source_kind
+                          AND m.identity=l.source_identity AND m.case_id=c.id))
+        FOR UPDATE OF l
     """, (kind,identity,digest(code.strip()),*retention_parameters(config(db)))).fetchone()
     if not link:raise ValueError('Invalid or expired code')
+    if link["used"]:
+        return link["case_id"]
+    db.execute("UPDATE links SET used=true WHERE token=%s", (link["token"],))
     target='telegram' if link['target']=='telegram' else 'web'
     row=db.execute('SELECT case_id FROM channels WHERE kind=%s AND identity=%s FOR UPDATE',(target,link['claimant'])).fetchone()
     if row:
