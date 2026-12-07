@@ -16,7 +16,8 @@ def row(day, seats="5", cached=False):
 
 def graph_turn(monkeypatch, catalog, profile, text):
     monkeypatch.setattr(dialogue.catalog, "refresh", lambda db, cfg: catalog)
-    return dialogue.build_graph(None).invoke({"text":text,"lang":"ru","cfg":{"itinerary":{"recommended_options":3}},
+    return dialogue.build_graph(None).invoke({"text":text,"lang":"ru","cfg":{"itinerary":{
+        "recommended_options":3, "allow_same_day":False}},
                                               "profile":profile,"case_id":1042})
 
 
@@ -184,6 +185,34 @@ def test_itinerary_waits_until_the_day_after_multiday_return():
     following_day = {"date": "2032-04-03"}
     assert not compatible(first, same_return_day, {"allow_same_day": False})
     assert compatible(first, following_day, {"allow_same_day": False})
+
+
+@pytest.mark.parametrize("keep_requested", [True, False])
+def test_shared_selection_preserves_both_choices_until_date_conflict_resolved(monkeypatch, keep_requested):
+    later = (date.fromisoformat(NEXT) + timedelta(days=1)).isoformat()
+    original = row(START) | {"title": "Несвиж"}
+    conflicting = row(NEXT) | {"title": "Мир", "route": "Мир", "key": "47"}
+    moved = row(NEXT) | {"title": "Несвиж"}
+    alternative = row(later) | {"title": "Несвиж"}
+    choices = [original, conflicting]
+    profile = {"people": 2, "combine": True, "chosen": conflicting, "selected_departures": choices}
+    catalog = [original, conflicting, moved, alternative]
+
+    pending = graph_turn(monkeypatch, catalog, profile, f"Перенести Несвиж на {NEXT}")
+
+    assert pending["profile"]["selected_departures"] == choices
+    assert not pending.get("handoff")
+    assert "Какую поездку оставить" in pending["reply"]
+    action = pending["actions"][0 if keep_requested else 1]["action"]
+    resolved = graph_turn(monkeypatch, catalog, pending["profile"], action)
+    if keep_requested:
+        assert resolved["handoff"]
+        assert [(card["title"], card["date"]) for card in resolved["profile"]["selected_departures"]] == [
+            ("Несвиж", NEXT)]
+    else:
+        assert resolved["profile"]["selected_departures"] == choices
+        assert [card["date"] for card in resolved["cards"]] == [later]
+        assert not resolved.get("handoff")
 
 
 def test_moving_a_booking_asks_for_a_date_and_offers_nearest_available(monkeypatch):

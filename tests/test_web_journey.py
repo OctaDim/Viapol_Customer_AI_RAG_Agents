@@ -62,6 +62,43 @@ def test_linked_web_clients_continue_the_same_history(client, lang, request_text
     assert client.get("/v1/history", headers=pwa).json()["messages"] == []
 
 
+def test_linked_web_clients_resolve_the_same_departure_conflict(client, monkeypatch):
+    from uuid import uuid4
+
+    from services.api.viapol import catalog
+    from tests.test_confirm_departure import NEXT, START, row
+
+    case, widget = new_session(client, "widget")
+    _, pwa = new_session(client, "pwa")
+    assert link(client, widget, pwa, "pwa") == case
+    nesvizh = row(START) | {"title": "Несвиж"}
+    mir = row(NEXT) | {"title": "Мир", "route": "Мир", "key": "47"}
+    moved = nesvizh | {"date": NEXT}
+    monkeypatch.setattr(catalog, "refresh", lambda db, cfg: [nesvizh, mir, moved])
+    with store.connect() as db:
+        state = {"people": 2, "combine": True, "chosen": mir, "selected_departures": [nesvizh, mir]}
+        db.execute("UPDATE cases SET state=%s WHERE id=%s", (Jsonb(state), case))
+
+    def submit(headers, text):
+        result = client.post("/v1/messages", headers=headers, json={
+            "operation": str(uuid4()), "text": text, "case": case, "lang": "ru",
+        })
+        assert result.status_code == 200, result.text
+
+    submit(widget, f"Перенести Несвиж на {NEXT}")
+    history = client.get(f"/v1/history?case={case}", headers=pwa).json()
+    assert [action["text"] for action in history["actions"]] == [f"Несвиж · {NEXT}", f"Мир · {NEXT}"]
+    with store.connect() as db:
+        current = db.execute("SELECT state FROM cases WHERE id=%s", (case,)).fetchone()["state"]
+        assert current["selected_departures"] == [nesvizh, mir]
+    submit(pwa, history["actions"][0]["action"])
+
+    with store.connect() as db:
+        current = db.execute("SELECT state FROM cases WHERE id=%s", (case,)).fetchone()["state"]
+        assert [(card["title"], card["date"]) for card in current["selected_departures"]] == [("Несвиж", NEXT)]
+        assert db.execute("SELECT count(*) AS n FROM transfers WHERE case_id=%s", (case,)).fetchone()["n"] == 1
+
+
 def test_seen_requires_access_channel_and_preserves_first_display(client):
     case, widget = new_session(client, "widget")
     _, pwa = new_session(client, "pwa")
