@@ -6,5 +6,16 @@ if [ -f .env ]; then
     . ./.env
     set +a
 fi
-uv sync --locked --project backup
-exec uv run --locked --extra nlp python -m uvicorn viapol.app:app --host "${VIAPOL_API_BIND:-127.0.0.1}" --port "${VIAPOL_API_PORT:-8100}"
+mode=${1:-serve}
+if [ -n "${VIAPOL_BUNDLED_PYTHON:-}" ]; then
+    set -- "$VIAPOL_BUNDLED_PYTHON"
+else
+    uv sync --locked --project backup
+    set -- uv run --locked --extra nlp python
+fi
+
+case "$mode" in
+    init|check|check-airflow|refresh-catalog) exec "$@" -m viapol.cli "$mode" ;;
+    serve) exec "$@" -m uvicorn viapol.app:app --host "${VIAPOL_API_BIND:-127.0.0.1}" --port "${VIAPOL_API_PORT:-8100}" ;;
+    *) echo "Usage: ./run [init|check|check-airflow|refresh-catalog]" >&2; exit 2 ;;
+esac

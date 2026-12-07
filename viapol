@@ -11,87 +11,99 @@ if [ "${1:-}" != up ] || [ "$#" -ne 1 ]; then
     exit 2
 fi
 
-command -v uv >/dev/null
-command -v docker >/dev/null
-command -v curl >/dev/null
-command -v flock >/dev/null
-command -v pg_dump >/dev/null
-command -v pg_restore >/dev/null
-docker compose version >/dev/null
+for tool in docker curl flock; do
+    if ! command -v "$tool" >/dev/null; then
+        echo "Подготовка запуска · отсутствует $tool" >&2
+        exit 2
+    fi
+done
+docker compose version >/dev/null || exit 2
 mkdir -p "$state"
 exec 9>"$state/up.lock"
 flock 9
 
-launch() {
-    name=$1
-    folder=$2
-    pidfile="$state/$name.pid"
-    if [ -s "$pidfile" ]; then
-        pid=$(cat "$pidfile")
-        if [ "$(readlink "/proc/$pid/cwd" 2>/dev/null || true)" = "$root/services/$folder" ] &&
-            kill -0 "$pid" 2>/dev/null; then
-            return
-        fi
-    fi
-    (
-        cd "$root/services/$folder"
-        exec ./run
-    ) 9>&- >>"$state/$name.log" 2>&1 &
-    echo "$!" >"$pidfile"
-}
-
-check_process() {
-    name=$1
-    if ! kill -0 "$(cat "$state/$name.pid")" 2>/dev/null; then
-        echo "$name did not start. See $state/$name.log." >&2
-        return 1
+required() {
+    step=$1
+    shift
+    if ! "$@"; then
+        echo "$step · запуск не завершён" >&2
+        exit 2
     fi
 }
 
+app() {
+    docker compose -f compose.yaml "$@"
+}
+
+export VIAPOL_UID=$(id -u) VIAPOL_GID=$(id -g)
 export AIRFLOW_DB_HOST=${AIRFLOW_DB_HOST:-host.docker.internal}
-# Docker containers reach host services via the host gateway in this local profile.
 export AIRFLOW_DB_BIND=${AIRFLOW_DB_BIND:-0.0.0.0}
-export VIAPOL_API_BIND=${VIAPOL_API_BIND:-0.0.0.0}
 export VIAPOL_MINIO_BIND=${VIAPOL_MINIO_BIND:-0.0.0.0}
 
-echo 'Starting PostgreSQL and MinIO'
-services/database/run
-services/airflow/metadata-db/run
-services/minio/run
+required "Конфигурация Compose" app config --quiet
+required "Сборка сервисов API, Telegram, PWA и виджета" app build
+required "Прикладная PostgreSQL" services/database/run
+required "PostgreSQL метаданных Airflow" services/airflow/metadata-db/run
+required "MinIO и подготовка пространств резервных копий" services/minio/run
 
-(
-    cd services/api
-    if [ -f .env ]; then set -a; . ./.env; set +a; fi
-    uv sync --locked --extra nlp
-    uv run --locked --extra nlp python -m viapol.cli init
-)
+required "Миграция API и начальные данные" app run --rm -T --no-deps api ./run init
 
 wait_http() {
     name=$1
     url=$2
     remaining=${VIAPOL_STARTUP_ATTEMPTS:-60}
     until curl -fsS --max-time 2 "$url" >/dev/null 2>&1; do
-        check_process "$name"
         remaining=$((remaining - 1))
         if [ "$remaining" -le 0 ]; then
-            echo "$name readiness timed out. See $state/$name.log." >&2
+            echo "$name · не отвечает по адресу $url" >&2
             return 1
         fi
         sleep 1
     done
 }
 
-launch api api
-wait_http api "${VIAPOL_API_HEALTH_URL:-http://127.0.0.1:8100/health}"
+wait_airflow_jobs() {
+    remaining=${VIAPOL_STARTUP_ATTEMPTS:-60}
+    until app exec -T api ./run check-airflow; do
+        remaining=$((remaining - 1))
+        [ "$remaining" -gt 0 ] || return 1
+        sleep 1
+    done
+}
 
-services/airflow/run
-launch public-bot public_bot
-launch staff-bot staff_bot
-launch pwa pwa
-launch widget widget
+api_url=${VIAPOL_API_HEALTH_URL:-http://127.0.0.1:8100/health}
+pwa_url=${VIAPOL_PWA_HEALTH_URL:-http://127.0.0.1:8101/runtime.json}
+widget_url=${VIAPOL_WIDGET_HEALTH_URL:-http://127.0.0.1:8102/runtime.json}
+airflow_url=${VIAPOL_AIRFLOW_HEALTH_URL:-http://127.0.0.1:8080}
+required "Базовые сервисы Compose" app up -d --no-build api pwa widget
+required "API · соединение с PostgreSQL" wait_http API "$api_url"
+required "API · схема и начальные данные" app exec -T api ./run check
+required "PWA" wait_http PWA "${pwa_url%/runtime.json}/"
+required "Виджет" wait_http Виджет "${widget_url%/runtime.json}/"
+required "Airflow · инициализация, API и планировщик" services/airflow/run
+required "Airflow · задания Виаполя" wait_airflow_jobs
 
-wait_http pwa "${VIAPOL_PWA_HEALTH_URL:-http://127.0.0.1:8101/runtime.json}"
-wait_http widget "${VIAPOL_WIDGET_HEALTH_URL:-http://127.0.0.1:8102/runtime.json}"
-check_process public-bot
-check_process staff-bot
-echo "API, Airflow and web interfaces are ready. Component logs: $state"
+required "Процессы Telegram" app up -d --no-build public_bot staff_bot
+status=0
+if ! app exec -T api ./run refresh-catalog; then
+    echo "Каталог · доступны только подтверждённые источники и ручная передача" >&2
+    status=10
+fi
+telegram_status=0
+public_id=$(app exec -T public_bot ./run check) || telegram_status=10
+staff_id=$(app exec -T staff_bot ./run check) || telegram_status=10
+if [ -n "$public_id" ] && [ "$public_id" = "$staff_id" ]; then
+    echo "Telegram · оба процесса настроены на одного бота" >&2
+    telegram_status=10
+fi
+echo "Панель API · ${api_url%/health}/admin/"
+echo "Демостраница виджета · ${widget_url%/runtime.json}/"
+echo "PWA · ${pwa_url%/runtime.json}/"
+echo "Airflow · $airflow_url"
+if [ "$telegram_status" -eq 0 ]; then
+    echo "Telegram · подтверждены две роли, два бота и способы приёма"
+else
+    echo "Telegram · доступен с ограничениями"
+    status=10
+fi
+exit "$status"

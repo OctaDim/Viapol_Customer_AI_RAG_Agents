@@ -6,4 +6,14 @@ if [ -f .env ]; then
     . ./.env
     set +a
 fi
-exec uv run --locked python main.py
+mode=${1:-serve}
+if [ -n "${VIAPOL_BUNDLED_PYTHON:-}" ]; then
+    set -- "$VIAPOL_BUNDLED_PYTHON"
+else
+    set -- uv run --locked python
+fi
+case "$mode" in
+    check) exec "$@" -m viapol_public_bot.health ;;
+    serve) exec "$@" main.py ;;
+    *) echo "Usage: ./run [check]" >&2; exit 2 ;;
+esac

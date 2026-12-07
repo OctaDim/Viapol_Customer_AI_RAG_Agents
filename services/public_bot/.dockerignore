@@ -1,0 +1,11 @@
+**
+!Dockerfile
+!pyproject.toml
+!uv.lock
+!run
+!main.py
+!viapol_public_bot/
+!viapol_public_bot/**
+!config/
+!config/bootstrap.toml
+**/__pycache__/

@@ -1,0 +1,8 @@
+**
+!Dockerfile
+!main.py
+!run
+!static/
+!static/**
+!config/
+!config/defaults.toml

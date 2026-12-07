@@ -57,6 +57,7 @@ def unused_subnets():
 def isolated_copy(root):
     root.mkdir()
     shutil.copyfile(ROOT / "viapol", root / "viapol")
+    shutil.copyfile(ROOT / "compose.yaml", root / "compose.yaml")
     (root / "viapol").chmod(0o755)
     for name in ("api", "public_bot", "staff_bot", "pwa", "widget", "database", "airflow", "minio"):
         shutil.copytree(
@@ -121,7 +122,7 @@ def test_full_stack_up_and_repeat_use_the_same_installation(tmp_path):
     for key, folder in (("VIAPOL_AIRFLOW_IMAGE", "airflow"), ("VIAPOL_MINIO_IMAGE", "minio")):
         if os.environ.get(key):
             environments[folder][key] = os.environ[key]
-    # Docker cannot address the host-only provider; only the API and bots use it.
+    # The application Compose project reaches the host-local fake providers.
     with test_providers(state) as provider:
         today = datetime.now(ZoneInfo("Europe/Minsk")).date().isoformat()
         local = root / "services/api/config/local"
@@ -159,9 +160,11 @@ def test_full_stack_up_and_repeat_use_the_same_installation(tmp_path):
                                    "LANGSMITH_", "LANGCHAIN_", "UV_PROJECT_ENVIRONMENT", "VIRTUAL_ENV"))
         }
         env.update({
+            "VIAPOL_APP_PROJECT": tag + "-application",
             "VIAPOL_API_HEALTH_URL": addresses["api"] + "/health",
             "VIAPOL_PWA_HEALTH_URL": addresses["pwa"] + "/runtime.json",
             "VIAPOL_WIDGET_HEALTH_URL": addresses["widget"] + "/runtime.json",
+            "VIAPOL_AIRFLOW_HEALTH_URL": addresses["airflow"],
             "VIAPOL_STARTUP_ATTEMPTS": "100",
         })
         processes = []
@@ -173,7 +176,7 @@ def test_full_stack_up_and_repeat_use_the_same_installation(tmp_path):
             )
             processes.append(process)
             log, _ = process.communicate(
-                f"demo-owner\n{password}\n{password}\n" if first else "", timeout=300
+                f"demo-owner\n{password}\n{password}\n" if first else "", timeout=600
             )
             tainted_values = {
                 str(value) for group in environments.values() for key, value in group.items()
@@ -185,6 +188,10 @@ def test_full_stack_up_and_repeat_use_the_same_installation(tmp_path):
 
         try:
             up(first=True)
+            running = subprocess.check_output(
+                ["docker", "compose", "ps", "--services", "--status", "running"], cwd=root, env=env, text=True,
+            ).splitlines()
+            assert set(running) == {"api", "public_bot", "staff_bot", "pwa", "widget"}
             api = addresses["api"]
             airflow = addresses["airflow"]
             with httpx.Client(timeout=15, trust_env=False) as client:
@@ -239,6 +246,10 @@ def test_full_stack_up_and_repeat_use_the_same_installation(tmp_path):
                     os.killpg(process.pid, signal.SIGTERM)
                 except ProcessLookupError:
                     pass
+            subprocess.run(
+                ["docker", "compose", "down", "--remove-orphans"], cwd=root, env=env,
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=60, check=False,
+            )
             for folder in reversed(docker_projects):
                 subprocess.run(
                     ["docker", "compose", "down", "--volumes", "--remove-orphans"],

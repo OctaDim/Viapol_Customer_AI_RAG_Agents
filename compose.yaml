@@ -1,0 +1,48 @@
+name: ${VIAPOL_APP_PROJECT:-viapol-app}
+x-app: &app
+  network_mode: host
+  restart: unless-stopped
+  user: "${VIAPOL_UID:-1000}:${VIAPOL_GID:-1000}"
+  cap_drop: [ALL]
+  security_opt: [no-new-privileges:true]
+services:
+  api:
+    <<: *app
+    build: ./services/api
+    env_file:
+      - path: ./services/api/.env
+        required: false
+    volumes:
+      - ./services/api/config:/opt/viapol/config:ro
+  public_bot:
+    <<: *app
+    build: ./services/public_bot
+    env_file:
+      - path: ./services/public_bot/.env
+        required: false
+    volumes:
+      - ./services/public_bot/config:/opt/viapol/config:ro
+  staff_bot:
+    <<: *app
+    build: ./services/staff_bot
+    env_file:
+      - path: ./services/staff_bot/.env
+        required: false
+    volumes:
+      - ./services/staff_bot/config:/opt/viapol/config:ro
+  pwa:
+    <<: *app
+    build: ./services/pwa
+    env_file:
+      - path: ./services/pwa/.env
+        required: false
+    volumes:
+      - ./services/pwa/config:/opt/viapol/config:ro
+  widget:
+    <<: *app
+    build: ./services/widget
+    env_file:
+      - path: ./services/widget/.env
+        required: false
+    volumes:
+      - ./services/widget/config:/opt/viapol/config:ro

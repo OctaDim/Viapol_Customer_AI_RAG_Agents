@@ -61,6 +61,18 @@ class Providers:
                 queue = self.updates[role]
                 self.changed.wait_for(lambda: queue and queue[-1]["update_id"] >= offset, timeout=0.25)
                 return [item for item in queue if item["update_id"] >= offset]
+            if method == "getMe":
+                return {
+                    "id": 1234 if role == "public" else 1235, "first_name": "Test bot",
+                    "is_bot": True, "username": f"viapol_test_{role}", "has_topics_enabled": role == "staff",
+                    "can_join_groups": False, "can_read_all_group_messages": False, "supports_guest_queries": False,
+                    "supports_inline_queries": False, "needs_inline_query_location": False,
+                    "can_connect_to_business": False, "has_main_web_app": False,
+                    "allows_users_to_create_topics": False, "has_topic_sidebar": False,
+                    "can_manage_bots": False, "supports_join_request_queries": False,
+                }
+            if method == "getWebhookInfo":
+                return dict(url="", has_custom_certificate=False, pending_update_count=0)
             entry = dict(args)
             for key in ("chat_id", "message_thread_id"):
                 if key in entry:
@@ -82,8 +94,6 @@ class Providers:
                 message_id = int(entry.get("message_id", message_id))
                 return dict(message_id=message_id, date=int(time.time()),
                             chat={"id": entry["chat_id"], "type": "private"}, text=args["text"])
-            if method == "getMe":
-                return dict(id=1234, first_name="Test bot", is_bot=True, username="viapol_test_bot")
             return True
 
     def wait_for(self, role, chat, predicate, count=1):

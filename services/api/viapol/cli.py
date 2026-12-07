@@ -1,12 +1,14 @@
 """Local administrative commands for initializing and recovering the API."""
 import argparse
 import getpass
+from importlib.util import find_spec
 from pathlib import Path
 
+from alembic.script import ScriptDirectory
 from fastapi import HTTPException
 
 from . import admin_sessions, store
-from .admin import Change, Confirm, change
+from .admin import Change, Confirm, airflow_request, change
 
 
 def needs_superadmin():
@@ -80,11 +82,56 @@ def import_config(args, login):
         return
 
 
+def check():
+    expected = ScriptDirectory(str(store.ROOT / "migrations")).get_current_head()
+    with store.connect() as db:
+        versions = [row["version_num"] for row in db.execute("SELECT version_num FROM alembic_version")]
+        settings = db.execute("SELECT revision FROM settings WHERE id").fetchone()
+        admin = db.execute("SELECT 1 FROM accounts WHERE role='super' LIMIT 1").fetchone()
+    if versions != [expected] or settings is None or admin is None:
+        raise SystemExit("Схема, настройки или первая учётная запись не готовы")
+    if not all(find_spec(name) for name in ("ru_core_news_sm", "en_core_web_sm")):
+        raise SystemExit("Отсутствуют модели обезличивания RU или EN")
+    print(f"Alembic {expected} · настройки {settings['revision']} · модели RU и EN установлены")
+
+
+def check_airflow():
+    expected = {"viapol_" + name for name in (
+        "catalog", "programs", "health_check", "retention", "inactivity", "escalations",
+        "knowledge_recovery", "recover_events", "invitation_reminders",
+        "backup_application", "backup_metadata",
+    )}
+    try:
+        registered = {dag["dag_id"] for dag in airflow_request("GET", "dags?limit=100")["dags"]}
+    except (HTTPException, KeyError, TypeError):
+        raise SystemExit("Нет подтверждения от API Airflow") from None
+    if missing := expected - registered:
+        raise SystemExit("Airflow ещё не зарегистрировал задания " + ", ".join(sorted(missing)))
+    print(f"Airflow · зарегистрировано {len(expected)} заданий Виаполя")
+
+
+def refresh_catalog():
+    from .jobs import run
+
+    with store.connect() as db:
+        sources = set(store.config(db)["source"].values())
+        run(db, "catalog", scheduled=True)
+        checked = db.execute("""
+            SELECT count(*) AS sources, min(checked) AS oldest FROM snapshots WHERE source=ANY(%s)
+        """, (list(sources),)).fetchone()
+    if checked["sources"] < len(sources):
+        raise SystemExit(f"Каталог · сохранено источников {checked['sources']} из {len(sources)}")
+    print(f"Каталог · источников {checked['sources']} · старшая отметка {checked['oldest']}")
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser()
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("superadmin")
     commands.add_parser("init")
+    commands.add_parser("check")
+    commands.add_parser("check-airflow")
+    commands.add_parser("refresh-catalog")
     imprt = commands.add_parser("config").add_subparsers(dest="action", required=True).add_parser("import")
     imprt.add_argument("file", type=Path)
     flags = imprt.add_mutually_exclusive_group(required=True)
@@ -92,6 +139,10 @@ def main(argv=None):
     flags.add_argument("--apply", action="store_true")
     imprt.add_argument("--replace", action="store_true")
     args = parser.parse_args(argv)
+    checks = {"check": check, "check-airflow": check_airflow, "refresh-catalog": refresh_catalog}
+    if args.command in checks:
+        checks[args.command]()
+        return
     store.setup()
     if args.command == "init" and not needs_superadmin():
         return
