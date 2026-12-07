@@ -288,6 +288,8 @@ def execute(item):
                        (item["bot"],item["seq"]))
             return False
         else:
+            if pending and not knowledge.current_source(store.config(db), pending[0]):
+                fragment, delayed, pending = None, False, None
             if turn.get("answer_basis", {}).get("staff_confirmation"):
                 fragment, delayed, pending = None, False, None
             if fragment:

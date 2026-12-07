@@ -89,6 +89,9 @@ def test_late_result_rechecks_current_question_and_hides_document(client, follow
     with store.connect() as db:
         case = store.channel_case(db, "telegram", "100", "en")
         case_id = case["id"]
+        cfg = store.config(db)
+        cfg["knowledge_base"].update(enabled=True, api_url="http://source.invalid/search")
+        db.execute("UPDATE settings SET value=%s", (Jsonb(cfg),))
         db.execute("UPDATE cases SET state=%s WHERE id=%s", (Jsonb({"chosen": {
             "date": request["departure"], "route": request["route"],
         }}), case_id))
@@ -121,6 +124,7 @@ def test_late_knowledge_does_not_postpone_inactivity_handoff(client):
         case_id = case["id"]
         cfg = store.config(db)
         cfg["team"]["administrator_telegram_ids"] = [800]
+        cfg["knowledge_base"].update(enabled=True, api_url="http://source.invalid/search")
         db.execute("UPDATE settings SET value=%s", (Jsonb(cfg),))
         store.sync_staff(db, cfg)
         db.execute("UPDATE cases SET last_tourist=now()-interval '61 minutes' WHERE id=%s", (case_id,))
@@ -151,6 +155,29 @@ def test_late_knowledge_does_not_postpone_inactivity_handoff(client):
         assert db.execute("SELECT count(*) AS n FROM transfers WHERE case_id=%s", (case_id,)).fetchone()["n"] == 1
         summary = db.execute("SELECT args->>'text' AS text FROM outbox WHERE transfer IS NOT NULL").fetchone()
         assert fragment["text"] in summary["text"]
+
+
+def test_disabling_knowledge_discards_the_completed_request(client):
+    request = {"question": "lunch", "route": "Nesvizh", "departure": "2032-06-01"}
+    query_id = uuid4()
+    with store.connect() as db:
+        case_id = store.channel_case(db, "telegram", "105", "en")["id"]
+        state = {"chosen": {"date": request["departure"], "route": request["route"]}}
+        db.execute("UPDATE cases SET state=%s WHERE id=%s", (Jsonb(state), case_id))
+        tourist = store.message(db, case_id, "tourist", "Is lunch included?")
+        request["_source_policy"] = "policy-at-start"
+        db.execute("INSERT INTO kb_queries(id,case_id,turn_id,query,state) VALUES(%s,%s,%s,%s,'pending')",
+                   (query_id, case_id, tourist, Jsonb(request)))
+
+    result = Future()
+    result.set_result([{"document_id": "DOC-19", "title": "June menu", "route": "Nesvizh",
+                        "departure": "2032-06-01", "text": "Lunch includes a vegetarian option."}])
+    knowledge.finish_late(query_id, result)
+    with store.connect() as db:
+        assert db.execute("SELECT state,selected FROM kb_queries WHERE id=%s", (query_id,)).fetchone() == {
+            "state": "done", "selected": None,
+        }
+        assert db.execute("SELECT 1 FROM messages WHERE case_id=%s AND author='ai'", (case_id,)).fetchone() is None
 
 
 def test_incident_edits_the_existing_administrator_message(client):
@@ -184,6 +211,8 @@ def test_resolved_question_updates_both_topics_and_corrected_deadline_uses_origi
     alert_at, due_at = opened + timedelta(minutes=35), opened + timedelta(hours=1)
     with store.connect() as db:
         cfg = store.config(db)
+        cfg["knowledge_base"].update(enabled=True, api_url="http://source.invalid/search")
+        db.execute("UPDATE settings SET value=%s", (Jsonb(cfg),))
         case_id = store.channel_case(db, 'telegram', '103', 'en')['id']
         db.execute("UPDATE cases SET mode='waiting',state=%s WHERE id=%s", (Jsonb(state),case_id))
         db.execute("INSERT INTO staff(chat) VALUES(701),(702)")
@@ -229,7 +258,7 @@ def test_source_recheck_keeps_original_and_sends_edited_correction_once(client, 
     with store.connect() as db:
         cfg = store.config(db)
         cfg['staff']['telegram_ids'] = [700]
-        cfg['knowledge_base']['enabled'] = True
+        cfg["knowledge_base"].update(enabled=True, api_url="http://source.invalid/search")
         db.execute('UPDATE settings SET value=%s', (Jsonb(cfg),))
         db.execute('INSERT INTO staff(chat) VALUES(700)')
         case_id = store.channel_case(db,'telegram','103','en')['id']

@@ -1,4 +1,5 @@
 """The API owns search requests; the transport returns fragments, never public documents."""
+import json
 import os
 import re
 import uuid
@@ -12,6 +13,7 @@ import httpx
 from psycopg.types.json import Jsonb
 
 from . import store
+from .delivery import CASE_NOT_EXPIRED, retention_parameters
 from .staff_access import administrator_chats
 
 TOPICS={'обед':'обед','питан':'питание','меню':'меню','lunch':'lunch','meal':'meal','menu':'menu',
@@ -138,7 +140,8 @@ def search(cfg,query,*,allow_late=False):
                    else cfg['timeouts']['knowledge_base_deadline_seconds'],
               write=cfg['timeouts']['knowledge_base_deadline_seconds'],
               pool=cfg['timeouts']['knowledge_base_initial_seconds'])) as client:
-        r=client.post(kb['api_url'],json=query,headers=headers);r.raise_for_status();items=r.json()[kb['contract']['results']]
+        public_query = {key: query[key] for key in ("question", "route", "departure", "lang") if key in query}
+        r=client.post(kb['api_url'],json=public_query,headers=headers);r.raise_for_status();items=r.json()[kb['contract']['results']]
     fields=kb['contract']
     return [{k:i.get(fields[k],'') for k in ('document_id','title','text','route','departure')} for i in items if isinstance(i,dict)]
 
@@ -261,13 +264,16 @@ def finish_late(query_id,future):
         initial = db.execute('SELECT case_id FROM kb_queries WHERE id=%s',(query_id,)).fetchone()
         if not initial:
             return
-        c=db.execute('SELECT * FROM cases WHERE id=%s FOR UPDATE',(initial['case_id'],)).fetchone()
+        cfg = store.config(db)
+        c=db.execute(f"SELECT c.* FROM cases c WHERE c.id=%s AND ({CASE_NOT_EXPIRED}) FOR UPDATE",
+                     (initial['case_id'], *retention_parameters(cfg))).fetchone()
         if not c:
             return
         row=db.execute("SELECT * FROM kb_queries WHERE id=%s AND state IN ('pending','late') FOR UPDATE",(query_id,)).fetchone()
         if not row:
             return
-        fragment=relevant(items,row['query']);selected=False
+        fragment = relevant(items, row["query"]) if current_source(cfg, row["query"]) else None
+        selected=False
         last=db.execute("SELECT id,body FROM messages WHERE case_id=%s AND author='tourist' ORDER BY id DESC LIMIT 1",(c['id'],)).fetchone()
         if fragment and c['mode']!='closed' and last and (
             last['id']==row['turn_id'] or still_relevant(last['body'], fragment, row['query'])
@@ -280,10 +286,11 @@ def finish_late(query_id,future):
             """, (c['id'], row['turn_id'], excerpt)).fetchone()
             if (excerpt and not duplicate and active.get("date") == row["query"]["departure"]
                     and active.get("route") == row["query"]["route"]):
-                if c['owner']:
+                if c["owner"] and c["owner"] in set(cfg["staff"]["telegram_ids"]) | set(administrator_chats(db, cfg)):
                     staff_text(db,c['owner'],c['id'],excerpt,
                                [[{"text":"Основание ответа","callback_data":f"/kbsource {query_id}"}]])
-                else:
+                    selected=True
+                elif not c["owner"]:
                     public(db,c,'ai',excerpt)
                     if c['mode'] == 'ai':
                         db.execute("""
@@ -291,7 +298,7 @@ def finish_late(query_id,future):
                             WHERE id=%s
                         """, (excerpt, c['id']))
                     resolve_waiting_question(db,c,query_id,row['turn_id'],fragment,excerpt)
-                selected=True
+                    selected=True
         db.execute("UPDATE kb_queries SET state='done',completed=now(),selected=%s WHERE id=%s",(Jsonb(fragment) if selected else None,query_id))
 
 
@@ -308,17 +315,30 @@ def still_relevant(text, fragment, query):
     return answers_followup(text, fragment, query['question'])
 
 
+def source_policy(cfg):
+    kb = cfg["knowledge_base"]
+    if not kb["enabled"] or not kb["api_url"]:
+        return None
+    return store.digest(json.dumps([kb["api_url"], kb["contract"]], sort_keys=True))
+
+
+def current_source(cfg, query):
+    active = source_policy(cfg)
+    return active is not None and query.get("_source_policy", active) == active
+
+
 def begin(cfg, case, text):
     global _active_searches
     kb = cfg["knowledge_base"]
-    if not kb["enabled"] or not kb["api_url"]:
+    policy = source_policy(cfg)
+    if not policy:
         return None
     chosen = case["state"].get("chosen") or {}
     topic = topic_for(text)
     if not topic or not chosen.get("route") or not chosen.get("date"):
         return None
-    query = {"question": topic, "route": chosen["route"],
-             "departure": chosen["date"], "lang": case["lang"]}
+    query = {"question": topic, "route": chosen["route"], "departure": chosen["date"],
+             "lang": case["lang"], "_source_policy": policy}
     started = monotonic()
     future = Future()
     with _search_lock:
@@ -425,6 +445,9 @@ def recheck(case_id, chat, reference):
         if not cfg["knowledge_base"]["enabled"]:
             staff_text(db,chat,case_id,"Не удалось подтвердить актуальность. Внешняя база знаний отключена.")
             return
+        if not current_source(cfg, row["query"]):
+            staff_text(db,chat,case_id,"Не удалось подтвердить актуальность. Подключение к источнику изменилось.")
+            return
     try:
         items = search(cfg,row['query'])
         current = relevant([item for item in items if item['document_id'] == row['selected']['document_id']],row['query'])
@@ -437,6 +460,9 @@ def recheck(case_id, chat, reference):
         cfg = store.config(db)
         case = db.execute("SELECT * FROM cases WHERE id=%s FOR UPDATE", (case_id,)).fetchone()
         if not case or chat not in set(cfg['staff']['telegram_ids']) | set(administrator_chats(db,cfg)):
+            return
+        if not current_source(cfg, row["query"]):
+            staff_text(db,chat,case_id,"Не удалось подтвердить актуальность. Подключение к источнику изменилось.")
             return
         if not current:
             staff_text(db,chat,case_id,f"{at}\nНе удалось подтвердить актуальность. {reason}")
