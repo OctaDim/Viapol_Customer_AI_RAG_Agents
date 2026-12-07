@@ -1,4 +1,16 @@
 #!/bin/sh
 set -eu
 cd "$(dirname "$0")"
-exec docker compose up --build -d --wait --wait-timeout "${VIAPOL_AIRFLOW_STARTUP_TIMEOUT_SECONDS:-180}" "$@"
+case "${1:-}" in
+    metadata-identity|adopt-metadata|adopt-legacy-metadata)
+        exec docker compose run --build --rm --no-deps -T init "$@"
+        ;;
+esac
+if docker compose up --build -d --wait --wait-timeout "${VIAPOL_AIRFLOW_STARTUP_TIMEOUT_SECONDS:-180}" "$@"; then
+    exit 0
+else
+    status=$?
+fi
+docker compose logs --no-color --no-log-prefix --tail 20 init 2>/dev/null \
+    | sed -n '/^Идентификатор метаданных Airflow · /p' >&2
+exit "$status"

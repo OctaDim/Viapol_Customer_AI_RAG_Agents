@@ -41,11 +41,21 @@ services:
       <<: *env
       VIAPOL_AIRFLOW_PASSWORD: ${VIAPOL_AIRFLOW_PASSWORD:?Set VIAPOL_AIRFLOW_PASSWORD}
     user: "0:0"
-    entrypoint: ["/usr/bin/dumb-init", "--", "/bin/sh", "-ec"]
-    command:
+    entrypoint:
+      - /usr/bin/dumb-init
+      - --
+      - /bin/sh
+      - -ec
       - |
         install -d -m 0770 -o airflow -g 0 /opt/airflow/state
-        exec runuser -u airflow -- /bin/sh -ec 'python /opt/airflow/dags/bootstrap_auth.py; airflow db migrate'
+        exec runuser -u airflow -- python /opt/airflow/metadata-installation.py "$@"
+      - airflow-init
+    command: [start]
+    volumes:
+      - ./dags:/opt/airflow/dags:ro
+      - state:/opt/airflow/state
+      - logs:/opt/airflow/logs
+      - ./metadata-db/installation.py:/opt/airflow/metadata-installation.py:ro
     depends_on: {}
   api:
     <<: *base
