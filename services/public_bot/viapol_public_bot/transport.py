@@ -23,20 +23,70 @@ class API:
     def __init__(self, client):
         self.client = client
 
+    async def settings(self):
+        response = await self.client.get(f"transport/{ROLE}")
+        response.raise_for_status()
+        return response.json()
+
     async def post(self, path, body=None, **options):
         response = await self.client.post(f"telegram/{ROLE}/{path}", json=body, **options)
         response.raise_for_status()
         return response.json()
 
 
-async def receive(bot, api, *, poll_seconds, retry_seconds, request_timeout):
+async def observe_webhook(bot, api, url, timeout):
+    info = await bot.get_webhook_info(request_timeout=timeout)
+    last_error = int(info.last_error_date.timestamp()) if info.last_error_date else 0
+    await api.post("webhook-state", {
+        "action": "observed", "url": url, "last_error": last_error,
+        "pending": info.pending_update_count,
+    })
+
+
+async def webhook_cycle(bot, api, cfg):
+    state = cfg["webhook"]
+    target, active = state["target"], state["active"]
+    timeout = cfg["request_timeout_seconds"]
+    if state["fallback"]:
+        await observe_webhook(bot, api, active, timeout)
+        refreshed = (await api.settings())["webhook"]
+        if not refreshed["fallback"] or refreshed["active"] != active:
+            return
+    if state.get("clear") or (active and (not target or state["fallback"])):
+        if not await bot.delete_webhook(drop_pending_updates=False, request_timeout=timeout):
+            raise ValueError("Telegram did not confirm webhook removal")
+        action = "fallback" if state["fallback"] else "stopped"
+        await report(api, "webhook-state", {"action": action, "url": active}, cfg["retry_seconds"])
+    elif target != active:
+        try:
+            registered = await bot.set_webhook(
+                url=target, secret_token=state["secret"], drop_pending_updates=False,
+                allowed_updates=["message", "callback_query"], request_timeout=timeout,
+            )
+        except TelegramAPIError:
+            registered = False
+        action = "registered" if registered else "registration_failed"
+        await report(api, "webhook-state", {"action": action, "url": target}, cfg["retry_seconds"])
+    else:
+        await observe_webhook(bot, api, active, timeout)
+    await asyncio.sleep(cfg["poll_seconds"])
+
+
+async def receive(bot, api, *, retry_seconds):
     offset = None
     while True:
         try:
+            cfg = await api.settings()
+            state = cfg.get("webhook", {})
+            if state.get("target") or state.get("active") or state.get("clear"):
+                offset = None
+                await webhook_cycle(bot, api, cfg)
+                continue
+            poll_seconds = cfg["poll_seconds"]
             updates = await bot.get_updates(
                 offset=offset,
                 timeout=poll_seconds,
-                request_timeout=poll_seconds + request_timeout,
+                request_timeout=poll_seconds + cfg["request_timeout_seconds"],
                 allowed_updates=["message", "callback_query"],
             )
             for update in updates:
@@ -113,26 +163,19 @@ async def run():
     base_url = bootstrap.api_url + "/internal/"
     headers = {"Authorization": "Bearer " + bootstrap.service_token}
     async with httpx.AsyncClient(base_url=base_url, headers=headers, timeout=bootstrap.timeout) as client:
+        api = API(client)
         while True:
             try:
-                response = await client.get(f"transport/{ROLE}")
-                response.raise_for_status()
-                cfg = response.json()
+                cfg = await api.settings()
                 break
             except (httpx.HTTPError, ValueError):
                 log.warning("Transport settings unavailable")
                 await asyncio.sleep(bootstrap.retry)
-        if cfg.get("mode", "long_polling") != "long_polling":
-            raise SystemExit("This HTTP installation requires long polling")
         if cfg["delivery_concurrency"] < 1:
             raise SystemExit("delivery_concurrency must be positive")
         server = TelegramAPIServer.from_base(cfg["telegram_url"].rstrip("/"))
         session = AiohttpSession(api=server, timeout=cfg["request_timeout_seconds"])
-        api = API(client)
         async with Bot(bootstrap.bot_token, session=session) as bot, asyncio.TaskGroup() as tasks:
-            tasks.create_task(receive(
-                bot, api, poll_seconds=cfg["poll_seconds"], retry_seconds=cfg["retry_seconds"],
-                request_timeout=cfg["request_timeout_seconds"],
-            ))
+            tasks.create_task(receive(bot, api, retry_seconds=cfg["retry_seconds"]))
             for _ in range(cfg["delivery_concurrency"]):
                 tasks.create_task(deliver(bot, api, cfg))

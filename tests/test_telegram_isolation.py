@@ -43,6 +43,88 @@ def update(seq, chat, text):
             "from": {"id": chat}, "text": text}}
 
 
+def test_webhook_authenticates_role_and_reuses_the_durable_inbox(client):
+    from psycopg.types.json import Jsonb
+
+    bots = {"public": "tourist", "staff": "staff"}
+    with store.connect() as db:
+        settings = store.config(db)
+        for bot, role in bots.items():
+            settings["telegram_ingress"][role] = {
+                "mode": "webhook", "webhook_url": f"https://example.test/telegram/webhook/{bot}",
+            }
+        db.execute("UPDATE settings SET value=%s", (Jsonb(settings),))
+
+    def control(bot):
+        return client.get(f"/internal/transport/{bot}",
+                          headers={"Authorization": "Bearer test-" + bot}).json()["webhook"]
+
+    public = control("public")
+    staff = control("staff")
+    header = "X-Telegram-Bot-Api-Secret-Token"
+    event = update(501, 19, "Help me choose a tour")
+    assert public["secret"] != staff["secret"]
+    endpoint = "/telegram/webhook/public"
+    assert client.post(endpoint, json=event, headers={header: staff["secret"]}).status_code == 403
+    assert client.post(endpoint, json=event).status_code == 403
+    with store.connect() as db:
+        assert db.execute("SELECT 1 FROM inbox WHERE bot='public'").fetchone() is None
+
+    registered = client.post("/internal/telegram/public/webhook-state",
+                             json={"action": "registered", "url": public["target"]})
+    assert registered.status_code == 200
+    assert control("public")["active"] == public["target"]
+    assert control("staff")["active"] == ""
+    assert client.post(endpoint, json=event, headers={header: public["secret"]}).json() == {"stored":True}
+    assert client.post("/internal/telegram/public/updates", json=event).json() == {"stored":True}
+    with store.connect() as db:
+        records = db.execute("SELECT seq,done FROM inbox WHERE bot='public'").fetchall()
+        assert records == [{"seq": "501", "done": True}]
+
+
+def test_only_the_unavailable_webhook_falls_back_and_requires_an_explicit_return(client):
+    from psycopg.types.json import Jsonb
+
+    directions = {"public": "tourist", "staff": "staff"}
+    urls = {bot: f"https://example.test/telegram/webhook/{bot}" for bot in directions}
+    with store.connect() as db:
+        cfg = store.config(db)
+        for bot, role in directions.items():
+            cfg["telegram_ingress"][role] = {"mode": "webhook", "webhook_url": urls[bot]}
+        db.execute("UPDATE settings SET value=%s", (Jsonb(cfg),))
+
+    def control(bot):
+        return client.get(f"/internal/transport/{bot}",
+                          headers={"Authorization": "Bearer test-" + bot}).json()["webhook"]
+
+    def post(bot, action, **detail):
+        result = client.post(f"/internal/telegram/{bot}/webhook-state",
+                             json={"action": action, "url": urls[bot], **detail})
+        assert result.status_code == 200, result.text
+
+    for bot in directions:
+        assert not control(bot)["active"]
+        post(bot, "registered")
+    start = int(datetime.now(timezone.utc).timestamp())
+    with store.connect() as db:
+        db.execute("UPDATE telegram_receivers SET last_error_at=%s", (start - 1000,))
+    post("public", "observed", last_error=start - 900, pending=2)
+    post("public", "observed", last_error=start - 599, pending=0)
+    assert not control("public")["fallback"]
+    post("public", "observed", last_error=start - 500, pending=3)
+    post("public", "observed", last_error=start - 201, pending=3)
+    assert not control("public")["fallback"]
+    post("public", "observed", last_error=start - 200, pending=2)
+    assert control("public")["fallback"]
+    post("public", "fallback")
+    assert control("public")["target"] == control("public")["active"] == ""
+    assert control("staff")["target"] == control("staff")["active"] == urls["staff"]
+    with store.connect() as db:
+        cfg = store.config(db)
+        assert cfg["telegram_ingress"]["tourist"] == {"mode": "long_polling", "webhook_url": urls["public"]}
+        assert db.execute("SELECT reason FROM telegram_receivers WHERE bot='public'").fetchone()["reason"] == "webhook_unavailable"
+
+
 def test_queued_tomorrow_uses_message_date_after_minsk_midnight(client, monkeypatch):
     from services.api.viapol import dialogue, ingress
 

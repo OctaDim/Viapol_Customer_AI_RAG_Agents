@@ -6,7 +6,7 @@ from datetime import date, time
 from urllib.parse import parse_qsl, urlsplit
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from . import store
+from . import store, telegram_receivers
 from .calendar import DAYS
 
 
@@ -211,9 +211,14 @@ def validate(incoming, old, *, replace):
     ingress = full["telegram_ingress"]
     if not 0 < ingress["attempt_heartbeat_seconds"] < ingress["attempt_lease_seconds"]:
         conflict(("telegram_ingress", "attempt_heartbeat_seconds"), "Интервал должен быть положительным и меньше срока захвата")
+    if ingress["webhook_failure_timeout_minutes"] <= 0:
+        conflict(("telegram_ingress", "webhook_failure_timeout_minutes"), "Нужно положительное значение")
     for role in ("tourist", "staff"):
-        if ingress[role]["mode"] != "long_polling":
-            conflict(("telegram_ingress", role, "mode"), "В этой HTTP-сборке доступен режим long_polling")
+        receiver = ingress[role]
+        if receiver["mode"] not in {"long_polling", "webhook"}:
+            conflict(("telegram_ingress", role, "mode"), "Выберите long_polling или webhook")
+        if receiver["mode"] == "webhook" and not telegram_receivers.valid_url(receiver["webhook_url"]):
+            conflict(("telegram_ingress", role, "webhook_url"), "Укажите HTTPS-адрес для регистрации webhook")
     for owner, backup in full["backup"].items():
         for field in ("retention_days", "interval_minutes"):
             if backup[field] <= 0:

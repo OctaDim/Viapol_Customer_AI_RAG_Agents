@@ -13,7 +13,7 @@ from psycopg.errors import UniqueViolation
 from psycopg.types.json import Jsonb
 from pydantic import BaseModel, ConfigDict, Field, SecretStr
 
-from . import admin_sessions, admin_settings, staff_access, store
+from . import admin_sessions, admin_settings, staff_access, store, telegram_receivers
 
 router = APIRouter(prefix="/admin")
 basic = HTTPBasic(auto_error=False)
@@ -232,6 +232,12 @@ def config(account=Depends(admin)):
     values = admin_settings.public_tree(row["value"])
     return {"toml": tomli_w.dumps(values), "values": values, "revision": row["revision"],
             **{key: account[key] for key in ("role", "login", "can_replace", "can_restore")}}
+
+
+@router.get("/telegram")
+def telegram_status(account=Depends(admin)):
+    with store.connect() as db:
+        return admin_settings.public_tree(telegram_receivers.admin_state(db, store.config(db)))
 
 
 @router.post("/knowledge/probe")

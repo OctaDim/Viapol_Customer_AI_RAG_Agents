@@ -11,7 +11,7 @@ from psycopg.types.json import Jsonb
 from starlette.concurrency import run_in_threadpool
 from starlette.datastructures import Headers
 
-from . import catalog, ingress, routing, store
+from . import catalog, ingress, routing, store, telegram_receivers
 from .admin import router as admin_router
 from .web import router as web_router
 
@@ -80,9 +80,21 @@ def health():
 
 @app.post('/internal/telegram/{bot}/updates',dependencies=[Depends(service)])
 def ingest(bot:Bot, update:dict, background_tasks:BackgroundTasks):
+    return accept_telegram(bot, update, background_tasks)
+
+
+@app.post('/telegram/webhook/{bot}')
+def telegram_webhook(bot: Bot, update: dict, background_tasks: BackgroundTasks,
+                     x_telegram_bot_api_secret_token: str = Header("")):
+    return accept_telegram(bot, update, background_tasks, webhook_secret=x_telegram_bot_api_secret_token)
+
+
+def accept_telegram(bot, update, background_tasks, *, webhook_secret=None):
     if type(update.get('update_id')) is not int:
         raise HTTPException(422)
     with store.connect() as db:
+        if webhook_secret is not None:
+            telegram_receivers.authenticate(db, bot, webhook_secret)
         new = ingress.accept(db, bot, update)
         if new:
             stream = db.execute("SELECT stream_key FROM inbox WHERE bot=%s AND seq=%s",
@@ -90,6 +102,20 @@ def ingest(bot:Bot, update:dict, background_tasks:BackgroundTasks):
     if new:
         background_tasks.add_task(ingress.run_stream, bot, stream)
     return {'stored':True}
+
+
+class WebhookState(BaseModel):
+    action: Literal["registered", "registration_failed", "observed", "stopped", "fallback"]
+    url: str = Field(max_length=2048)
+    last_error: int = Field(default=0, ge=0, lt=2**53)
+    pending: int = Field(default=0, ge=0)
+
+
+@app.post('/internal/telegram/{bot}/webhook-state', dependencies=[Depends(service)])
+def webhook_state(bot: Bot, event: WebhookState):
+    with store.connect() as db:
+        telegram_receivers.report(db, bot, event)
+    return {'accepted': True}
 
 
 @app.post('/internal/telegram/{bot}/process',dependencies=[Depends(service)])
@@ -276,4 +302,5 @@ def backup_settings(owner: Literal["application", "metadata"]):
 def transport(bot:Bot):
     with store.connect() as db:
         cfg=store.config(db)
-        return cfg['transport'] | cfg['telegram_ingress'][('tourist' if bot=='public' else 'staff')]
+        role = cfg['telegram_ingress'][telegram_receivers.ROLES[bot]]
+        return cfg['transport'] | role | {"webhook": telegram_receivers.control(db, bot, cfg)}

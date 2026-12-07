@@ -33,10 +33,10 @@ async def check_poll_prefix(transport):
             return [Update(update_id=21), Update(update_id=22)]
         raise asyncio.CancelledError
 
-    api = SimpleNamespace(post=AsyncMock(side_effect=post))
+    api = SimpleNamespace(post=AsyncMock(side_effect=post),
+                          settings=AsyncMock(return_value={"poll_seconds": 1, "request_timeout_seconds": 1}))
     with TestCase().assertRaises(asyncio.CancelledError):
-        await transport.receive(SimpleNamespace(get_updates=poll), api,
-                                poll_seconds=1, retry_seconds=0, request_timeout=1)
+        await transport.receive(SimpleNamespace(get_updates=poll), api, retry_seconds=0)
     assert offsets == [None, 21, 23]
     assert handled == [20, 21, 21, 22]
 
@@ -60,6 +60,27 @@ async def check_ack_retry(transport):
     assert operations == ["42/begin", "42/ack", "42/ack"]
 
 
+async def check_webhook_switch(transport):
+    url = f"https://example.test/telegram/webhook/{transport.ROLE}"
+    target = {"target": url, "active": "", "secret": "synthetic-receiver", "fallback": False}
+    active = target | {"active": url, "fallback": True}
+    cfg = {"webhook": target, "request_timeout_seconds": 1, "poll_seconds": 0, "retry_seconds": 0}
+    api = SimpleNamespace(post=AsyncMock(), settings=AsyncMock(return_value={"webhook": active}))
+    bot = SimpleNamespace(set_webhook=AsyncMock(return_value=True),
+                          get_webhook_info=AsyncMock(return_value=SimpleNamespace(
+                              last_error_date=None, pending_update_count=1)),
+                          delete_webhook=AsyncMock(return_value=True))
+
+    await transport.webhook_cycle(bot, api, cfg)
+    bot.set_webhook.assert_awaited_once_with(url=url, secret_token="synthetic-receiver",
+        drop_pending_updates=False, allowed_updates=["message", "callback_query"], request_timeout=1)
+    api.post.assert_awaited_with("webhook-state", {"action": "registered", "url": url})
+
+    await transport.webhook_cycle(bot, api, cfg | {"webhook": active})
+    bot.delete_webhook.assert_awaited_once_with(drop_pending_updates=False, request_timeout=1)
+    api.post.assert_awaited_with("webhook-state", {"action": "fallback", "url": url})
+
+
 async def check_stale(transport):
     sent = AsyncMock()
     api = SimpleNamespace(post=AsyncMock(return_value={"send": False}))
@@ -77,7 +98,7 @@ async def check_uncertain(transport):
     api.post.assert_awaited_with("42/fail", {"lease": "test", "outcome": "unknown"})
 
 
-CHECKS = {"prefix": check_poll_prefix, "ack_retry": check_ack_retry,
+CHECKS = {"prefix": check_poll_prefix, "ack_retry": check_ack_retry, "webhook_switch": check_webhook_switch,
           "stale": check_stale, "uncertain": check_uncertain}
 
 if __name__ == "__main__":

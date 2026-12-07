@@ -207,6 +207,45 @@ async function settings() {
   }
 }
 
+async function telegram() {
+  const receiver = await api('telegram');
+  const bot = element('select'), form = card(), settings = grid(), controls = actions();
+  const mode = element('select'), url = input('', 'url'), status = element('p');
+  const names = {public: 'Туристический бот', staff: 'Служебный бот'};
+  const modes = {long_polling: 'Long polling', webhook: 'Webhook'};
+  const reasons = {
+    webhook_unavailable: 'Telegram подтвердил длительный сбой webhook',
+    registration_failed: 'Telegram пока не подтвердил регистрацию',
+    polling_applied: 'Telegram подтвердил отключение webhook',
+    registered: 'Telegram подтвердил регистрацию',
+  };
+  for (const [key, name] of Object.entries(names)) bot.append(element('option', name, {value: key}));
+  for (const [key, name] of Object.entries(modes)) mode.append(element('option', name, {value: key}));
+  const load = () => {
+    const saved = receiver[bot.value];
+    mode.value = saved.configured.mode;
+    url.value = saved.configured.webhook_url;
+    const pending = saved.configured.mode !== saved.mode ||
+      (saved.mode === 'webhook' && saved.active_url !== saved.configured.webhook_url);
+    status.textContent = [
+      names[bot.value], 'Активен ' + modes[saved.mode],
+      reasons[saved.reason], saved.changed_at && dateTime(saved.changed_at),
+      pending && 'Ожидается подтверждение изменений',
+    ].filter(Boolean).join(' · ');
+  };
+  bot.onchange = load;
+  load();
+  settings.append(label('Бот', bot), label('Способ приёма', mode), label('Публичный HTTPS-адрес webhook', url));
+  const change = (nextMode) => compare({patch: {telegram_ingress: {
+    [bot.value === 'public' ? 'tourist' : 'staff']: {mode: nextMode, webhook_url: url.value.trim()},
+  }}});
+  addButton(controls, 'Сравнить изменения', () => change(mode.value));
+  addButton(controls, 'Вернуть на webhook', () => change('webhook'), 'secondary');
+  addButton(controls, 'Обновить состояние', render, 'secondary');
+  form.append(status, settings, controls);
+  content.append(form);
+}
+
 const days = ['monday', 'tuesday', 'wednesday', 'thursday', 'friday', 'saturday', 'sunday'];
 const dayNames = ['Понедельник', 'Вторник', 'Среда', 'Четверг', 'Пятница', 'Суббота', 'Воскресенье'];
 const slots = value => value.split(',').map(x => x.trim()).filter(Boolean);
@@ -320,7 +359,7 @@ async function history() {
   }
 }
 
-const sections = {settings, calendar, facts, imports, history};
+const sections = {settings, calendar, facts, imports, history, telegram};
 
 async function showCase(ident, position) {
   const data = await api('cases/' + ident);
