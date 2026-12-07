@@ -175,7 +175,8 @@ def settings(cfg):
 
 def cards(state, show_website):
     return [{k: card[k] for k in ("key", "title", "route", "date", "seats", "price", "photo",
-                                "cached", "checked", "duration_days", "start_time", "url", "cost_estimate") if k in card}
+                                "cached", "checked", "duration_days", "start_time", "url", "cost_estimate",
+                                "party_availability") if k in card}
             | {"website_enabled": show_website} for card in state.get("options", [])]
 
 

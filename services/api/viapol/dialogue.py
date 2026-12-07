@@ -22,6 +22,14 @@ COUNTS = {"двое": 2, "двоих": 2, "трое": 3, "троих": 3, "че�
           "пятеро": 5, "two": 2, "three": 3, "four": 4, "five": 5}
 PHONE = re.compile(r'(?<!\w)\+\d[\d ()-]{7,}\d')
 PEOPLE = re.compile(r'(?:нас|group of|there are|we are)\s+(\d+)\b|\b(\d+)\s*(?:чел|взросл|турист|people|adults|guests)', re.I)
+COUNT_WORD = r"\d+|" + "|".join(COUNTS)
+EXTRA_PEOPLE = re.compile(rf"\b(?:(?:ещ[её]|another)\s+(?P<suffix>{COUNT_WORD})|(?P<prefix>{COUNT_WORD})\s+more)\b")
+GROUP_ALTERNATIVES = re.compile(
+    rf"\b(?:нас(?:\s+будет)?|we are|there are|group of)\s+(?P<one>{COUNT_WORD})"
+    rf"\s+(?:или|or)\s+(?P<two>{COUNT_WORD})\b"
+)
+OPTIONAL_PEOPLE = re.compile(r"\b(?:реш\w*|возможн\w*|может|могут|не точно|might|may|possibly|decide)\b")
+DECISION_DATE = re.compile(r"\b(?:реш\w*|decide)\s+(?:сегодня|завтра|послезавтра|today|tomorrow|the day after tomorrow)\b")
 MINSK = ZoneInfo("Europe/Minsk")
 RUSSIAN_MONTHS = ("января", "февраля", "марта", "апреля", "мая", "июня", "июля", "августа",
                   "сентября", "октября", "ноября", "декабря")
@@ -179,19 +187,45 @@ def trip_dates(text, today):
     return None
 
 
+def group_number(text):
+    match = PEOPLE.search(text)
+    if match:
+        return int(match[1] or match[2])
+    return next((n for word, n in COUNTS.items() if re.search(r'\b'+word+r'\b',text)), None)
+
+
+def group_choices(text, existing):
+    def number(value):
+        return int(value) if value.isdecimal() else COUNTS[value]
+
+    explicit = GROUP_ALTERNATIVES.search(text)
+    if explicit:
+        return sorted({number(explicit["one"]), number(explicit["two"])})
+    extra = EXTRA_PEOPLE.search(text)
+    if extra and OPTIONAL_PEOPLE.search(text[extra.end():]):
+        minimum = group_number(text[:extra.start()]) or existing
+        count = number(extra["prefix"] or extra["suffix"])
+        if minimum and count:
+            return [minimum, minimum + count]
+    return []
+
+
 def understand(t):
     text = t['text'].strip()
     low = text.casefold()
     p = dict(t['profile'])
-    count=PEOPLE.search(low)
-    if count:
-        p['people']=int(count[1] or count[2])
-    elif low.isdecimal() and p.get('awaiting_people'):
-        p['people']=int(low)
-    else:
-        for word,n in COUNTS.items():
-            if re.search(r'\b'+word+r'\b',low): p['people']=n
+    options = group_choices(low, p.get("people"))
+    count = int(low) if low.isdecimal() and p.get('awaiting_people') else group_number(low)
+    if count is not None and not options:
+        p["people"] = count
+        p.pop("party_sizes", None)
     pricing.extract(p, text)
+    if options:
+        p["people"] = options[0]
+        if len(options) > 1:
+            p["party_sizes"] = options
+        else:
+            p.pop("party_sizes", None)
     phone=PHONE.search(text)
     if phone: p['phone']=phone[0].strip()
     routes=[dest for word,dest in ROUTES.items() if re.search(r'\b'+word,low)]
@@ -207,7 +241,8 @@ def understand(t):
             p["combine"] = True
             p["selected_departures"] = p.get("selected_departures") or [p["chosen"]]
     posted_at = t.get('posted_at') or datetime.now(MINSK)
-    if dates := trip_dates(low, posted_at.astimezone(MINSK).date()):
+    date_text = DECISION_DATE.sub("", low) if options else low
+    if dates := trip_dates(date_text, posted_at.astimezone(MINSK).date()):
         p['start'], end = dates
         if end is None:
             p.pop('end', None)
@@ -283,34 +318,45 @@ def _identity(row):
     return (row.get("source_key", row["key"]), row["url"], row["date"], row.get("start_time", ""))
 
 
-def _option(row):
+def _option(row, profile=None):
     # Callback data must stay compact; the published key alone may identify a
     # whole program. Keep the original fields for an exact recheck on selection.
     source_key, url, day, start_time = _identity(row)
     wire = json.dumps([source_key, url, day, start_time], ensure_ascii=False).encode()
-    return {**row, "source_key": source_key, "key": hashlib.sha256(wire).hexdigest()[:32]}
+    card = {**row, "source_key": source_key, "key": hashlib.sha256(wire).hexdigest()[:32]}
+    if profile and (groups := profile.get("party_sizes")):
+        available = _exact_seats(row["seats"])
+        card["party_availability"] = [
+            {"people": people, "status": "unknown" if available is None
+             else "available" if available >= people else "unavailable"}
+            for people in groups
+        ]
+    return card
 
 
 def _matching(rows, profile, limit, connection=None):
     earliest = max(profile["start"], datetime.now(MINSK).date().isoformat())
     chosen = []
-    titles = set()
+    seen = set()
     for row in sorted(rows, key=lambda r: (r["date"], r["title"], r["key"])):
         if row["date"] < earliest or (profile.get("end") and row["date"] > profile["end"]):
             continue
         route = profile.get("route", "").casefold()
         if route not in (row["route"] + " " + row["title"]).casefold():
             continue
-        if too_few(row["seats"], profile["people"]) or row["title"] in titles:
+        if too_few(row["seats"], profile["people"]) or _identity(row) in seen:
             continue
-        titles.add(row["title"])
         if connection and profile.get("combine") and itinerary.conflicts(
                 row, profile.get("selected_departures", []), connection):
             continue
-        chosen.append(_option(row))
-        if len(chosen) >= limit:
+        chosen.append(_option(row, profile))
+        seen.add(_identity(row))
+        if not profile.get("party_sizes") and len(chosen) >= limit:
             break
-    return chosen
+    if profile.get("party_sizes"):
+        rank = {"available": 0, "unavailable": 1, "unknown": 2}
+        chosen.sort(key=lambda card: rank[card["party_availability"][-1]["status"]])
+    return chosen[:limit]
 
 
 def reference_order(cards, reference, limit):
@@ -404,7 +450,7 @@ def build_graph(db):
             if cards:
                 reply += tr(t, " Вот другие подходящие даты.", " Here are other matching dates.")
             return {"profile": p, "cards": cards, "reply": reply}
-        card = _option(current)
+        card = _option(current, p)
         if p.get("combine"):
             conflict = itinerary.conflicts(card,p.get("selected_departures",[]),t["cfg"]["itinerary"])
             if conflict:

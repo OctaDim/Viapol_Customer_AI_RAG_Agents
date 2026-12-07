@@ -79,7 +79,9 @@ def bind_turn(db, case, bot, seq, text, *, posted_at=None):
     # Only fold explicit trip constraints. Independent questions retain their own turn.
     probe = dialogue.understand({"text": text, "profile": {}, "posted_at": posted_at})
     facts = {key: value for key, value in probe["profile"].items()
-             if key in ("people", "route", "start", "end")}
+             if key in ("people", "party_sizes", "route", "start", "end")}
+    if sizes := dialogue.group_choices(text.casefold(), case["state"].get("people")):
+        facts.update(people=sizes[0], party_sizes=sizes)
     if not facts or probe["intent"] != "plan" or "?" in text:
         return
     previous = db.execute("""
@@ -105,7 +107,11 @@ def bind_turn(db, case, bot, seq, text, *, posted_at=None):
     elif not case["state"].get("options"):
         return
     db.execute("UPDATE cases SET selection_version=selection_version+1 WHERE id=%s", (case["id"],))
-    if case["lang"] == "en":
+    if facts.get("party_sizes") and len(facts["party_sizes"]) > 1:
+        first, second = facts["party_sizes"]
+        note = (f"I'll check places for both {first} and {second} people." if case["lang"] == "en"
+                else f"Проверю, есть ли места для обоих составов: {first} и {second} человек.")
+    elif case["lang"] == "en":
         note = (f"I've updated the group to {facts['people']}. I'll check departures for everyone."
                 if "people" in facts else "I've updated your preferences. I'll check matching departures.")
     else:

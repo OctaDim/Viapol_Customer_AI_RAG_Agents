@@ -41,6 +41,12 @@ export function showCases(cases, activeCase, t) {
   control.value = activeCase ?? '';
 }
 
+function partyAvailability(option, t) {
+  const labels = {available: 'partyAvailable', unavailable: 'partyUnavailable', unknown: 'partyUnknown'};
+  return (option.party_availability || []).map(group =>
+    `${t('partyFor')} ${group.people}: ${t(labels[group.status])}`);
+}
+
 export function showOptions(options, compare, settings, lang, t, pick) {
   const list = $('options');
   $('choices').hidden = !options.length;
@@ -64,7 +70,7 @@ export function showOptions(options, compare, settings, lang, t, pick) {
       ['date', option => formatDate(option.date, lang)],
       ['duration', option => option.duration_days],
       ['price', option => option.price],
-      ['seats', option => option.seats],
+      ['seats', option => [option.seats, ...partyAvailability(option, t)].filter(Boolean).join(' · ')],
     ];
     for (const [key, value] of columns) {
       const row = tag('tr');
@@ -96,6 +102,7 @@ export function showOptions(options, compare, settings, lang, t, pick) {
         option.checked ? `${t('checked')}: ${formatDate(option.checked, lang)}` : '',
       ].filter(Boolean).join(' · ')));
     }
+    for (const group of partyAvailability(option, t)) card.append(tag('p', group));
     const select = tag('button', t('pick'));
     select.type = 'button';
     select.addEventListener('click', () => pick(option));

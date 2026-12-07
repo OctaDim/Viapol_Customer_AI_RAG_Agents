@@ -55,6 +55,13 @@ def card_text(card,lang):
     estimate = explanation(card.get("cost_estimate"), lang).strip()
     if estimate:
         lines.append(estimate)
+    for group in card.get("party_availability", []):
+        status = {
+            "available": ("мест достаточно", "enough places"),
+            "unavailable": ("мест недостаточно", "too few places"),
+            "unknown": ("количество мест не подтверждено", "availability is unconfirmed"),
+        }[group["status"]][en]
+        lines.append(f"{'For' if en else 'Для'} {group['people']}: {status}")
     if card.get('cached'):lines.append(('Last checked: ' if en else 'Сохранённые данные от ')+card['checked'])
     return '\n'.join(lines)
 
@@ -70,7 +77,8 @@ def summary(c, p, request):
     lines = [
         ('Request: ' if en else 'Просьба: ') + request,
         f"№{c['id']} · " + (card['title'] if card else p.get('route', 'Виаполь')),
-        ('Group: ' if en else 'Участники: ') + str(p.get('people', '?')),
+        ('Group: ' if en else 'Участники: ') +
+        (' / '.join(map(str, p['party_sizes'])) if p.get('party_sizes') else str(p.get('people', '?'))),
         ('Contact: ' if en else 'Контакт: ') + p.get('phone', '—'),
         card_text(card, c['lang']) if card else p.get('start', '—'),
     ]
@@ -239,7 +247,7 @@ def publish_turn(db,c,text,cfg,turn):
         ).fetchone()
     if transfer:
         changed = any(c['state'].get(key) != p.get(key) for key in
-                      ('people', 'route', 'start', 'end', 'chosen', 'phone', 'unconfirmed_departure'))
+                      ('people', 'party_sizes', 'route', 'start', 'end', 'chosen', 'phone', 'unconfirmed_departure'))
         if changed or turn.get('handoff'):
             request = turn.get('handoff_request',text) if turn.get('handoff') else transfer['requested']
             if turn.get('handoff'):

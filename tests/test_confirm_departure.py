@@ -51,6 +51,35 @@ def test_complete_request_with_tomorrow_starts_search(monkeypatch, minsk_decembe
     assert [card["date"] for card in result.get("cards", [])] == [day]
 
 
+def test_two_possible_group_sizes_prefer_departure_for_both(monkeypatch):
+    from services.api.viapol.routing import card_text
+    from services.api.viapol.web import cards
+
+    group = {"route": "Несвиж", "people": 2, "start": START, "end": NEXT}
+    small = row(START, seats="3")
+    both = row(NEXT, seats="5")
+    result = graph_turn(monkeypatch, [small, both], group, "Двое едут точно, ещё двое решат завтра")
+
+    assert (result["profile"]["start"], result["profile"]["end"]) == (START, NEXT)
+    assert result["profile"]["party_sizes"] == [2, 4]
+    assert [card["date"] for card in result["cards"]] == [NEXT, START]
+    small_card = result["cards"][1]
+    assert "Для 2" in card_text(small_card, "ru")
+    assert "Для 4" in card_text(small_card, "ru")
+    assert "недостаточно" in card_text(small_card, "ru")
+    shown = cards(result["profile"], False)
+    assert shown[1]["party_availability"] == [
+        {"people": 2, "status": "available"},
+        {"people": 4, "status": "unavailable"},
+    ]
+
+    only_small = graph_turn(monkeypatch, [small], result["profile"], "Покажите, что осталось")
+    assert only_small["cards"][0]["party_availability"][-1]["status"] == "unavailable"
+    updated = graph_turn(monkeypatch, [small, both], result["profile"], "Теперь нас 4 человека")
+    assert [card["date"] for card in updated["cards"]] == [NEXT]
+    assert "party_sizes" not in updated["profile"]
+
+
 @pytest.mark.parametrize(("text", "expected"), [
     ("сегодня", ("2026-12-07", "2026-12-07")),
     ("2 января", ("2027-01-02", "2027-01-02")),
