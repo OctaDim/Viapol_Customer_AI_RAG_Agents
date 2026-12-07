@@ -5,7 +5,7 @@ from pathlib import Path
 
 from fastapi import HTTPException
 
-from . import store
+from . import admin_sessions, store
 from .admin import Change, Confirm, change
 
 
@@ -14,18 +14,24 @@ def needs_superadmin():
         return db.execute("SELECT 1 FROM accounts WHERE role='super' LIMIT 1").fetchone() is None
 
 
-def configure_superadmin(login):
+def configure_superadmin(login, *, initial=False):
     password = getpass.getpass("Пароль: ")
     if not login or not password or password != getpass.getpass("Повторите пароль: "):
         raise SystemExit("Проверьте введённые данные")
+    encoded = store.password_hash(password)
     with store.connect() as db:
+        if initial:
+            db.execute("SELECT pg_advisory_xact_lock(58291340)")
+            if db.execute("SELECT 1 FROM accounts WHERE role='super' LIMIT 1").fetchone():
+                return
         saved = db.execute("""
             INSERT INTO accounts(login,password,role) VALUES(%s,%s,'super')
             ON CONFLICT(login) DO UPDATE SET password=excluded.password,updated_at=now()
             WHERE accounts.role='super' RETURNING id
-        """, (login, store.password_hash(password))).fetchone()
+        """, (login, encoded)).fetchone()
         if not saved:
             raise SystemExit("Логин занят")
+        admin_sessions.revoke(db, saved["id"])
 
 
 def authenticate(login):
@@ -92,7 +98,7 @@ def main(argv=None):
     try:
         login = input("Логин: ").strip()
         if args.command in ("init", "superadmin"):
-            configure_superadmin(login)
+            configure_superadmin(login, initial=args.command == "init")
         else:
             import_config(args, login)
     except (EOFError, KeyboardInterrupt):

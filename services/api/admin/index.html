@@ -7,8 +7,17 @@
   <link rel="stylesheet" href="/admin/assets/panel.css">
 </head>
 <body>
-  <header><strong>ВИАПОЛЬ</strong><span>Администрирование</span></header>
-  <div class="shell">
+  <header><strong>ВИАПОЛЬ</strong><span>Администрирование</span>
+    <button id="sign-out" type="button" hidden>Выйти</button>
+  </header>
+  <form id="sign-in" class="card sign-in" hidden>
+    <h1>Вход в панель</h1>
+    <label>Логин <input name="login" autocomplete="username" required></label>
+    <label>Пароль <input name="password" type="password" autocomplete="current-password" required></label>
+    <button type="submit">Войти</button>
+    <p id="sign-in-status" role="status"></p>
+  </form>
+  <div class="shell" id="panel-shell" hidden>
     <nav aria-label="Разделы">
       <button data-section="settings" aria-current="page">Настройки</button>
       <button data-section="calendar">Рабочий график</button>

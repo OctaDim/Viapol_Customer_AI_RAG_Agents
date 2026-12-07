@@ -6,17 +6,17 @@ import secrets
 
 import httpx
 import tomli_w
-from fastapi import APIRouter, BackgroundTasks, Depends, Header, HTTPException
-from fastapi.responses import FileResponse, Response
+from fastapi import APIRouter, BackgroundTasks, Depends, Header, HTTPException, Request
+from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.security import HTTPBasic, HTTPBasicCredentials
 from psycopg.errors import UniqueViolation
 from psycopg.types.json import Jsonb
 from pydantic import BaseModel, ConfigDict, Field, SecretStr
 
-from . import admin_settings, staff_access, store
+from . import admin_sessions, admin_settings, staff_access, store
 
 router = APIRouter(prefix="/admin")
-basic = HTTPBasic()
+basic = HTTPBasic(auto_error=False)
 ACCOUNT_COLUMNS = (
     "id,login,display_name,telegram_chat,role,enabled,deleted,can_replace,can_restore,"
     "created_at,updated_at,enabled_at,disabled_at,deleted_at"
@@ -26,17 +26,22 @@ ACTIVE_DAG_STATES = ("queued", "running")
 JOB_NAME = re.compile(r"viapol_[a-z_]+")
 
 
-def admin(credentials: HTTPBasicCredentials = Depends(basic)):
-    with store.connect() as db:
-        row = db.execute(
-            "SELECT * FROM accounts WHERE login=%s AND enabled AND NOT deleted", (credentials.username,)
-        ).fetchone()
-        if row and row["role"] in ADMIN_ROLES and store.password_ok(credentials.password, row["password"]):
-            if not row["password"].startswith("$argon2"):
-                db.execute("UPDATE accounts SET password=%s WHERE id=%s AND password=%s",
-                           (store.password_hash(credentials.password), row["id"], row["password"]))
-            return {key: row[key] for key in ("id", "role", "login", "can_replace", "can_restore")}
-    raise HTTPException(401, headers={"WWW-Authenticate": 'Basic realm="Viapol"'})
+def admin(request: Request, credentials: HTTPBasicCredentials | None = Depends(basic)):
+    token = request.cookies.get(admin_sessions.COOKIE)
+    modifies = request.method not in {"GET", "HEAD", "OPTIONS"}
+    if token:
+        if modifies:
+            admin_sessions.require_csrf(request, token)
+        with store.connect() as db:
+            return admin_sessions.from_cookie(db, token)
+    if credentials:
+        if modifies and ("Origin" in request.headers or "Sec-Fetch-Site" in request.headers):
+            admin_sessions.require_origin(request)
+        account, _, _ = admin_sessions.credentials(
+            request, credentials.username, credentials.password, create_session=False,
+        )
+        return account
+    raise HTTPException(401, "Войдите в панель", headers=admin_sessions.ERROR_HEADERS)
 
 
 def superadmin(account=Depends(admin)):
@@ -50,6 +55,11 @@ def current_account(db, account, *, require_super=False):
                      (account["id"],)).fetchone()
     if not row or row["role"] not in ADMIN_ROLES or (require_super and row["role"] != "super"):
         raise HTTPException(403)
+    if account.get("session_hash") and not db.execute("""
+        SELECT 1 FROM admin_sessions
+        WHERE token_hash=%s AND account_id=%s AND expires_at>now()
+    """, (account["session_hash"], account["id"])).fetchone():
+        raise HTTPException(401, "Срок сеанса истёк")
     return row
 
 
@@ -167,13 +177,49 @@ def change(body, account, apply=False):
     raise HTTPException(409, stale)
 
 
+class Login(BaseModel):
+    login: str = Field(min_length=1)
+    password: SecretStr = Field(min_length=1)
+
+
+@router.post("/session")
+def sign_in(body: Login, request: Request):
+    admin_sessions.require_origin(request)
+    account, token, lifetime = admin_sessions.credentials(
+        request, body.login, body.password.get_secret_value(), create_session=True,
+    )
+    response = JSONResponse({"login": account["login"], "csrf": admin_sessions.csrf_token(token)},
+                            headers=admin_sessions.ERROR_HEADERS)
+    response.set_cookie(admin_sessions.COOKIE, token, max_age=lifetime, path="/admin",
+                        httponly=True, samesite="strict", secure=request.url.scheme == "https")
+    return response
+
+
+@router.get("/session")
+def read_session(request: Request, account=Depends(admin)):
+    token = request.cookies.get(admin_sessions.COOKIE)
+    return JSONResponse({"login": account["login"], "csrf": admin_sessions.csrf_token(token) if token else None},
+                        headers=admin_sessions.ERROR_HEADERS)
+
+
+@router.delete("/session")
+def sign_out(request: Request, account=Depends(admin)):
+    token = request.cookies.get(admin_sessions.COOKIE)
+    if token:
+        with store.connect() as db:
+            db.execute("DELETE FROM admin_sessions WHERE token_hash=%s", (store.digest(token),))
+    response = Response(status_code=204, headers=admin_sessions.ERROR_HEADERS)
+    response.delete_cookie(admin_sessions.COOKIE, path="/admin", httponly=True, samesite="strict")
+    return response
+
+
 @router.get("/")
-def page(account=Depends(admin)):
+def page():
     return FileResponse(store.ROOT / "admin/index.html", headers={"Cache-Control": "no-store"})
 
 
 @router.get("/assets/{asset}")
-def assets(asset: str, account=Depends(admin)):
+def assets(asset: str):
     if asset not in {"panel.js", "panel.css"}:
         raise HTTPException(404)
     return FileResponse(store.ROOT / "admin" / asset)
@@ -381,6 +427,8 @@ def change_account(ident, body, account):
                 UPDATE accounts SET {','.join(updates)},updated_at=now()
                 WHERE id=%s RETURNING {ACCOUNT_COLUMNS}
             """, (*parameters, ident)).fetchone()
+            if not saved["enabled"]:
+                admin_sessions.revoke(db, ident)
             if "telegram_chat" in patch and saved["telegram_chat"] is not None:
                 staff_access.register_bound_staff(db)
             return saved
@@ -405,6 +453,7 @@ def delete_account(ident: int, account=Depends(superadmin)):
         """, (ident,)).fetchone()
         if not row:
             raise HTTPException(404)
+        admin_sessions.revoke(db, ident)
         return row
 
 

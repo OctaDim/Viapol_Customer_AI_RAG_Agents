@@ -83,6 +83,10 @@ def password_hash(value):
     return _hasher.hash(value)
 
 
+def password_needs_rehash(encoded):
+    return not encoded.startswith("$argon2") or _hasher.check_needs_rehash(encoded)
+
+
 def password_ok(value, encoded):
     if encoded.startswith("$argon2"):
         try:

@@ -1,7 +1,7 @@
 const id = name => document.getElementById(name);
 const content = id('content');
 const dialog = id('preview');
-const state = { section: 'settings', config: null, draft: null };
+const state = { section: 'settings', config: null, draft: null, csrf: null };
 const buttons = Array.from(document.querySelectorAll('nav button'));
 
 function element(tag, text, attributes = {}) {
@@ -35,11 +35,13 @@ async function guarded(action, button) {
 }
 
 async function api(path, data, method = data === undefined ? 'GET' : 'POST', headers = {}) {
+  const protection = method !== 'GET' && state.csrf ? {'X-CSRF-Token': state.csrf} : {};
   const response = await fetch('/admin/' + path, {
     method, cache: 'no-store',
     body: data === undefined ? undefined : JSON.stringify(data),
-    headers: {...headers, ...(data === undefined ? {} : {'Content-Type': 'application/json'})},
+    headers: {...headers, ...protection, ...(data === undefined ? {} : {'Content-Type': 'application/json'})},
   });
+  if (response.status === 204) return null;
   let body;
   try {
     body = await response.json();
@@ -47,6 +49,7 @@ async function api(path, data, method = data === undefined ? 'GET' : 'POST', hea
     throw new Error('Нет ответа от панели');
   }
   if (!response.ok) {
+    if (response.status === 401 && path !== 'session') showLogin();
     const error = new Error(typeof body.detail === 'string' ? body.detail : 'Не удалось выполнить операцию');
     error.status = response.status;
     error.detail = body.detail;
@@ -576,4 +579,52 @@ for (const button of buttons) {
     id('main').focus();
   });
 }
-guarded(render);
+const signIn = id('sign-in');
+
+function showLogin() {
+  state.csrf = null;
+  state.config = null;
+  state.draft = null;
+  state.section = 'settings';
+  if (dialog.open) dialog.close();
+  content.replaceChildren();
+  id('panel-shell').hidden = true;
+  id('sign-out').hidden = true;
+  signIn.hidden = false;
+  signIn.elements.login.focus();
+}
+
+async function openPanel(session) {
+  state.csrf = session.csrf;
+  id('sign-in-status').textContent = '';
+  signIn.reset();
+  signIn.hidden = true;
+  id('panel-shell').hidden = false;
+  id('sign-out').hidden = !session.csrf;
+  await guarded(render);
+}
+
+signIn.addEventListener('submit', async event => {
+  event.preventDefault();
+  const button = signIn.querySelector('button');
+  button.disabled = true;
+  try {
+    const fields = new FormData(signIn);
+    const session = await api('session', {login: fields.get('login'), password: fields.get('password')});
+    await openPanel(session);
+  } catch (error) {
+    id('sign-in-status').textContent = error.message;
+  } finally {
+    button.disabled = false;
+  }
+});
+
+id('sign-out').onclick = () => guarded(async () => {
+  await api('session', undefined, 'DELETE');
+  showLogin();
+}, id('sign-out'));
+
+api('session').then(openPanel).catch(error => {
+  showLogin();
+  if (error.status !== 401) id('sign-in-status').textContent = error.message;
+});

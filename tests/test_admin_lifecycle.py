@@ -37,6 +37,99 @@ CHIEF = ("chief", "fixture-chief")
 OPERATOR = ("operator", "fixture-operator")
 
 
+def test_browser_session_checks_origin_and_cannot_return_after_reenabling(panel):
+    origin = {"Origin": "http://testserver"}
+    login = panel.post("/admin/session", headers=origin, json={
+        "login": OPERATOR[0], "password": OPERATOR[1],
+    })
+    assert login.status_code == 200
+    assert "httponly" in login.headers["set-cookie"].lower()
+    token = login.json()["csrf"]
+    assert panel.get("/admin/config").json()["login"] == OPERATOR[0]
+    revision = panel.get("/admin/config").json()["revision"]
+    preview = {"revision": revision, "patch": {"handoff": {"alert_before_closing": True}}}
+    assert panel.post("/admin/preview", headers=origin, json=preview).status_code == 403
+    assert panel.post("/admin/preview", headers={
+        "Origin": "http://unrelated.example", "X-CSRF-Token": token,
+    }, json=preview).status_code == 403
+    assert panel.post("/admin/preview", headers=origin | {
+        "X-CSRF-Token": token,
+    }, json=preview).status_code == 200
+
+    cookie = login.cookies["viapol_admin"]
+    with TestClient(app) as chief:
+        account = next(a for a in chief.get("/admin/accounts", auth=CHIEF).json()
+                       if a["login"] == OPERATOR[0])
+        account_url = f"/admin/accounts/{account['id']}"
+        assert chief.patch(account_url, auth=CHIEF, json={"enabled": False}).status_code == 200
+        assert chief.patch(account_url, auth=CHIEF, json={"enabled": True}).status_code == 200
+    assert panel.get("/admin/config", headers={"Cookie": f"viapol_admin={cookie}"}).status_code == 401
+    assert panel.post("/admin/session", headers=origin, json={
+        "login": OPERATOR[0], "password": OPERATOR[1],
+    }).status_code == 200
+
+
+def test_browser_login_upgrades_old_hash_and_password_reset_revokes_session(panel, monkeypatch):
+    import hashlib
+    from services.api.viapol import cli
+
+    salt = bytes.fromhex("0123456789abcdef0123456789abcdef")
+    old_hash = hashlib.scrypt(CHIEF[1].encode(), salt=salt, n=16384, r=8, p=1)
+    with store.connect() as db:
+        db.execute("UPDATE accounts SET password=%s WHERE login=%s",
+                   (f"{salt.hex()}.{old_hash.hex()}", CHIEF[0]))
+
+    request = {"login": CHIEF[0], "password": CHIEF[1]}
+    origin = {"Origin": "http://testserver"}
+    assert panel.post("/admin/session", headers=origin, json=request).status_code == 200
+    with store.connect() as db:
+        row = db.execute("SELECT password FROM accounts WHERE login=%s", (CHIEF[0],)).fetchone()
+        assert row["password"].startswith("$argon2id$")
+
+    monkeypatch.setattr(cli.getpass, "getpass", lambda _: "fixture-recovered")
+    cli.configure_superadmin(CHIEF[0])
+    assert panel.get("/admin/config").status_code == 401
+    assert panel.post("/admin/session", headers=origin, json=request).status_code == 401
+    assert panel.post("/admin/session", headers=origin, json=request | {
+        "password": "fixture-recovered",
+    }).status_code == 200
+
+
+def test_basic_clients_still_work_but_cross_origin_browser_writes_are_rejected(panel):
+    revision = panel.get("/admin/config", auth=CHIEF).json()["revision"]
+    preview = {"revision": revision, "patch": {"handoff": {"alert_before_closing": True}}}
+    cross_origin = {"Origin": "http://unrelated.example", "Sec-Fetch-Site": "cross-site"}
+    assert panel.post("/admin/preview", auth=CHIEF, headers=cross_origin, json=preview).status_code == 403
+    assert panel.post("/admin/preview", auth=CHIEF, json=preview).status_code == 200
+
+
+def test_simultaneous_initialization_creates_only_the_first_superadmin(panel, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier, current_thread
+
+    from services.api.viapol import cli
+
+    with store.connect() as db:
+        db.execute("DELETE FROM accounts WHERE role='super'")
+    ready = Barrier(2, timeout=15)
+    needs_superadmin = cli.needs_superadmin
+
+    def both_see_empty():
+        empty = needs_superadmin()
+        ready.wait()
+        return empty
+
+    monkeypatch.setattr(cli, "needs_superadmin", both_see_empty)
+    monkeypatch.setattr("builtins.input", lambda _: current_thread().name)
+    monkeypatch.setattr(cli.getpass, "getpass", lambda _: "fixture-first-password")
+    with ThreadPoolExecutor(max_workers=2, thread_name_prefix="initial-admin") as workers:
+        list(workers.map(lambda _: cli.main(["init"]), range(2)))
+    with store.connect() as db:
+        records = db.execute("SELECT login FROM accounts WHERE role='super'").fetchall()
+    assert len(records) == 1
+    assert records[0]["login"].startswith("initial-admin")
+
+
 def test_knowledge_probe_uses_current_settings(panel, monkeypatch):
     from psycopg.types.json import Jsonb
     from services.api.viapol import knowledge
@@ -203,13 +296,17 @@ def test_admin_import_browser_round_trip(panel):
         page.on("pageerror", lambda error: page_errors.append(str(error)))
 
         def serve(route):
-            url = route.request.url.removeprefix("http://admin.test")
-            response = panel.request(route.request.method, url, content=route.request.post_data_buffer,
-                                     auth=CHIEF, headers=route.request.headers)
+            panel.cookies.clear()
+            response = panel.request(route.request.method, route.request.url,
+                                     content=route.request.post_data_buffer,
+                                     headers=route.request.all_headers())
             route.fulfill(status=response.status_code, headers=dict(response.headers), body=response.content)
 
-        page.route("http://admin.test/**", serve)
-        page.goto("http://admin.test/admin/")
+        page.route("http://testserver/**", serve)
+        page.goto("http://testserver/admin/")
+        page.get_by_role("textbox", name="Логин").fill(CHIEF[0])
+        page.get_by_label("Пароль", exact=True).fill(CHIEF[1])
+        page.get_by_role("button", name="Войти").click()
         page.get_by_role("button", name="Импорт и экспорт").click()
         page.get_by_role("textbox", name="Текст файла для импорта").fill(
             "[handoff]\nquoted_wait_minutes = 52\n"
@@ -224,6 +321,8 @@ def test_admin_import_browser_round_trip(panel):
         page.get_by_role("button", name="История версий").click()
         expect(page.get_by_text("chief", exact=False)).to_be_visible()
         assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
+        page.get_by_role("button", name="Выйти").click()
+        expect(page.get_by_role("heading", name="Вход в панель")).to_be_visible()
         assert not page_errors
         browser.close()
 

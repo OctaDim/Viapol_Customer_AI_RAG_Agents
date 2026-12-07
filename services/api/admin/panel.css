@@ -81,3 +81,6 @@ dialog .scroll { max-height: 48vh; margin-bottom: 1rem; }
   nav { flex-direction: row; overflow: auto; gap: .25rem; margin-bottom: 1rem; }
   nav button { white-space: nowrap; }
 }
+[hidden] { display: none !important; }
+.sign-in { max-width: 27rem; margin: 2rem auto; }
+.sign-in label { display: block; margin-bottom: 1rem; }

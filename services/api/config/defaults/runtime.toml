@@ -15,6 +15,11 @@ web_poll_seconds = 2
 [web]
 origins = ["http://localhost:8101", "http://localhost:8102", "http://127.0.0.1:8101", "http://127.0.0.1:8102"]
 
+[admin_session]
+lifetime_seconds = 28800
+login_window_seconds = 300
+max_login_attempts = 10
+
 [models.primary]
 name = ""
 url = ""

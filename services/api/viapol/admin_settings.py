@@ -218,6 +218,9 @@ def validate(incoming, old, *, replace):
         for field in ("retention_days", "interval_minutes"):
             if backup[field] <= 0:
                 conflict(("backup", owner, field), "Нужно положительное значение")
+    for field, value in full["admin_session"].items():
+        if value <= 0:
+            conflict(("admin_session", field), "Нужно положительное значение")
     for key in ("assignment_wait_seconds", "delivery_concurrency", "lease_seconds", "request_timeout_seconds"):
         if full["transport"][key] <= 0:
             conflict(("transport", key), "Нужно положительное значение")
