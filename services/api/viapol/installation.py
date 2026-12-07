@@ -152,14 +152,16 @@ class Installation:
             return Binding(marker["installation_id"])
 
         if db.execute("SELECT to_regclass('viapol_installation_pending') AS marker").fetchone()["marker"]:
-            pending = db.execute("SELECT installation_id FROM viapol_installation_pending WHERE id").fetchone()
-            if not pending or not local or not local.pending or pending["installation_id"] != local.installation_id:
+            pending = db.execute("SELECT installation_id,was_empty FROM viapol_installation_pending WHERE id").fetchone()
+            if not pending or (local and (not local.pending or pending["installation_id"] != local.installation_id)):
                 raise mismatch(db, "незавершённая инициализация принадлежит другой установке")
-            if local.pending["empty"] != empty_database(db):
+            if not local and not adopt:
+                raise mismatch(db, "привязка сохранена только в БД; проверьте подключение и выполните ./run init --adopt-existing")
+            if pending["was_empty"] != empty_database(db):
                 raise mismatch(db, "состояние БД изменилось во время незавершённой инициализации")
-            if not local.pending["empty"]:
+            if not pending["was_empty"]:
                 validate_adoption(db, root)
-            return local
+            return local or Binding(pending["installation_id"], {"target": target(db), "empty": pending["was_empty"]})
 
         target_state = {"target": target(db), "empty": empty_database(db)}
         if local and local.pending != target_state and not recovering:
@@ -170,10 +172,7 @@ class Installation:
             if not (local or adopt or recovering):
                 raise mismatch(db, "для существующей БД выполните ./run init --adopt-existing")
             validate_adoption(db, root)
-        binding = Binding(local.installation_id if local else uuid4(), target_state)
-        if binding != local:
-            self.save(binding)
-        return binding
+        return Binding(local.installation_id if local else uuid4(), target_state)
 
     def require(self, db):
         local = self.load()
@@ -185,12 +184,13 @@ class Installation:
     def remember_pending(self, db, binding):
         db.execute("""
             CREATE TABLE IF NOT EXISTS viapol_installation_pending (
-                id boolean PRIMARY KEY DEFAULT true CHECK(id), installation_id uuid NOT NULL
+                id boolean PRIMARY KEY DEFAULT true CHECK(id), installation_id uuid NOT NULL, was_empty boolean NOT NULL
             )
         """)
         db.execute("""
-            INSERT INTO viapol_installation_pending(installation_id) VALUES(%s) ON CONFLICT(id) DO NOTHING
-        """, (binding.installation_id,))
+            INSERT INTO viapol_installation_pending(installation_id,was_empty) VALUES(%s,%s)
+            ON CONFLICT(id) DO NOTHING
+        """, (binding.installation_id, binding.pending["empty"]))
 
 
 def configured():

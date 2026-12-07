@@ -57,6 +57,9 @@ def setup(*, adopting=False, recovering=False):
             if binding and binding.pending and not recovering:
                 identity.remember_pending(db, binding)
 
+        if binding and binding.pending and not recovering and identity.load() != binding:
+            identity.save(binding)
+
         with connection.begin():
             if revisions(db) != [head()]:
                 if binding and not recovering and not (binding.pending and binding.pending["empty"]):
@@ -65,7 +68,8 @@ def setup(*, adopting=False, recovering=False):
                     saved = db.execute("SELECT value FROM settings WHERE id").fetchone()
                     if saved is None:
                         raise mismatch(db, "отсутствуют ранее загруженные настройки; восстановите их из проверенной копии")
-                    backup = (saved["value"].get("backup") or local_defaults()["backup"])["application"]
+                    backups = fill_missing(saved["value"].get("backup", {}), local_defaults()["backup"])
+                    backup = backups["application"] | {"enabled": True}
                     archive = backup_application(backup, f"before-schema-upgrade:{uuid4()}", prune=False)
                     if not isinstance(archive, dict) or not archive.get("archive_id"):
                         raise RuntimeError("Перед обновлением схемы требуется проверенная резервная копия PostgreSQL")

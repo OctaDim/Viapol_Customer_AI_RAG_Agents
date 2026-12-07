@@ -147,6 +147,48 @@ def test_interrupted_migration_rolls_back_and_keeps_the_intended_target(installa
         assert client.get("/health").status_code == 200
 
 
+def test_pending_database_marker_requires_adoption_if_the_local_write_was_interrupted(installation, monkeypatch):
+    monkeypatch.setenv("VIAPOL_DATABASE_URL", installation())
+
+    def interrupted(self, binding):
+        raise OSError("Fixture: local volume write failed")
+
+    with monkeypatch.context() as broken:
+        broken.setattr(installation_identity.Installation, "save", interrupted)
+        with pytest.raises(OSError, match="local volume write failed"):
+            cli.main(["init"])
+    with store.connect() as db:
+        original = db.execute("SELECT installation_id FROM viapol_installation_pending").fetchone()["installation_id"]
+        assert not migrate.revisions(db)
+    with pytest.raises(RuntimeError, match="--adopt-existing"):
+        cli.main(["init"])
+    cli.main(["init", "--adopt-existing"])
+    with store.connect() as db:
+        assert store.require_installation(db)["installation_id"] == original
+
+
+def test_interruption_before_the_pending_database_marker_leaves_a_clean_first_start(installation, monkeypatch):
+    monkeypatch.setenv("VIAPOL_DATABASE_URL", installation())
+    remember = installation_identity.Installation.remember_pending
+
+    def interrupted(self, db, binding):
+        remember(self, db, binding)
+        raise RuntimeError("Fixture: PostgreSQL stopped before commit")
+
+    with monkeypatch.context() as broken:
+        broken.setattr(installation_identity.Installation, "remember_pending", interrupted)
+        with pytest.raises(RuntimeError, match="stopped before commit"):
+            cli.main(["init"])
+    assert installation_identity.configured().load() is None
+    with store.connect() as db:
+        assert installation_identity.empty_database(db)
+    before_restart = installation_identity.target
+    monkeypatch.setattr(installation_identity, "target", lambda db: before_restart(db) | {"server_identity": "restarted"})
+    cli.main(["init"])
+    with store.connect() as db:
+        assert store.require_installation(db)["initialized"]
+
+
 def test_initialized_database_without_settings_does_not_import_toml_again(installation, monkeypatch):
     monkeypatch.setenv("VIAPOL_DATABASE_URL", installation())
     cli.main(["init"])
@@ -217,12 +259,17 @@ def test_existing_versioned_database_keeps_its_records_on_adoption(installation,
 def test_upgrade_refuses_to_apply_revisions_until_the_backup_is_verified(installation, monkeypatch):
     monkeypatch.setenv("VIAPOL_DATABASE_URL", installation())
     create_prototype()
+    with store.connect() as db:
+        cfg = store.config(db)
+        cfg["backup"]["application"]["enabled"] = False
+        db.execute("UPDATE settings SET value=%s", (Jsonb(cfg),))
     attempts = 0
 
     def archive(settings, operation, *, prune):
         nonlocal attempts
         attempts += 1
         assert not prune and operation.startswith("before-schema-upgrade:")
+        assert settings["enabled"]
         with store.connect() as db:
             assert not migrate.revisions(db)
             assert db.execute("SELECT count(*) AS n FROM bookings").fetchone()["n"] == 1
@@ -241,6 +288,8 @@ def test_upgrade_refuses_to_apply_revisions_until_the_backup_is_verified(install
         assert client.get("/health").is_success
     assert attempts == 2
     assert_data()
+    with store.connect() as db:
+        assert not store.config(db)["backup"]["application"]["enabled"]
 
 
 def test_recovery_prepares_legacy_archive_for_known_installation(installation, monkeypatch):
