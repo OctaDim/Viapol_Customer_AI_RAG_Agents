@@ -448,10 +448,16 @@ def command(db, case, chat, text, cfg):
     if name == "/take":
         if not arg:
             notify("Откройте карточку диалога и нажмите «Взять диалог».")
+        elif case["owner"] == chat and case["mode"] == "human":
+            notify("Вы уже ведёте этот диалог.")
         elif arg != str(case["assignment_version"]):
-            notify("Назначение уже изменилось.")
+            if case["owner"] is None:
+                notify("Назначение уже изменилось. Откройте актуальную карточку диалога.")
+            else:
+                notify(f"Назначение уже изменилось. Диалог ведёт {staff_name(db, case['owner'])}.")
         elif case["owner"] != chat:
             assign(db, case, chat, cfg)
+            notify("Вы ведёте этот диалог. Ответьте туристу в этой теме.")
         return True
     if name == "/add":
         if chat in admins and arg:

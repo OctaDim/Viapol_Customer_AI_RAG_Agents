@@ -253,3 +253,66 @@ def test_take_dialog_version_fences_concurrent_actions(client):
         assert command(db, case_id, 702, "/take", cfg)
         assert db.execute("SELECT owner FROM cases").fetchone()["owner"] == 701
         assert db.execute("SELECT count(*) AS n FROM messages WHERE public").fetchone()["n"] == 1
+
+
+def test_handoff_buttons_confirm_assignment_show_history_and_allow_reply(client):
+    with store.connect() as db:
+        case_id, cfg = arrange(db)
+        case = db.execute("SELECT * FROM cases WHERE id=%s", (case_id,)).fetchone()
+        store.message(db, case_id, "tourist", "Есть места на этот выезд?")
+        routing.handoff(db, case, case["state"], "Уточнить выезд", cfg)
+    summary = client.post("/internal/telegram/staff/next").json()
+    assert summary["args"]["chat_id"] == 700
+    assert summary["args"]["message_thread_id"] == 30
+    path = f"/internal/telegram/staff/{summary['id']}"
+    assert client.post(path + "/begin", json={"lease": summary["lease"]}).json() == {"send": True}
+    receipt = {"lease": summary["lease"], "message_id": 91}
+    assert client.post(path + "/ack", json=receipt).json() == {"sent": True}
+    assert client.post(path + "/ack", json=receipt).json() == {"sent": True}
+    with store.connect() as db:
+        before_buttons = db.execute("SELECT max(id) AS id FROM outbox").fetchone()["id"]
+    buttons = {button["text"]: button["callback_data"] for row in summary["args"]["reply_markup"]["inline_keyboard"]
+               for button in row}
+
+    def press(seq, staff, thread, label="Взять диалог"):
+        callback = {
+            "id": f"staff-{seq}", "from": {"id": staff}, "data": buttons[label],
+            "message": {"message_id": 91, "chat": {"id": staff, "type": "private"},
+                        "message_thread_id": thread},
+        }
+        response = client.post("/internal/telegram/staff/updates",
+                               json={"update_id": seq, "callback_query": callback})
+        assert response.json() == {"stored": True}
+
+    press(301, 700, 30)
+    press(302, 700, 30)
+    press(303, 701, 31)
+    press(304, 700, 30, "Переписка")
+    with store.connect() as db:
+        case = db.execute("SELECT owner,mode,assignment_version FROM cases WHERE id=%s", (case_id,)).fetchone()
+        assert case == {"owner": 700, "mode": "human", "assignment_version": 2}
+        replies = db.execute("""
+            SELECT target,args->>'text' AS text FROM outbox WHERE bot='staff' AND case_id=%s
+                AND method='sendMessage' AND in_topic AND id>%s ORDER BY id
+        """, (case_id, before_buttons)).fetchall()
+        assert replies[:3] == [
+            {"target": 700, "text": "Вы ведёте этот диалог. Ответьте туристу в этой теме."},
+            {"target": 700, "text": "Вы уже ведёте этот диалог."},
+            {"target": 701, "text": "Назначение уже изменилось. Диалог ведёт Сотрудник 700."},
+        ]
+        assert len(replies) == 4
+        assert replies[3]["target"] == 700
+        assert "Турист · Есть места на этот выезд?" in replies[3]["text"]
+
+    reply = update(305, 700, "На этот выезд есть места.")
+    reply["message"]["message_thread_id"] = 30
+    assert client.post("/internal/telegram/staff/updates", json=reply).json() == {"stored": True}
+    delivered = []
+    while command := client.post("/internal/telegram/public/next").json():
+        assert command["args"]["chat_id"] == 101
+        path = f"/internal/telegram/public/{command['id']}"
+        assert client.post(path + "/begin", json={"lease": command["lease"]}).json() == {"send": True}
+        assert client.post(path + "/ack", json={"lease": command["lease"]}).json() == {"sent": True}
+        delivered.append(command["args"]["text"])
+    assert delivered.count("Сотрудник Виаполя получил ваше обращение.") == 1
+    assert delivered[-1] == "Сотрудник Виаполя · На этот выезд есть места."
