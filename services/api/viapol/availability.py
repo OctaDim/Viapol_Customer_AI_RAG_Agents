@@ -7,7 +7,7 @@ from .calendar import intervals
 
 
 def health_check(db, cfg, now=None):
-    from .routing import queue, deliver_summary
+    from .routing import queue, deliver_to_recipients
 
     calendar=cfg["work_calendar"]
     now=now or datetime.now(ZoneInfo(calendar["timezone"]))
@@ -55,10 +55,7 @@ def health_check(db, cfg, now=None):
            INSERT INTO transfers(id,case_id,requested,alert_at,due_at,revision)
              VALUES(%s,%s,%s,%s,%s,%s) RETURNING *
         """,(uuid4(),case["id"],previous["requested"],previous["alert_at"],previous["due_at"],previous["revision"])).fetchone()
-        recipients=db.execute("""SELECT chat FROM staff WHERE available AND checked=%s
-                              AND chat=ANY(%s::bigint[])""",(today,staff_ids)).fetchall()
-        for recipient in recipients:
-            deliver_summary(db,case,transfer,recipient["chat"])
+        deliver_to_recipients(db, case, transfer, cfg, today)
     return issued
 
 

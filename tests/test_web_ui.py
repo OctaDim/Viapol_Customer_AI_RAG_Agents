@@ -7,7 +7,7 @@ import subprocess
 import sys
 import time
 from contextlib import ExitStack
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 from uuid import uuid4
@@ -308,14 +308,16 @@ def send_text(page, label, button, text):
     page.get_by_role("button", name=button, exact=True).click()
 
 
-def test_linked_real_api_and_staff_bot_in_ru_and_en(browser, tmp_path):
+@pytest.fixture
+def dialogue_services(tmp_path):
     dsn = os.getenv("VIAPOL_TEST_DATABASE_URL")
     if not dsn:
         pytest.skip("Requires an isolated VIAPOL_TEST_DATABASE_URL")
     schema = "web_journey_" + uuid4().hex
-    staff_python = ROOT / "services/staff_bot/.venv/bin/python"
-    if not staff_python.is_file():
-        pytest.skip("Install the standalone staff_bot dependencies")
+    bot_pythons = {role: ROOT / "services" / f"{role}_bot" / ".venv/bin/python"
+                   for role in ("public", "staff")}
+    if not all(path.is_file() for path in bot_pythons.values()):
+        pytest.skip("Install both standalone bot packages")
     api_folder = shutil.copytree(
         ROOT / "services/api", tmp_path / "api",
         ignore=shutil.ignore_patterns(".venv", "__pycache__", "*.local.toml", "local", ".env"),
@@ -340,6 +342,8 @@ widget_url = "{widget_url}/"
 origins = ["{widget_url}", "{pwa_url}"]
 [staff]
 telegram_ids = [700]
+[team]
+administrator_telegram_ids = [800]
 [work_calendar.exceptions."{office_date}"]
 hours = ["00:00-23:59"]
 [source]
@@ -362,87 +366,148 @@ web_poll_seconds = 1
         api_python = ROOT / "services/api/.venv/bin/python"
         python = str(api_python) if api_python.is_file() else sys.executable
         env = dict(clean, VIAPOL_DATABASE_URL=dsn, PGOPTIONS=f"-c search_path={schema}",
-                   VIAPOL_AIRFLOW_SERVICE_TOKEN="airflow-fixture", VIAPOL_STAFF_SERVICE_TOKEN="staff-fixture")
+                   VIAPOL_AIRFLOW_SERVICE_TOKEN="airflow-fixture", VIAPOL_STAFF_SERVICE_TOKEN="staff-fixture",
+                   VIAPOL_PUBLIC_SERVICE_TOKEN="public-fixture")
         start_process(stack, [python, "-m", "uvicorn", "viapol.app:app", "--port", str(api_port), "--no-access-log"],
                       api_folder, env)
         wait_ready(api_url + "/health")
-        start_process(stack, [str(staff_python), "main.py"], ROOT / "services/staff_bot", dict(
-            clean, VIAPOL_API_URL=api_url, VIAPOL_STAFF_SERVICE_TOKEN="staff-fixture",
-            VIAPOL_STAFF_BOT_TOKEN=TOKENS["staff"]))
-        with httpx.Client(timeout=10, trust_env=False) as client:
-            client.post(api_url + "/internal/jobs/health-check", headers={
-                "Authorization": "Bearer airflow-fixture", "Idempotency-Key": "web-journey-shift"
-            }).raise_for_status()
-        check = provider.wait_for("staff", 700, lambda m: "reply_markup" in m)[0]
-        provider.push("staff", 700, callback=check["reply_markup"]["inline_keyboard"][0][0]["callback_data"])
-        provider.wait_for("staff", 700, lambda m: "принимаете" in m["text"])
+        for role, interpreter in bot_pythons.items():
+            bot_env = dict(clean, VIAPOL_API_URL=api_url)
+            bot_env[f"VIAPOL_{role.upper()}_SERVICE_TOKEN"] = f"{role}-fixture"
+            bot_env[f"VIAPOL_{role.upper()}_BOT_TOKEN"] = TOKENS[role]
+            start_process(stack, [str(interpreter), "main.py"], ROOT / "services" / f"{role}_bot", bot_env)
+        yield provider, api_url, servers
 
-        with browser.new_context(viewport={"width": 768, "height": 800}, service_workers="block") as context:
-            context.route(re.compile(r"^https?://(?!127\.0\.0\.1(?=[:/]))"), lambda route: route.abort())
-            widget = context.new_page()
-            widget.goto(widget_url)
-            widget.get_by_role("button", name="Подобрать поездку").click()
-            chat = widget.frame_locator("iframe")
-            chat.locator('body[data-ready]').wait_for()
-            send_text(chat, "Ваше сообщение", "Отправить", f"Несвиж, нас 4 {provider.day}")
-            chat.get_by_role("button", name="Хочу поехать").first.wait_for()
+def check_in_employee(provider, api_url):
+    with httpx.Client(timeout=10, trust_env=False) as client:
+        client.post(api_url + "/internal/jobs/health-check", headers={
+            "Authorization": "Bearer airflow-fixture", "Idempotency-Key": "web-journey-shift"
+        }).raise_for_status()
+    check = provider.wait_for("staff", 700, lambda m: "Проверка связи" in m["text"])[0]
+    provider.push("staff", 700, callback=check["reply_markup"]["inline_keyboard"][0][0]["callback_data"])
+    provider.wait_for("staff", 700, lambda m: "принимаете" in m["text"])
 
-            en = context.new_page()
-            en.goto(pwa_url)
-            en.get_by_label("Язык").select_option("en")
-            send_text(en, "Your message", "Send", f"Mir, 2 adults {provider.day}")
-            en.get_by_role("button", name="I want to go").first.wait_for()
-            en.get_by_role("textbox", name="Your message").fill("My draft for Mir")
 
-            chat.get_by_role("button", name="Продолжить в…").click()
-            chat.locator("#target").select_option("pwa")
-            chat.get_by_role("button", name="Создать ссылку").click()
-            with widget.expect_popup() as popup:
-                chat.get_by_role("link", name="Открыть ссылку").click()
-            linked = popup.value
-            linked.locator("#claim-details").wait_for()
-            assert linked.get_by_text(f"Несвиж, нас 4 {provider.day}", exact=False).count() == 0
-            code = linked.locator("#claim-code").text_content()
-            chat.get_by_label("Код из нового интерфейса").fill(code)
-            chat.get_by_role("button", name="Подтвердить", exact=True).click()
-            linked.get_by_text(f"Несвиж, нас 4 {provider.day}", exact=False).wait_for(timeout=8000)
-            assert linked.get_by_role("textbox", name="Your message").input_value() == ""
+def test_linked_real_api_and_staff_bot_in_ru_and_en(browser, dialogue_services):
+    provider, api_url, servers = dialogue_services
+    widget_url, pwa_url = servers["widget"], servers["pwa"]
+    check_in_employee(provider, api_url)
+    with browser.new_context(viewport={"width": 768, "height": 800}, service_workers="block") as context:
+        context.route(re.compile(r"^https?://(?!127\.0\.0\.1(?=[:/]))"), lambda route: route.abort())
+        widget = context.new_page()
+        widget.goto(widget_url)
+        widget.get_by_role("button", name="Подобрать поездку").click()
+        chat = widget.frame_locator("iframe")
+        chat.locator('body[data-ready]').wait_for()
+        send_text(chat, "Ваше сообщение", "Отправить", f"Несвиж, нас 4 {provider.day}")
+        chat.get_by_role("button", name="Хочу поехать").first.wait_for()
 
-            en.bring_to_front()
-            en.get_by_role("button", name="I want to go").first.click()
-            en.get_by_text("I’m passing", exact=False).wait_for()
-            assert en.get_by_role("textbox", name="Your message").input_value() == "My draft for Mir"
-            en.close()
-            widget.bring_to_front()
-            chat.get_by_role("button", name="Продолжить в…").click()
-            chat.get_by_role("button", name="Хочу поехать").first.click()
-            chat.get_by_text("Передаю выбранный выезд", exact=False).wait_for()
-            ru_summary = provider.wait_for("staff", 700, lambda m: m["text"].startswith("Просьба:"))[0]
-            en_summary = provider.wait_for("staff", 700, lambda m: m["text"].startswith("Request:"))[0]
-            assert ru_summary["message_thread_id"] != en_summary["message_thread_id"]
-            chat.get_by_role("button", name="Свернуть").click()
-            linked.bring_to_front()
-            provider.push("staff", 700, "Место сбора у гостиницы.", topic=ru_summary["message_thread_id"])
-            provider.push("staff", 700, "Meet at the station.", topic=en_summary["message_thread_id"])
-            linked.get_by_role("button", name="New reply from staff in conversation #", exact=False).wait_for()
-            linked.get_by_text("Место сбора у гостиницы.", exact=False).scroll_into_view_if_needed()
-            initial_receipt = provider.wait_for("staff", 700, lambda message:
-                message.get("message_thread_id") == ru_summary["message_thread_id"]
-                and message["text"] == "Показано в PWA")
-            assert len(initial_receipt) == 1
-            widget.bring_to_front()
-            widget.get_by_role("button", name="Подобрать поездку").click()
-            chat.get_by_text("Место сбора у гостиницы.", exact=False).scroll_into_view_if_needed()
-            with provider.changed:
-                assert provider.changed.wait_for(lambda: any(
-                    bot == "staff" and method == "editMessageText"
-                    and message.get("message_thread_id") == ru_summary["message_thread_id"]
-                    and message.get("text") == "Показано в виджете и PWA"
-                    for bot, method, message in provider.sent
-                ), timeout=12)
-            assert linked.get_by_text("Meet at the station.", exact=False).count() == 0
-            linked.bring_to_front()
-            linked.get_by_role("button", name="New reply from staff in conversation #", exact=False).click()
-            linked.get_by_text("Meet at the station.", exact=False).wait_for()
-            assert linked.get_by_text("Место сбора у гостиницы.", exact=False).count() == 0
-            assert linked.get_by_role("textbox", name="Your message").input_value() == "My draft for Mir"
+        en = context.new_page()
+        en.goto(pwa_url)
+        en.get_by_label("Язык").select_option("en")
+        send_text(en, "Your message", "Send", f"Mir, 2 adults {provider.day}")
+        en.get_by_role("button", name="I want to go").first.wait_for()
+        en.get_by_role("textbox", name="Your message").fill("My draft for Mir")
+
+        chat.get_by_role("button", name="Продолжить в…").click()
+        chat.locator("#target").select_option("pwa")
+        chat.get_by_role("button", name="Создать ссылку").click()
+        with widget.expect_popup() as popup:
+            chat.get_by_role("link", name="Открыть ссылку").click()
+        linked = popup.value
+        linked.locator("#claim-details").wait_for()
+        assert linked.get_by_text(f"Несвиж, нас 4 {provider.day}", exact=False).count() == 0
+        code = linked.locator("#claim-code").text_content()
+        chat.get_by_label("Код из нового интерфейса").fill(code)
+        chat.get_by_role("button", name="Подтвердить", exact=True).click()
+        linked.get_by_text(f"Несвиж, нас 4 {provider.day}", exact=False).wait_for(timeout=8000)
+        assert linked.get_by_role("textbox", name="Your message").input_value() == ""
+
+        en.bring_to_front()
+        en.get_by_role("button", name="I want to go").first.click()
+        en.get_by_text("I’m passing", exact=False).wait_for()
+        assert en.get_by_role("textbox", name="Your message").input_value() == "My draft for Mir"
+        en.close()
+        widget.bring_to_front()
+        chat.get_by_role("button", name="Продолжить в…").click()
+        chat.get_by_role("button", name="Хочу поехать").first.click()
+        chat.get_by_text("Передаю выбранный выезд", exact=False).wait_for()
+        ru_summary = provider.wait_for("staff", 700, lambda m: m["text"].startswith("Просьба:"))[0]
+        en_summary = provider.wait_for("staff", 700, lambda m: m["text"].startswith("Request:"))[0]
+        assert ru_summary["message_thread_id"] != en_summary["message_thread_id"]
+        chat.get_by_role("button", name="Свернуть").click()
+        linked.bring_to_front()
+        provider.push("staff", 700, "Место сбора у гостиницы.", topic=ru_summary["message_thread_id"])
+        provider.push("staff", 700, "Meet at the station.", topic=en_summary["message_thread_id"])
+        linked.get_by_role("button", name="New reply from staff in conversation #", exact=False).wait_for()
+        linked.get_by_text("Место сбора у гостиницы.", exact=False).scroll_into_view_if_needed()
+        initial_receipt = provider.wait_for("staff", 700, lambda message:
+            message.get("message_thread_id") == ru_summary["message_thread_id"]
+            and message["text"] == "Показано в PWA")
+        assert len(initial_receipt) == 1
+        widget.bring_to_front()
+        widget.get_by_role("button", name="Подобрать поездку").click()
+        chat.get_by_text("Место сбора у гостиницы.", exact=False).scroll_into_view_if_needed()
+        with provider.changed:
+            assert provider.changed.wait_for(lambda: any(
+                bot == "staff" and method == "editMessageText"
+                and message.get("message_thread_id") == ru_summary["message_thread_id"]
+                and message.get("text") == "Показано в виджете и PWA"
+                for bot, method, message in provider.sent
+            ), timeout=12)
+        assert linked.get_by_text("Meet at the station.", exact=False).count() == 0
+        linked.bring_to_front()
+        linked.get_by_role("button", name="New reply from staff in conversation #", exact=False).click()
+        linked.get_by_text("Meet at the station.", exact=False).wait_for()
+        assert linked.get_by_text("Место сбора у гостиницы.", exact=False).count() == 0
+        assert linked.get_by_role("textbox", name="Your message").input_value() == "My draft for Mir"
+
+
+def test_telegram_departure_handoff_reaches_staff_and_both_linked_web_chats(browser, dialogue_services):
+    provider, api_url, servers = dialogue_services
+    provider.day = (datetime.now(ZoneInfo("Europe/Minsk")).date() + timedelta(days=1)).isoformat()
+    request = "Хочу на завтра на экскурсию 2 человека"
+    provider.push("public", 101, request)
+    card = provider.wait_for("public", 101, lambda m: provider.day in m["text"] and "reply_markup" in m)[0]
+    provider.push("public", 101, callback=card["reply_markup"]["inline_keyboard"][0][0]["callback_data"])
+
+    admin_summary = provider.wait_for("staff", 800, lambda m: m["text"].startswith("Просьба:"))[0]
+    assert provider.day in admin_summary["text"] and "Участники: 2" in admin_summary["text"]
+    assert "Ориентир ответа" in admin_summary["text"]
+    assert not any(role == "staff" and args.get("chat_id") == 700 for role, _, args in provider.sent)
+    acknowledgement = "Сотрудник Виаполя получил ваше обращение."
+    provider.wait_for("public", 101, lambda m: m["text"] == acknowledgement)
+
+    with browser.new_context(viewport={"width": 768, "height": 800}, service_workers="block") as context:
+        context.route(re.compile(r"^https?://(?!127\.0\.0\.1(?=[:/]))"), lambda route: route.abort())
+        chats = []
+        for role in ("pwa", "widget"):
+            provider.push("public", 101, f"/continue {role}")
+            link = provider.wait_for("public", 101, lambda m: m["text"].startswith(servers[role]))[0]["text"]
+            page = context.new_page()
+            assert page.goto(link).ok
+            chat = page.frame_locator("iframe") if role == "widget" else page
+            chat.locator("#claim-details").wait_for()
+            history_entry = chat.locator("#history article.tourist").filter(has_text=request)
+            assert history_entry.count() == 0
+            code = chat.locator("#claim-code").text_content()
+            provider.push("public", 101, f"/confirm {code}")
+            history_entry.wait_for()
+            chat.locator("#history article.system").filter(has_text=acknowledgement).wait_for()
+            chats.append(chat)
+
+        check_in_employee(provider, api_url)
+        summary = provider.wait_for("staff", 700, lambda m: m["text"].startswith("Просьба:"))[0]
+        assert provider.day in summary["text"] and "Участники: 2" in summary["text"]
+        assert summary["text"].splitlines()[-1] == admin_summary["text"].splitlines()[-1]
+        answer = "Место сбора у касс."
+        provider.push("staff", 700, answer, topic=summary["message_thread_id"])
+        provider.wait_for("public", 101, lambda m: answer in m["text"])
+        for chat in chats:
+            chat.get_by_text(answer, exact=False).wait_for()
+
+        followup = "Подойдём за десять минут."
+        send_text(chats[-1], "Ваше сообщение", "Отправить", followup)
+        forwarded = provider.wait_for("staff", 700, lambda m: m["text"] == followup)
+        assert [m["message_thread_id"] for m in forwarded] == [summary["message_thread_id"]]
+        assert len(provider.wait_for("public", 101, lambda m: m["text"] == acknowledgement)) == 1

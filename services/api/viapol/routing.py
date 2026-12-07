@@ -104,7 +104,7 @@ def ensure_topic(db,c,chat):
         queue(db,'staff',chat,'createForumTopic',{'name':name[:128]},c['id'])
 
 
-def deliver_summary(db,c,transfer,chat):
+def deliver_summary(db,c,transfer,chat,*,admin_summary=False):
     new=db.execute('INSERT INTO transfer_recipients VALUES(%s,%s) ON CONFLICT DO NOTHING RETURNING chat',(transfer['id'],chat)).fetchone()
     if not new:return
     ensure_topic(db,c,chat)
@@ -112,13 +112,27 @@ def deliver_summary(db,c,transfer,chat):
     text = summary(c,c['state'],transfer['requested'])
     due = transfer['due_at']
     urgent = due is not None and due <= datetime.now(due.tzinfo)
-    if urgent:
-        label = 'Urgent · original deadline' if c['lang']=='en' else 'Срочно · срок ответа'
+    if due is not None:
+        if urgent:
+            label = 'Urgent · original deadline' if c['lang']=='en' else 'Срочно · срок ответа'
+        else:
+            label = 'Expected reply by' if c['lang']=='en' else 'Ориентир ответа'
         zone = ZoneInfo(config(db)['work_calendar']['timezone'])
         text += '\n' + label + ' · ' + due.astimezone(zone).strftime('%d.%m.%Y %H:%M %Z')
-    staff_text(db,chat,c['id'],text,buttons,transfer=transfer['id'])
+    staff_text(db,chat,c['id'],text,buttons,transfer=transfer['id'],admin_summary=admin_summary)
     db.execute("INSERT INTO tasks(case_id,staff_id,kind,urgent) VALUES(%s,%s,'reply',%s) ON CONFLICT DO NOTHING",
                (c['id'],chat,urgent))
+
+
+def deliver_to_recipients(db, case, transfer, cfg, day):
+    ready = {record['chat'] for record in db.execute("""
+        SELECT chat FROM staff WHERE available AND checked=%s AND chat=ANY(%s::bigint[])
+    """, (day, cfg['staff']['telegram_ids']))}
+    administrators = set(administrator_chats(db, cfg))
+    recipients = ready | administrators
+    for chat in sorted(recipients):
+        deliver_summary(db, case, transfer, chat, admin_summary=chat not in ready)
+    return bool(recipients)
 
 
 def handoff(db,c,p,request,cfg,*,reopening=None):
@@ -137,7 +151,12 @@ def handoff(db,c,p,request,cfg,*,reopening=None):
         due = reopening['due_at'] + extra if reopening['due_at'] else None
         remaining = None
     transfer=db.execute("INSERT INTO transfers(id,case_id,requested,alert_at,due_at,revision) VALUES(%s,%s,%s,%s,%s,(SELECT revision FROM settings)) RETURNING *",(uuid.uuid4(),c['id'],request,alert,due)).fetchone()
-    if due and due > today:
+    has_recipient = deliver_to_recipients(db, c, transfer, cfg, today.date())
+    if not has_recipient and not cfg['staff']['telegram_ids']:
+        body = ('Your request has been saved. Staff delivery is currently unavailable.' if c['lang']=='en'
+                else 'Обращение сохранено. Сейчас передать его сотруднику не удаётся.')
+        public(db,c,'system',body)
+    elif due and due > today:
         due=due.astimezone(today.tzinfo)
         label=due.strftime('%d.%m.%Y %H:%M %Z')
         body=('A member of staff will contact you. Expected by ' if c['lang']=='en' else 'Сотрудник свяжется с вами в ближайшее время. Ориентир ответа — до ')+label+'.'
@@ -148,8 +167,6 @@ def handoff(db,c,p,request,cfg,*,reopening=None):
         body = ('I’m sending your clarification to staff. The original response window has passed.' if c['lang']=='en'
                 else 'Передаю уточнение сотруднику. Первоначальный срок ответа уже прошёл.')
         public(db,c,'system',body)
-    chats=db.execute('SELECT chat FROM staff WHERE available AND checked=%s AND chat=ANY(%s::bigint[])',(today.date(),cfg['staff']['telegram_ids'])).fetchall()
-    for staff in chats:deliver_summary(db,c,transfer,staff['chat'])
 
 
 def tourist(db,c,text,cfg):
@@ -231,9 +248,13 @@ def publish_turn(db,c,text,cfg,turn):
             text_for_staff = label + (('Departure selected' if en else 'Выбран выезд')
                                       if text.startswith('pick:') else text)
             revised = text_for_staff + '\n' + summary(c, p, request)
+            staff_ids = set(cfg['staff']['telegram_ids'])
+            permitted = staff_ids | set(administrator_chats(db, cfg))
             for recipient in db.execute('SELECT chat FROM transfer_recipients WHERE transfer=%s',
                                         (transfer['id'],)):
-                staff_text(db, recipient['chat'], c['id'], revised)
+                chat = recipient['chat']
+                if chat in permitted:
+                    staff_text(db, chat, c['id'], revised, admin_summary=chat not in staff_ids)
     elif turn.get('handoff'):
         from .knowledge import reopened_question
         reopening = reopened_question(db,c,p,text)

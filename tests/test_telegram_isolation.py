@@ -96,6 +96,18 @@ def test_slow_search_does_not_delay_second_case(client):
         assert first.result().status_code == 200
 
 
+def test_handoff_without_configured_recipients_is_saved_without_a_deadline_promise(client):
+    response = client.post('/internal/telegram/public/updates', json=update(1, 101, '/staff'))
+    assert response.is_success
+    with store.connect() as db:
+        assert db.execute('SELECT mode FROM cases').fetchone()['mode'] == 'waiting'
+        assert db.execute('SELECT count(*) AS count FROM transfers').fetchone()['count'] == 1
+        bodies = [row['body'] for row in db.execute("SELECT body FROM messages WHERE author='system'")]
+        assert any('Обращение сохранено' in body and 'передать' in body for body in bodies)
+        assert all('Ориентир ответа' not in body for body in bodies)
+        assert not db.execute("SELECT 1 FROM outbox WHERE bot='staff'").fetchone()
+
+
 def test_one_leased_topic_does_not_block_other_topic(client):
     with store.connect() as db:
         for chat in [101, 102]:
@@ -371,11 +383,13 @@ def test_change_after_handoff_keeps_deadline_and_topic(client):
 
     with store.connect() as db:
         cfg = store.config(db)
+        cfg['staff']['telegram_ids'] = [777]
+        db.execute('UPDATE settings SET value=%s', (Jsonb(cfg),))
+        store.sync_staff(db, cfg)
         store.channel_case(db, "telegram", "111", "ru")
         case = db.execute("UPDATE cases SET mode='waiting', state=%s RETURNING *",
                           (Jsonb({"people": 4}),)).fetchone()
         transfer = uuid4()
-        db.execute("INSERT INTO staff(chat) VALUES (777)")
         db.execute("INSERT INTO topics(staff_id,case_id,thread) VALUES (777,%s,55)", (case["id"],))
         db.execute("INSERT INTO transfers(id,case_id,requested,alert_at,due_at,revision) "
                    "VALUES (%s,%s,'Хочу Несвиж',now(),now()+interval '1 hour',1)",
