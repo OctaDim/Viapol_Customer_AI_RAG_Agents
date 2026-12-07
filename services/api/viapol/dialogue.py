@@ -424,12 +424,21 @@ def reference_order(cards, reference, limit):
 
 
 def build_graph(db):
+    def conflict_actions(profile, requested, existing):
+        candidates = [requested, existing]
+        comparison = [[*_identity(item), item["price"]] for item in candidates]
+        groups = profile.get("party_sizes") or [profile["people"]]
+        return [
+            {"text": questions.card_name(item), "action": "keep:" + hashlib.sha256(
+                json.dumps([comparison, groups, index], ensure_ascii=False).encode()
+            ).hexdigest()[:32]}
+            for index, item in enumerate(candidates)
+        ]
+
     def conflict_reply(t, p, card, existing):
         p["departure_conflict"] = {"requested": card, "existing": existing}
-        names = [questions.card_name(item) for item in (card, existing)]
-        actions = [{"text": name, "action": "keep:" + _option(item)["key"]}
-                   for name, item in zip(names, (card, existing))]
-        return {"profile": p, "actions": actions, "reply": " / ".join(names) + "\n" +
+        actions = conflict_actions(p, card, existing)
+        return {"profile": p, "actions": actions, "reply": " / ".join(action["text"] for action in actions) + "\n" +
                 tr(t, "Какую поездку оставить на спорную дату?", "Which trip would you like to keep on that date?")}
 
     def search(t):
@@ -560,8 +569,9 @@ def build_graph(db):
         requested, existing = pending["requested"], pending["existing"]
         text = t["text"].strip().casefold()
         if text.startswith("keep:"):
-            selected = next((card for card in (requested, existing)
-                             if _option(card)["key"] == text.removeprefix("keep:")), None)
+            actions = conflict_actions(p, requested, existing)
+            selected = next((card for card, action in zip((requested, existing), actions)
+                             if action["action"] == text), None)
         else:
             selected = questions.selected_card(text, [requested, existing])
         if selected == requested:

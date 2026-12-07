@@ -232,6 +232,23 @@ def test_shared_selection_preserves_both_choices_until_date_conflict_resolved(mo
         assert not resolved.get("handoff")
 
 
+def test_conflict_confirmation_from_an_old_card_has_no_effect_on_a_new_conflict(monkeypatch):
+    original = row(START) | {"title": "Несвиж"}
+    requested = original | {"date": NEXT}
+    mir = row(NEXT) | {"title": "Мир", "route": "Мир", "key": "47"}
+    sula = row(NEXT) | {"title": "Сула", "route": "Сула", "key": "48"}
+    profile = {"people": 2, "combine": True}
+    catalog = [original, requested, mir, sula]
+    old = graph_turn(monkeypatch, catalog, profile | {"chosen": mir, "selected_departures": [original, mir]},
+                     f"Перенести Несвиж на {NEXT}")
+    current = graph_turn(monkeypatch, catalog, profile | {"chosen": sula, "selected_departures": [original, sula]},
+                         f"Перенести Несвиж на {NEXT}")
+    stale = graph_turn(monkeypatch, catalog, current["profile"], old["actions"][0]["action"])
+    assert stale["profile"]["selected_departures"] == [original, sula]
+    assert stale["actions"] == current["actions"]
+    assert not stale.get("handoff")
+
+
 def test_moving_a_booking_asks_for_a_date_and_offers_nearest_available(monkeypatch):
     original = row('2031-01-01')
     profile = {'people':4,'route':'Несвиж','start':original['date'],'chosen':original,'manual':True}
