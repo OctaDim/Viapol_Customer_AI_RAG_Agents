@@ -267,7 +267,9 @@ name = "controller"
                 "Authorization": "Bearer test-airflow", "Idempotency-Key": "first-shift"
             }).raise_for_status()
         checkin = state.wait_for("staff", 700, lambda msg: "reply_markup" in msg)[0]
-        callback = checkin["reply_markup"]["inline_keyboard"][0][0]["callback_data"]
+        checkin_button = checkin["reply_markup"]["inline_keyboard"][0][0]
+        assert checkin_button["text"] == "Я на работе"
+        callback = checkin_button["callback_data"]
         state.push("staff", 700, callback=callback)
         state.wait_for("staff", 700, lambda msg: "принимаете" in msg["text"])
         for chat, question in [(101,"Подберите поездку"), (102,"Help me choose a tour")]:
@@ -276,12 +278,16 @@ name = "controller"
         for chat, request in [(101,"Несвиж, нас 4"), (102,"Mir, 2 adults")]:
             state.push("public", chat, request+" "+state.day)
         topics = {}
+        summaries = {}
         for chat, route in [(101, "Несвиж"), (102, "Мир")]:
             cards = state.wait_for("public", chat, lambda msg: "reply_markup" in msg and route in msg["text"], 3)
-            state.push("public", chat, callback=cards[0]["reply_markup"]["inline_keyboard"][0][0]["callback_data"])
+            pick = cards[0]["reply_markup"]["inline_keyboard"][0][0]
+            assert pick["text"] == ("Хочу поехать" if chat == 101 else "I want to go")
+            state.push("public", chat, callback=pick["callback_data"])
             summary = state.wait_for("staff", 700, lambda msg: route in msg["text"] and
                     msg["text"].startswith(("Просьба", "Request")))[0]
             topics[chat] = summary["message_thread_id"]
+            summaries[chat] = summary
         assert topics[101] != topics[102]
         staff_stop()
         api_stop()
@@ -293,6 +299,18 @@ name = "controller"
         folders["public_bot"] = folders["public_bot"].rename(tmp_path / "relocated-public")
         launch_bot("public")
         launch_bot("staff")
+        for chat, request in [(101, "Несвиж, нас 4"), (102, "Mir, 2 adults")]:
+            topic = topics[chat]
+            buttons = {button["text"]: button["callback_data"]
+                       for row in summaries[chat]["reply_markup"]["inline_keyboard"] for button in row}
+            state.push("staff", 700, callback=buttons["Взять диалог"], topic=topic)
+            state.wait_for("staff", 700, lambda msg: msg.get("message_thread_id") == topic
+                           and msg["text"].startswith("Вы ведёте этот диалог."))
+            state.push("staff", 700, callback=buttons["Переписка"], topic=topic)
+            history = state.wait_for("staff", 700, lambda msg: msg.get("message_thread_id") == topic
+                                     and f" · {request} {state.day}" in msg["text"])[0]["text"]
+            other_request = "Mir, 2 adults" if chat == 101 else "Несвиж, нас 4"
+            assert other_request not in history
         for chat, answer in [(101,"Сколько лет ребёнку?"), (102,"Meeting point?")]:
             state.push("staff", 700, answer, topic=topics[chat])
         for chat, answer in [(102,"Meeting point?"), (101,"Сколько лет ребёнку?")]:
