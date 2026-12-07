@@ -7,15 +7,15 @@ if [ -f .env ]; then
     set +a
 fi
 mode=${1:-serve}
+case "$mode" in
+    init|check|check-airflow|refresh-catalog) set -- -m viapol.cli "$mode" ;;
+    recovery) shift; set -- -m viapol.cli recovery "$@" ;;
+    serve) set -- -m uvicorn viapol.app:app --host "${VIAPOL_API_BIND:-127.0.0.1}" --port "${VIAPOL_API_PORT:-8100}" ;;
+    *) echo "Usage: ./run [init|check|check-airflow|refresh-catalog|recovery]" >&2; exit 2 ;;
+esac
 if [ -n "${VIAPOL_BUNDLED_PYTHON:-}" ]; then
-    set -- "$VIAPOL_BUNDLED_PYTHON"
+    exec "$VIAPOL_BUNDLED_PYTHON" "$@"
 else
     uv sync --locked --project backup
-    set -- uv run --locked --extra nlp python
+    exec uv run --locked --extra nlp python "$@"
 fi
-
-case "$mode" in
-    init|check|check-airflow|refresh-catalog) exec "$@" -m viapol.cli "$mode" ;;
-    serve) exec "$@" -m uvicorn viapol.app:app --host "${VIAPOL_API_BIND:-127.0.0.1}" --port "${VIAPOL_API_PORT:-8100}" ;;
-    *) echo "Usage: ./run [init|check|check-airflow|refresh-catalog]" >&2; exit 2 ;;
-esac

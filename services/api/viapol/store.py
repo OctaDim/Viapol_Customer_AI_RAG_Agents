@@ -30,11 +30,15 @@ def local_defaults(*, include_local=True):
     return data
 
 
-def setup():
+def setup(*, recovering=False):
     from .migrate import upgrade
+    from .recovery import holding
     from .staff_access import register_bound_staff
-    upgrade()
     with connect() as db:
+        db.execute("SELECT pg_advisory_xact_lock(58291343)")
+        if not recovering and holding(db):
+            raise RuntimeError("Восстановленная БД закрыта до сверки. Выполните ./run recovery status.")
+        upgrade()
         db.execute("SELECT pg_advisory_xact_lock(58291340)")
         row = db.execute("SELECT value FROM settings").fetchone()
         if row is None:

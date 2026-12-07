@@ -103,6 +103,7 @@ def create(s3, cfg, operation):
     if previous is not None:
         return {"archive_id": ident, "created": False}
     source = os.environ[DATABASE_ENV]
+    snapshot_at = datetime.now(UTC).isoformat()
     with psycopg.connect(source) as db:
         pg_version, revision_table = db.execute(
             "SELECT current_setting('server_version'), to_regclass('alembic_version')"
@@ -115,7 +116,8 @@ def create(s3, cfg, operation):
     with tempfile.TemporaryDirectory() as work:
         path = Path(work, "archive.enc")
         with path.open("wb") as encrypted:
-            with subprocess.Popen(["pg_dump", "--format=custom", "--no-password"],
+            with subprocess.Popen(["pg_dump", "--format=custom", "--no-password",
+                                   "--exclude-schema=viapol_restore_state"],
                                   stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=database_env(source)) as proc:
                 try:
                     for block in iter(lambda: proc.stdout.read(BLOCK), b""):
@@ -135,7 +137,8 @@ def create(s3, cfg, operation):
         raise ValueError("Object verification failed")
     manifest = dict(version=1, owner=OWNER, installation=cfg["installation"], archive_id=ident,
                     object_key=object_key, sha256=checksum, size=size, nonce=nonce.hex(), tag=cipher.tag.hex(),
-                    created_at=datetime.now(UTC).isoformat(), postgres_version=pg_version, schema_revisions=revisions)
+                    created_at=datetime.now(UTC).isoformat(), snapshot_at=snapshot_at,
+                    postgres_version=pg_version, schema_revisions=revisions)
     try:
         s3.put_object(Bucket=bucket, Key=manifest_key(ident), ContentType="application/json",
                       Body=json.dumps(manifest).encode(), IfNoneMatch="*")
@@ -150,7 +153,7 @@ def create(s3, cfg, operation):
     return {"archive_id": ident, "created": True}
 
 
-def restore(s3, cfg, ident, target_env):
+def restore(s3, cfg, ident, target_env, *, planned=False):
     record = read_manifest(s3, cfg["bucket"], ident)
     if not record or (record["version"], record["owner"], record["installation"], record["archive_id"]) != (
         1, OWNER, cfg["installation"], ident
@@ -176,17 +179,40 @@ def restore(s3, cfg, ident, target_env):
         if size != record["size"] or not hmac.compare_digest(checksum.hexdigest(), record["sha256"]):
             raise ValueError("Invalid backup checksum")
         env = database_env(target)
-        with psycopg.connect(target) as db:
-            if db.execute("""SELECT EXISTS (SELECT 1 FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
-              WHERE n.nspname NOT LIKE 'pg_%' AND n.nspname!='information_schema' AND c.relkind IN ('r','p','v','m','S','f'))""").fetchone()[0]:
-                raise ValueError("Restore target must be an empty database")
         # --dbname enables direct database restore. Never use --clean.
         dbname = env.get("PGDATABASE")
         if not dbname:
             raise ValueError("An explicit restore database name is required")
-        subprocess.run(["pg_restore", "--dbname", dbname, "--single-transaction", "--exit-on-error",
-                        "--no-acl", "--no-owner", "--no-password", str(path)],
-                       env=env, stderr=subprocess.DEVNULL, check=True)
+        with psycopg.connect(target, autocommit=True) as db:
+            db.execute("SELECT pg_advisory_lock(58291343)")
+            with db.transaction():
+                if db.execute("""
+                    SELECT EXISTS (SELECT 1 FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace
+                      WHERE n.nspname NOT LIKE 'pg_%' AND n.nspname NOT IN ('information_schema','viapol_restore_state')
+                        AND c.relkind IN ('r','p','v','m','S','f'))
+                """).fetchone()[0]:
+                    raise ValueError("Restore target must be an empty database")
+                db.execute("""
+                    CREATE SCHEMA IF NOT EXISTS viapol_restore_state;
+                    CREATE TABLE IF NOT EXISTS viapol_restore_state.review (
+                        id boolean PRIMARY KEY DEFAULT true CHECK (id),
+                        archive text NOT NULL,
+                        snapshot_at timestamptz NOT NULL,
+                        planned boolean NOT NULL,
+                        dump_restored boolean NOT NULL DEFAULT false,
+                        prepared_at timestamptz,
+                        released_at timestamptz
+                    )
+                """)
+                db.execute("""
+                    INSERT INTO viapol_restore_state.review(archive,snapshot_at,planned) VALUES(%s,%s,%s)
+                    ON CONFLICT(id) DO UPDATE SET archive=excluded.archive,snapshot_at=excluded.snapshot_at,
+                        planned=excluded.planned,dump_restored=false,prepared_at=NULL,released_at=NULL
+                """, (ident, record.get("snapshot_at", record["created_at"]), planned))
+            subprocess.run(["pg_restore", "--dbname", dbname, "--single-transaction", "--exit-on-error",
+                            "--no-acl", "--no-owner", "--no-password", str(path)],
+                           env=env, stderr=subprocess.DEVNULL, check=True)
+            db.execute("UPDATE viapol_restore_state.review SET dump_restored=true WHERE id")
     return ident
 
 
@@ -218,6 +244,7 @@ def main():
     recovery = actions.add_parser("restore")
     recovery.add_argument("--archive-id", required=True)
     recovery.add_argument("--target-env", required=True)
+    recovery.add_argument("--planned", action="store_true")
     actions.add_parser("prune")
     args = parser.parse_args()
     try:
@@ -226,7 +253,8 @@ def main():
         if args.action == "create":
             result = create(client, cfg, args.operation)
         elif args.action == "restore":
-            result = {"restored": restore(client, cfg, args.archive_id, args.target_env)}
+            result = {"restored": restore(client, cfg, args.archive_id, args.target_env, planned=args.planned),
+                      "requires_review": True}
         else:
             result = {"removed": prune(client, cfg)}
         print(json.dumps(result))

@@ -89,7 +89,13 @@ def test_two_databases_restore_from_private_minio(tmp_path):
             restore = [*cli, "restore", "--archive-id", first["archive_id"], "--target-env", "EMPTY_DB"]
             wrong_key = base64.b64encode(os.urandom(32)).decode()
             assert call(restore, **owner, **{prefix+"_BACKUP_ENCRYPTION_KEY": wrong_key}).returncode != 0
-            run(restore, **owner)
+            result = json.loads(run(restore, **owner))
+            assert result["restored"] == first["archive_id"]
+            if prefix == "VIAPOL":
+                assert result["requires_review"]
+                assert run([*sql[:-1], "-d", "recovered", "-At", "-c",
+                            "SELECT dump_restored AND released_at IS NULL FROM viapol_restore_state.review"],
+                           **opts) == "t"
             assert run(["psql","-XAt","-d","recovered","-c","SELECT v FROM sample"], **opts) == value
             assert call(restore, **owner).returncode != 0
             assert json.loads(run([*cli, "prune"], **owner)) == {"removed": 0}

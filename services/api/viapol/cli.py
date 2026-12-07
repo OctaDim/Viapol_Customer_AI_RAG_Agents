@@ -132,6 +132,19 @@ def main(argv=None):
     commands.add_parser("check")
     commands.add_parser("check-airflow")
     commands.add_parser("refresh-catalog")
+    recovery = commands.add_parser("recovery").add_subparsers(dest="recovery_action", required=True)
+    recovery.add_parser("status")
+    prepare = recovery.add_parser("prepare")
+    prepare.add_argument("--verified-admin", action="append", required=True)
+    prepare.add_argument("--verified-staff-chat", action="append", type=int, default=[])
+    delivery = recovery.add_parser("delivery")
+    delivery.add_argument("command_id", type=int)
+    delivery.add_argument("resolution", choices=("discard", "retry"))
+    update = recovery.add_parser("update")
+    update.add_argument("bot", choices=("public", "staff", "web"))
+    update.add_argument("event")
+    update.add_argument("resolution", choices=("discard", "retry"))
+    recovery.add_parser("resume")
     imprt = commands.add_parser("config").add_subparsers(dest="action", required=True).add_parser("import")
     imprt.add_argument("file", type=Path)
     flags = imprt.add_mutually_exclusive_group(required=True)
@@ -139,6 +152,10 @@ def main(argv=None):
     flags.add_argument("--apply", action="store_true")
     imprt.add_argument("--replace", action="store_true")
     args = parser.parse_args(argv)
+    if args.command == "recovery":
+        from .recovery import handle
+        handle(args)
+        return
     checks = {"check": check, "check-airflow": check_airflow, "refresh-catalog": refresh_catalog}
     if args.command in checks:
         checks[args.command]()
