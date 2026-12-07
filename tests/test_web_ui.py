@@ -26,7 +26,8 @@ API_ORIGIN = "http://viapol-api.test"
 
 
 def wait_ready(url):
-    for _ in range(160):
+    deadline = time.monotonic() + 45
+    while time.monotonic() < deadline:
         try:
             if httpx.get(url, timeout=1, trust_env=False).is_success:
                 return
@@ -378,6 +379,11 @@ poll_seconds = 1
 retry_seconds = 0.1
 idle_poll_seconds = 0.05
 web_poll_seconds = 1
+[models.primary]
+url = "{provider_url}/v1"
+name = "primary"
+[models.controller]
+name = "controller"
 ''')
         clean = {k: v for k, v in os.environ.items() if not k.startswith(
             ("VIAPOL_", "OPENAI_", "LANGSMITH_", "LANGCHAIN_", "PYTHONPATH"))}
@@ -385,7 +391,7 @@ web_poll_seconds = 1
         python = str(api_python) if api_python.is_file() else sys.executable
         env = dict(clean, VIAPOL_DATABASE_URL=dsn, PGOPTIONS=f"-c search_path={schema}",
                    VIAPOL_AIRFLOW_SERVICE_TOKEN="airflow-fixture", VIAPOL_STAFF_SERVICE_TOKEN="staff-fixture",
-                   VIAPOL_PUBLIC_SERVICE_TOKEN="public-fixture")
+                   VIAPOL_PUBLIC_SERVICE_TOKEN="public-fixture", VIAPOL_LLM_PRIMARY_KEY="test-provider")
         start_process(stack, [python, "-m", "uvicorn", "viapol.app:app", "--port", str(api_port), "--no-access-log"],
                       api_folder, env)
         wait_ready(api_url + "/health")
@@ -403,7 +409,7 @@ def check_in_employee(provider, api_url):
         }).raise_for_status()
     check = provider.wait_for("staff", 700, lambda m: "Проверка связи" in m["text"])[0]
     provider.push("staff", 700, callback=check["reply_markup"]["inline_keyboard"][0][0]["callback_data"])
-    provider.wait_for("staff", 700, lambda m: "принимаете" in m["text"])
+    provider.wait_for("staff", 700, lambda m: m["text"] == "Вы на работе и можете принимать обращения")
 
 
 def test_linked_real_api_and_staff_bot_in_ru_and_en(browser, dialogue_services):
@@ -535,3 +541,74 @@ def test_telegram_departure_handoff_reaches_staff_and_both_linked_web_chats(brow
         forwarded = provider.wait_for("staff", 700, lambda m: m["text"] == followup)
         assert [m["message_thread_id"] for m in forwarded] == [summary["message_thread_id"]]
         assert len(provider.wait_for("public", 101, lambda m: m["text"] == acknowledgement)) == 1
+
+
+@pytest.mark.parametrize("language,telegram_id", [("ru", 101), ("en", 102)])
+def test_real_processes_stream_into_telegram_widget_and_pwa(browser, dialogue_services, language, telegram_id):
+    provider, _, servers = dialogue_services
+    en = language == "en"
+    text = ("Nesvizh, 2 adults on " if en else "Несвиж, нас 2 ") + provider.day
+    final = "Here are matching departures." if en else "Вот подходящие выезды."
+    provider.push("public", telegram_id, "/continue")
+    menu = provider.wait_for("public", telegram_id, lambda msg: "reply_markup" in msg)[0]
+    actions = {button["callback_data"] for row in menu["reply_markup"]["inline_keyboard"] for button in row}
+
+    with browser.new_context(service_workers="block") as context:
+        context.route(re.compile(r"^https?://(?!127\.0\.0\.1(?=[:/]))"), lambda route: route.abort())
+        chats = []
+        for role in ("pwa", "widget"):
+            action = f"/continue {role}"
+            assert action in actions
+            provider.push("public", telegram_id, callback=action)
+            link = provider.wait_for("public", telegram_id, lambda msg: msg["text"].startswith(servers[role]))[0]["text"]
+            page = context.new_page()
+            assert page.goto(link).ok
+            chat = page.frame_locator("iframe") if role == "widget" else page
+            chat.locator("#claim-details").wait_for()
+            provider.push("public", telegram_id, f"/confirm {chat.locator('#claim-code').text_content()}")
+            chat.locator("#claim-details").wait_for(state="hidden")
+            chats.append((role, page, chat))
+
+        def rendered(method):
+            return [args for role, sent, args in provider.sent if role == "public" and sent == method
+                    and args["chat_id"] == telegram_id and args.get("text", "").startswith(final[:8])]
+
+        provider.release_model_chunk.clear()
+        provider.release_model_end.clear()
+        provider.push("public", telegram_id, text)
+        try:
+            with provider.changed:
+                assert provider.changed.wait_for(lambda: bool(rendered("sendMessageDraft")), timeout=22), (
+                    provider.model_calls, [(method, args.get("text")) for role, method, args in provider.sent
+                                           if role == "public" and args.get("chat_id") == telegram_id]
+                )
+                first, = rendered("sendMessageDraft")
+                assert len(first["text"]) == 8 and not rendered("sendMessage")
+                assert "reply_markup" not in first
+            for _, _, chat in chats:
+                draft = chat.locator("#history article[data-draft]")
+                draft.wait_for()
+                assert len(draft.all()) == 1 and final[:8] in draft.text_content()
+                assert chat.locator("#history article.ai[data-id]").count() == 0
+            assert not any(provider.day in fields.get("text", "") and "reply_markup" in fields
+                           for role, method, fields in provider.sent if role == "public" and method == "sendMessage")
+            provider.release_model_chunk.set()
+            with provider.changed:
+                assert provider.changed.wait_for(lambda: len(rendered("sendMessageDraft")) >= 2, timeout=8)
+                assert {entry["draft_id"] for entry in rendered("sendMessageDraft")} == {first["draft_id"]}
+            for _, _, chat in chats:
+                chat.locator("#history article[data-draft]").filter(has_text=final[:16]).wait_for()
+        finally:
+            provider.release_model_chunk.set()
+            provider.release_model_end.set()
+
+        assert len(provider.wait_for("public", telegram_id, lambda msg: msg["text"].startswith(final))) == 1
+        for role, page, chat in chats:
+            history = chat.locator("#history article.ai[data-id]").filter(has_text=final)
+            history.wait_for()
+            assert history.count() == 1 and chat.locator("#history article[data-draft]").count() == 0
+            page.reload()
+            if role == "widget":
+                page.get_by_role("button", name=re.compile(r"Подобрать поездку|Find a trip")).click()
+            history.wait_for()
+            assert history.count() == 1 and chat.locator("#history article[data-draft]").count() == 0

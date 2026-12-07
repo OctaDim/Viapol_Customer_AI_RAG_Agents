@@ -103,12 +103,12 @@ def alert_cases(db, cfg):
             routing.ensure_topic(db,case,chat)
             routing.staff_text(db,chat,case["id"],lead+" · "+routing.summary(case,case["state"],case["requested"]),
                                [[{'text':'Взять диалог','callback_data':f"/take {case['assignment_version']}"}]],
-                               admin_summary=True)
+                               admin_summary=True, translatable_summary=True)
         count += 1
     return count
 
 
-def backup_application(settings, operation):
+def backup_application(settings, operation, *, prune=True):
     if not settings["enabled"]:
         return "disabled"
     directory = Path(__file__).resolve().parents[1] / "backup"
@@ -119,7 +119,8 @@ def backup_application(settings, operation):
     try:
         created = subprocess.run([*command, "create", "--operation", operation],
                                  env=env, check=True, capture_output=True, text=True)
-        subprocess.run([*command, "prune"], env=env, check=True, capture_output=True, text=True)
+        if prune:
+            subprocess.run([*command, "prune"], env=env, check=True, capture_output=True, text=True)
         return json.loads(created.stdout)
     except (OSError, subprocess.SubprocessError, ValueError):
         # The archive script owns structured diagnostics. Do not log subprocess bodies.

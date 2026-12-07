@@ -7,11 +7,11 @@ from typing import Literal
 from urllib.parse import urlsplit
 from uuid import UUID
 
-from fastapi import APIRouter, BackgroundTasks, Depends, Header, HTTPException, Request
+from fastapi import APIRouter, BackgroundTasks, Depends, Header, HTTPException, Query, Request
 from pydantic import AwareDatetime, BaseModel, Field
 from starlette.responses import StreamingResponse
 
-from . import ingress, links, routing, store, web_receipts
+from . import catalog_progress, combined_itinerary, dialogue, ingress, links, reply_stream, routing, store, web_receipts
 from .delivery import CASE_NOT_EXPIRED, retention_parameters
 
 router = APIRouter(prefix="/v1")
@@ -148,7 +148,8 @@ def send(body: Input, background: BackgroundTasks, key=Depends(session_key)):
                 raise HTTPException(409, "Operation already has another payload")
         else:
             context = known_program_context(db, body.context)
-            ingress.accept_web(db, case, body.text.strip(), body.lang, context, body.mode)
+            ingress.accept_web(db, case, body.text.strip(), body.lang, context, body.mode,
+                               operation=body.operation, identity=key)
     if new:
         background.add_task(ingress.run_case, case_id)
     return {"accepted": True, "case": case_id}
@@ -163,11 +164,12 @@ def message_status(operation: UUID, case: int | None = None, key=Depends(session
     return {"accepted": bool(accepted)}
 
 
-def history(db, case, after):
-    rows = db.execute("""
-        SELECT id, author, body, created_at FROM messages
-        WHERE case_id=%s AND public AND id>%s ORDER BY id
-    """, (case["id"], after)).fetchall()
+def history(db, case, after, key, cfg):
+    scope, params = routing.message_scope_filter("web", key, cfg)
+    rows = db.execute(f"""
+        SELECT m.id, m.author, m.body, m.created_at FROM messages m
+        WHERE m.case_id=%s AND m.public AND m.id>%s AND {scope} ORDER BY m.id
+    """, (case["id"], after, *params)).fetchall()
     return [routing.visible_message(row, case["lang"]) for row in rows]
 
 
@@ -190,42 +192,48 @@ def cards(state, show_website):
 @router.get("/history")
 def get_history(after: int = 0, case: int | None = None, key=Depends(session_key)):
     with store.connect() as db:
+        db.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
         row = case_for(db, key, case)
-        cfg = settings(store.config(db))
+        config = store.config(db)
+        cfg = settings(config)
+        authorize = routing.channel_case_authorizer(db, "web", key, config)
+        trip = combined_itinerary.snapshot(db, row, authorize=authorize)
+        state = routing.visible_itinerary_options(row["state"], trip)
+        actions = state.get("actions", [])
+        if trip and (conflict := trip["departure_conflict"]):
+            actions = dialogue.departure_conflict_actions(conflict["requested"], conflict["existing"])
         return {"case": row["id"], "lang": row["lang"], "mode": row["mode"],
-                "manual": bool(row["state"].get("manual")), "settings": cfg,
-                "messages": history(db, row, after),
-                "options": cards(row["state"], cfg["show_website_link"]),
-                "actions": row["state"].get("actions", [])}
+                "manual": bool(state.get("manual")), "settings": cfg,
+                "messages": history(db, row, after, key, config),
+                "progress": catalog_progress.current(db, row["id"]),
+                "draft": reply_stream.current(db, row["id"], authorize=authorize),
+                "options": cards(state, cfg["show_website_link"]),
+                "actions": actions}
 
 
 def stream_batch(key, case, after, notice_after):
     with store.connect() as db:
+        db.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
         row = case_for(db, key, case)
-        rows = history(db, row, after)
+        config = store.config(db)
+        rows = history(db, row, after, key, config)
+        scope, scope_params = routing.message_scope_filter("web", key, config)
         notices = db.execute(f"""
             SELECT m.id, m.case_id AS case
             FROM messages m JOIN memberships a ON a.case_id=m.case_id
             JOIN cases c ON c.id=m.case_id
             WHERE a.kind='web' AND a.identity=%s AND m.case_id<>%s AND m.public
                 AND m.author IN ('staff','admin') AND m.id>%s
-                AND ({CASE_NOT_EXPIRED})
+                AND ({CASE_NOT_EXPIRED}) AND {scope}
                 AND NOT EXISTS (
                     SELECT 1 FROM web_receipts receipt JOIN web_sessions w ON w.channel=receipt.channel
                     WHERE receipt.message=m.id AND w.identity=a.identity
                 ) ORDER BY m.id
-        """, (key, case, notice_after, *retention_parameters(store.config(db)))).fetchall()
-        active = db.execute("""
-            SELECT phase,failed,attempt_id FROM inbox
-            WHERE case_id=%s AND NOT done ORDER BY created_at,seq::numeric LIMIT 1
-        """, (case,)).fetchone()
-    if not active:
-        phase = "idle"
-    elif active["failed"]:
-        phase = "delayed"
-    else:
-        phase = active["phase"] or ("working" if active["attempt_id"] else "queued")
-    return rows, notices, phase
+        """, (key, case, notice_after, *retention_parameters(config), *scope_params)).fetchall()
+        progress = catalog_progress.current(db, case)
+        authorize = routing.channel_case_authorizer(db, "web", key, config)
+        draft = reply_stream.current(db, case, authorize=authorize)
+    return rows, notices, progress, draft
 
 
 def event(data, event_name=None, identifier=None):
@@ -251,25 +259,34 @@ async def events(request: Request, after: int = 0, notice_after: int = 0,
     async def generate():
         nonlocal cursor, notice_after
         previous = None
+        previous_draft = None
+        initial = True
         while not await request.is_disconnected():
             try:
-                rows, notices, phase = await asyncio.to_thread(
+                rows, notices, progress, draft = await asyncio.to_thread(
                     stream_batch, key, case_id, cursor, notice_after)
             except HTTPException:
                 yield event({"case": case_id}, "expired")
                 return
+            if previous_draft and (draft is None or draft["id"] != previous_draft["id"]):
+                yield event(None, "draft")
+                previous_draft = None
             for row in rows:
                 cursor = row["id"]
                 yield event(row, identifier=cursor)
             for notice in notices:
                 notice_after = notice["id"]
                 yield event(notice, "notice")
-            if phase != previous:
-                yield event({"phase": phase}, "progress")
-                previous = phase
+            if progress != previous:
+                yield event(progress, "progress")
+                previous = progress
+            if initial or draft != previous_draft:
+                yield event(draft, "draft")
+                previous_draft = draft
+                initial = False
             if not rows and not notices:
                 yield ": keepalive\n\n"
-            await asyncio.sleep(poll_seconds)
+            await asyncio.sleep(min(poll_seconds, 0.25) if progress["phase"] != "idle" else poll_seconds)
 
     return StreamingResponse(generate(), media_type="text/event-stream",
                              headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
@@ -358,3 +375,18 @@ def switch(number: int, key=Depends(session_key)):
             ON CONFLICT (kind,identity) DO UPDATE SET case_id=excluded.case_id
         """, (key,number))
     return {"case": number}
+
+
+@router.post("/cases/{number}/combine")
+def combine_cases(number: int, source: int = Query(ge=1), key=Depends(session_key)):
+    with store.connect() as db:
+        original = case_for(db, key, source)
+        cfg = store.config(db)
+        authorize = routing.channel_case_authorizer(db, "web", key, cfg)
+        try:
+            trip = combined_itinerary.combine(db, original["id"], number, cfg["itinerary"], authorize=authorize)
+        except PermissionError:
+            raise HTTPException(403) from None
+        except combined_itinerary.InvalidCombination as error:
+            raise HTTPException(409, str(error)) from None
+        return {"case": original["id"], "combined_cases": trip["case_ids"]}

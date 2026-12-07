@@ -1,6 +1,7 @@
 """Exercise the real API and both bot entry points against loopback test providers."""
 import json
 import os
+import re
 import shutil
 import socket
 import subprocess
@@ -13,7 +14,7 @@ from email import policy
 from email.parser import BytesParser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from threading import Condition, Thread
+from threading import Condition, Event, Thread
 from urllib.parse import parse_qs
 from uuid import uuid4
 
@@ -35,6 +36,10 @@ class Providers:
         self.offsets = {}
         self.day = (date.today() + timedelta(days=12)).isoformat()
         self.model_calls = []
+        self.release_model_chunk = Event()
+        self.release_model_chunk.set()
+        self.release_model_end = Event()
+        self.release_model_end.set()
 
     def push(self, role, chat, text=None, topic=None, callback=None):
         with self.changed:
@@ -101,7 +106,7 @@ class Providers:
             return [args for sender, method, args in self.sent
                     if sender == role and method == "sendMessage" and args["chat_id"] == chat and predicate(args)]
         with self.changed:
-            assert self.changed.wait_for(lambda: len(matches()) >= count, timeout=20), (
+            assert self.changed.wait_for(lambda: len(matches()) >= count, timeout=40), (
                 role, chat, [(sender, method, msg) for sender, method, msg in self.sent])
             return matches()
 
@@ -131,6 +136,26 @@ def test_providers(state):
             except (BrokenPipeError, ConnectionResetError):
                 pass
 
+        def model_stream(self, fields):
+            reply = fields["messages"][-1]["content"]
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.end_headers()
+            try:
+                for index, part in enumerate((reply[:8], reply[8:16], reply[16:])):
+                    if index == 1:
+                        state.release_model_chunk.wait(18)
+                    if index == 2:
+                        state.release_model_end.wait(18)
+                    event = {"id": "test-stream", "object": "chat.completion.chunk", "created": 0,
+                             "model": fields["model"], "choices": [{"index": 0, "finish_reason": None,
+                             "delta": {"role": "assistant", "content": part}}]}
+                    self.wfile.write(("data: " + json.dumps(event) + "\n\n").encode())
+                    self.wfile.flush()
+                self.wfile.write(b"data: [DONE]\n\n")
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+
         def do_GET(self):
             self.reply(state.schedule(), "text/html; charset=utf-8")
 
@@ -148,7 +173,33 @@ def test_providers(state):
                 fields = {k: v[-1] for k, v in parse_qs(body.decode()).items()}
             if self.path.endswith("/chat/completions"):
                 state.model_calls.append(fields["model"])
-                result = "SAFE" if fields["model"] == "controller" else "How many people / Сколько человек?"
+                if fields.get("stream"):
+                    self.model_stream(fields)
+                    return
+                if fields["model"] == "controller":
+                    result = "SAFE"
+                else:
+                    user_content = fields["messages"][-1]["content"]
+                    try:
+                        payload = json.loads(user_content)
+                    except (TypeError, ValueError):
+                        payload = None
+                    if isinstance(payload, dict) and "fragments" in payload:
+                        request = payload["fragments"][0]
+                        details = {"intent": "plan"}
+                        match = re.search(r"(Несвиж|Мир|Mir)", request, re.I)
+                        if match:
+                            details["route"] = "Несвиж" if match[0].lower() == "несвиж" else "Мир"
+                        group = re.search(r"(?:нас[ ,]+(\d+)|(\d+) (?:adults|человека))", request)
+                        if group:
+                            details["people"] = int(group[1] or group[2])
+                        day = re.search(r"\d{4}-\d{2}-\d{2}", request)
+                        selected = day[0] if day else state.day if "завтра" in request else None
+                        if selected:
+                            details["date_options"] = [{"start": selected, "end": selected}]
+                        result = json.dumps(details, ensure_ascii=False)
+                    else:
+                        result = "How many people / Сколько человек?"
                 response = {"id": "test", "object": "chat.completion", "created": 0, "model": fields["model"],
                             "choices": [{"index": 0, "finish_reason": "stop",
                                          "message": {"role": "assistant", "content": result}}]}
@@ -268,10 +319,10 @@ name = "controller"
             }).raise_for_status()
         checkin = state.wait_for("staff", 700, lambda msg: "reply_markup" in msg)[0]
         checkin_button = checkin["reply_markup"]["inline_keyboard"][0][0]
-        assert checkin_button["text"] == "Я на работе"
+        assert checkin_button["text"] == "🟢 Я на работе"
         callback = checkin_button["callback_data"]
         state.push("staff", 700, callback=callback)
-        state.wait_for("staff", 700, lambda msg: "принимаете" in msg["text"])
+        state.wait_for("staff", 700, lambda msg: msg["text"] == "Вы на работе и можете принимать обращения")
         for chat, question in [(101,"Подберите поездку"), (102,"Help me choose a tour")]:
             state.push("public", chat, question)
             state.wait_for("public", chat, lambda msg: bool(msg["text"]))
@@ -307,10 +358,10 @@ name = "controller"
             topic = topics[chat]
             buttons = {button["text"]: button["callback_data"]
                        for row in summaries[chat]["reply_markup"]["inline_keyboard"] for button in row}
-            state.push("staff", 700, callback=buttons["Взять диалог"], topic=topic)
+            state.push("staff", 700, callback=buttons["👤 Взять диалог"], topic=topic)
             state.wait_for("staff", 700, lambda msg: msg.get("message_thread_id") == topic
                            and msg["text"].startswith("Вы ведёте этот диалог."))
-            state.push("staff", 700, callback=buttons["Переписка"], topic=topic)
+            state.push("staff", 700, callback=buttons["💬 Переписка"], topic=topic)
             history = state.wait_for("staff", 700, lambda msg: msg.get("message_thread_id") == topic
                                      and f" · {request} {state.day}" in msg["text"])[0]["text"]
             other_request = "Mir, 2 adults" if chat == 101 else "Несвиж, нас 4"

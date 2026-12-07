@@ -11,7 +11,7 @@ from psycopg.types.json import Jsonb
 from starlette.concurrency import run_in_threadpool
 from starlette.datastructures import Headers
 
-from . import catalog, ingress, routing, store, telegram_receivers
+from . import catalog, catalog_progress, ingress, reply_stream, routing, store, telegram_receivers
 from .admin import router as admin_router
 from .delivery import CASE_NOT_EXPIRED, retention_parameters
 from .web import router as web_router
@@ -19,7 +19,11 @@ from .web import router as web_router
 
 @asynccontextmanager
 async def lifespan(app):
-    store.setup()
+    if os.environ.get("VIAPOL_INSTALLATION_FILE"):
+        with store.connect() as db:
+            store.ready(db)
+    else:
+        store.setup()
     yield
 
 
@@ -75,7 +79,14 @@ def require_airflow(authorization: str = Header("")):
 
 @app.get('/health')
 def health():
-    with store.connect() as db: db.execute('SELECT 1')
+    with store.connect() as db:
+        if os.environ.get("VIAPOL_INSTALLATION_FILE"):
+            try:
+                store.ready(db)
+            except RuntimeError:
+                raise HTTPException(503, "Application database is not ready") from None
+        else:
+            db.execute('SELECT 1')
     return {'status':'ok'}
 
 
@@ -153,22 +164,38 @@ def claim_command(bot):
                       WHERE o.bot=%s AND o.case_id=c.id AND o.selection_version IS NOT NULL
                         AND o.status='ready' AND NOT o.send_started
                         AND (o.selection_version!=c.selection_version OR c.mode='human')""",(bot,))
+        if bot == "public":
+            db.execute("""
+                UPDATE outbox SET status='expired' WHERE bot='public' AND method='sendMessageDraft'
+                    AND status='ready' AND send_started AND deadline<now()
+            """)
         cmd=db.execute("""SELECT o.* FROM outbox o WHERE o.bot=%s AND o.status='ready'
             AND (o.deadline IS NULL OR o.deadline<now())
+            AND NOT (o.method='sendMessage' AND o.args ? 'catalog_progress' AND o.send_started)
+            AND NOT (o.method='sendMessageDraft' AND o.send_started)
             AND (NOT o.in_topic OR EXISTS (
                 SELECT FROM topics t WHERE t.staff_id=o.target AND t.case_id=o.case_id AND t.thread IS NOT NULL))
             AND NOT EXISTS (SELECT FROM outbox p WHERE p.bot=o.bot AND p.target=o.target
               AND (o.bot='public' OR p.case_id IS NOT DISTINCT FROM o.case_id)
+              AND (NOT (p.args ? 'catalog_progress') OR (o.method='editMessageText'
+                   AND p.args->'catalog_progress'->>'origin'=o.args->'catalog_progress'->>'origin'))
+              AND (p.method!='sendMessageDraft' OR (p.send_started AND p.deadline>now()))
               AND o.method!='createForumTopic' AND p.id<o.id AND p.status='ready' AND p.method!='answerCallbackQuery')
             ORDER BY o.id LIMIT 1 FOR UPDATE OF o SKIP LOCKED""",(bot,)).fetchone()
         if not cmd:return {}
         args=cmd['args'].copy()
+        args.pop("catalog_progress", None)
+        args.pop("navigation_scope", None)
+        if cmd['method'] == reply_stream.METHOD:
+            args.pop(reply_stream.FIELD)
         if cmd['in_topic']:
             topic=db.execute('SELECT thread FROM topics WHERE staff_id=%s AND case_id=%s',(cmd['target'],cmd['case_id'])).fetchone()
             if not topic or not topic['thread']:raise HTTPException(409,'Topic not available')
             if cmd['method'] not in ('editMessageText','pinChatMessage'):
                 args['message_thread_id']=topic['thread']
         if cmd['method']!='answerCallbackQuery':args['chat_id']=cmd['target']
+        if bot == "staff":
+            args = routing.staff_button_icons(args)
         lease=uuid.uuid4()
         db.execute("UPDATE outbox SET lease=%s,send_started=false,deadline=now()+%s*interval '1 second' WHERE id=%s",
                    (lease,cfg['transport']['lease_seconds'],cmd['id']))
@@ -189,6 +216,22 @@ def begin(bot:Bot,command:int,body:Ack):
         if not cmd or cmd['lease']!=body.lease:
             raise HTTPException(409)
         if cmd['status']!='ready' or cmd['send_started']:
+            return {'send':False}
+        if catalog_progress.is_command(cmd) and not catalog_progress.may_deliver(db, cmd):
+            db.execute("UPDATE outbox SET status='superseded' WHERE id=%s", (command,))
+            return {'send':False}
+        if cmd['method'] == reply_stream.METHOD and not reply_stream.may_deliver(db, cmd):
+            db.execute("UPDATE outbox SET status='superseded' WHERE id=%s", (command,))
+            return {'send':False}
+        if bot == "public" and (scopes := cmd["args"].get("navigation_scope")):
+            from .combined_itinerary import can_read_scope
+            authorize = routing.channel_case_authorizer(db, "telegram", str(cmd["target"]), store.config(db))
+            if not all(can_read_scope(db, scope, authorize=authorize) for scope in scopes):
+                db.execute("UPDATE outbox SET status='revoked' WHERE id=%s", (command,))
+                return {'send':False}
+        if (bot == "public" and cmd["public_message"]
+                and not routing.telegram_public_message_allowed(db, cmd["public_message"], cmd["target"])):
+            db.execute("UPDATE outbox SET status='revoked' WHERE id=%s", (command,))
             return {'send':False}
         cfg = store.config(db)
         if cmd["case_id"] and not db.execute(f"""
@@ -227,6 +270,12 @@ def send_failed(bot:Bot,command:int,body:SendFailure):
             raise HTTPException(409)
         if cmd['status']!='ready' or not cmd['send_started']:
             return {'recorded':False}
+        if (cmd['method'] == reply_stream.METHOD
+                or catalog_progress.is_command(cmd) and cmd["method"] != "deleteMessage"):
+            db.execute("UPDATE outbox SET status='expired',failure_outcome=%s,reported_lease=lease WHERE id=%s",
+                       (body.outcome, command))
+            db.execute("SELECT pg_notify('viapol_delivery','')")
+            return {'recorded':True}
         if cmd['method']=='answerCallbackQuery':
             db.execute("UPDATE outbox SET status='expired',failure_outcome=%s WHERE id=%s",
                        (body.outcome,command))
@@ -261,6 +310,11 @@ def send_failed(bot:Bot,command:int,body:SendFailure):
 @app.post('/internal/telegram/{bot}/{command}/ack',dependencies=[Depends(service)])
 def ack(bot:Bot,command:int,body:Ack):
     with store.connect() as db:
+        progress_case = db.execute("""
+            SELECT case_id FROM outbox WHERE id=%s AND bot=%s AND args ? 'catalog_progress'
+        """, (command, bot)).fetchone()
+        if progress_case:
+            db.execute("SELECT id FROM cases WHERE id=%s FOR KEY SHARE", (progress_case["case_id"],))
         cmd=db.execute('SELECT * FROM outbox WHERE id=%s AND bot=%s AND lease=%s FOR UPDATE',(command,bot,body.lease)).fetchone()
         if not cmd:raise HTTPException(409)
         if cmd['status']=='sent':return {'sent':True}
@@ -291,18 +345,32 @@ def ack(bot:Bot,command:int,body:Ack):
         keep_admin_history(db, cmd)
         sent = db.execute("UPDATE outbox SET status='sent',sent_at=now() WHERE id=%s RETURNING sent_at",
                           (command,)).fetchone()
+        if catalog_progress.is_command(cmd):
+            catalog_progress.acknowledge(db, cmd, body.message_id)
         if cmd["public_message"]:
             record_public_delivery(db, cmd["public_message"], sent["sent_at"])
         db.execute("SELECT pg_notify('viapol_delivery','')")
     return {'sent':True}
 
 
-@app.post('/internal/jobs/{name}',dependencies=[Depends(require_airflow)])
-def job(name:Literal['catalog','programs','health-check','retention','inactivity','escalations','recover-events','knowledge-recovery','backup-application','invitation-reminders'],idempotency_key:str=Header(min_length=1),scheduled:bool=False):
-    from .jobs import run
+JobName = Literal[
+    "catalog", "programs", "health-check", "retention", "inactivity", "escalations",
+    "recover-events", "knowledge-recovery", "backup-application", "invitation-reminders",
+]
+
+
+@app.post("/internal/jobs/{name}", dependencies=[Depends(require_airflow)])
+def job(name: JobName, idempotency_key: str = Header(min_length=1), scheduled: bool = False):
+    from . import job_receipts
     with store.connect() as db:
-        new=db.execute("INSERT INTO inbox(bot,seq,event,done) VALUES(%s,%s,'{}',true) ON CONFLICT DO NOTHING RETURNING seq",('job:'+name,idempotency_key)).fetchone()
-        return {'result':run(db,name,scheduled,operation=idempotency_key) if new else 'already completed'}
+        return job_receipts.invoke(db, name, idempotency_key, scheduled)
+
+
+@app.get("/internal/jobs/{name}", dependencies=[Depends(require_airflow)])
+def job_receipt(name: JobName, idempotency_key: str = Header(min_length=1)):
+    from . import job_receipts
+    with store.connect() as db:
+        return job_receipts.get(db, name, idempotency_key)
 
 
 @app.get("/internal/backup/settings/{owner}", dependencies=[Depends(require_airflow)])

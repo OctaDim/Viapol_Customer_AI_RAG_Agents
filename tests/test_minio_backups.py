@@ -73,6 +73,9 @@ def test_two_databases_restore_from_private_minio(tmp_path):
             run([*sql, "CREATE DATABASE recovered"], **opts)
             run(["psql", "-X", "-v", "ON_ERROR_STOP=1", "-d", "source", "-c",
                  f"CREATE TABLE sample(v text); INSERT INTO sample VALUES ('{value}')"], **opts)
+            if prefix == "VIAPOL":
+                run(["psql", "-X", "-v", "ON_ERROR_STOP=1", "-d", "source", "-c",
+                     "CREATE TABLE viapol_installation_pending(id boolean)"], **opts)
             # Keep the password in the child environment.
             owner = {dsn_key: f"host=127.0.0.1 port={port} user=postgres dbname=source",
                      "EMPTY_DB": f"host=127.0.0.1 port={port} user=postgres dbname=recovered",
@@ -96,6 +99,8 @@ def test_two_databases_restore_from_private_minio(tmp_path):
                 assert run([*sql[:-1], "-d", "recovered", "-At", "-c",
                             "SELECT dump_restored AND released_at IS NULL FROM viapol_restore_state.review"],
                            **opts) == "t"
+                assert run([*sql[:-1], "-d", "recovered", "-At", "-c",
+                            "SELECT to_regclass('viapol_installation_pending') IS NULL"], **opts) == "t"
             assert run(["psql","-XAt","-d","recovered","-c","SELECT v FROM sample"], **opts) == value
             assert call(restore, **owner).returncode != 0
             assert json.loads(run([*cli, "prune"], **owner)) == {"removed": 0}

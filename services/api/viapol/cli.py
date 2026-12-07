@@ -1,6 +1,7 @@
 """Local administrative commands for initializing and recovering the API."""
 import argparse
 import getpass
+import os
 from importlib.util import find_spec
 from pathlib import Path
 
@@ -9,6 +10,7 @@ from fastapi import HTTPException
 
 from . import admin_sessions, store
 from .admin import Change, Confirm, airflow_request, change
+from .installation import IdentityError
 
 
 def needs_superadmin():
@@ -85,10 +87,11 @@ def import_config(args, login):
 def check():
     expected = ScriptDirectory(str(store.ROOT / "migrations")).get_current_head()
     with store.connect() as db:
+        marker = store.require_installation(db)
         versions = [row["version_num"] for row in db.execute("SELECT version_num FROM alembic_version")]
         settings = db.execute("SELECT revision FROM settings WHERE id").fetchone()
         admin = db.execute("SELECT 1 FROM accounts WHERE role='super' LIMIT 1").fetchone()
-    if versions != [expected] or settings is None or admin is None:
+    if versions != [expected] or settings is None or admin is None or (marker and not marker["initialized"]):
         raise SystemExit("Схема, настройки или первая учётная запись не готовы")
     if not all(find_spec(name) for name in ("ru_core_news_sm", "en_core_web_sm")):
         raise SystemExit("Отсутствуют модели обезличивания RU или EN")
@@ -114,6 +117,7 @@ def refresh_catalog():
     from .jobs import run
 
     with store.connect() as db:
+        store.require_installation(db)
         sources = set(store.config(db)["source"].values())
         run(db, "catalog", scheduled=True)
         checked = db.execute("""
@@ -128,7 +132,7 @@ def main(argv=None):
     parser = argparse.ArgumentParser()
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("superadmin")
-    commands.add_parser("init")
+    commands.add_parser("init").add_argument("--adopt-existing", action="store_true")
     commands.add_parser("check")
     commands.add_parser("check-airflow")
     commands.add_parser("refresh-catalog")
@@ -160,7 +164,7 @@ def main(argv=None):
     if args.command in checks:
         checks[args.command]()
         return
-    store.setup()
+    store.setup(adopting=args.command == "init" and args.adopt_existing)
     if args.command == "init" and not needs_superadmin():
         return
     try:
@@ -174,4 +178,8 @@ def main(argv=None):
 
 
 if __name__ == "__main__":
-    main()
+    os.environ.setdefault("VIAPOL_INSTALLATION_FILE", str(store.ROOT / "config/local/installation/identity.json"))
+    try:
+        main()
+    except IdentityError as error:
+        raise SystemExit(str(error)) from None

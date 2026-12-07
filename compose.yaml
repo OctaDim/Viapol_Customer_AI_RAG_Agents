@@ -14,6 +14,7 @@ services:
         required: false
     volumes:
       - ./services/api/config:/opt/viapol/config:ro
+      - ./services/api/config/local/installation:/opt/viapol/config/local/installation
   public_bot:
     <<: *app
     build: ./services/public_bot

@@ -4,20 +4,14 @@ import os
 import subprocess
 from datetime import datetime
 from pathlib import Path
-from urllib.request import Request, urlopen
 
 import pendulum
 from airflow.sdk import dag, get_current_context, task
+from viapol_job_api import request, run_job
 
 
-def request(path, method="GET", key=None):
-    headers = {"Authorization": "Bearer " + os.environ["VIAPOL_AIRFLOW_SERVICE_TOKEN"]}
-    if key:
-        headers["Idempotency-Key"] = key
-    req = Request(os.environ["VIAPOL_API_URL"].rstrip("/") + path, headers=headers,
-                  data=b"" if method == "POST" else None, method=method)
-    with urlopen(req, timeout=int(os.environ.get("VIAPOL_BACKUP_API_TIMEOUT", "300"))) as response:
-        return json.load(response)
+def api_timeout():
+    return int(os.environ.get("VIAPOL_BACKUP_API_TIMEOUT", "300"))
 
 
 @dag(dag_id="viapol_backup_application", schedule="* * * * *", catchup=False, max_active_runs=1,
@@ -26,8 +20,7 @@ def application():
     @task
     def execute():
         run_id = get_current_context()["run_id"]
-        scheduled = str(not run_id.startswith("manual")).lower()
-        return request("/internal/jobs/backup-application?scheduled=" + scheduled, method="POST", key=run_id)
+        return run_job("backup-application", run_id, timeout=api_timeout())
     execute()
 
 
@@ -37,7 +30,7 @@ def metadata():
     @task
     def execute():
         ctx = get_current_context()
-        settings = request("/internal/backup/settings/metadata")
+        _, settings = request("/internal/backup/settings/metadata", timeout=api_timeout())
         if not settings["enabled"]:
             return {"enabled": False}
         run_id = ctx["run_id"]

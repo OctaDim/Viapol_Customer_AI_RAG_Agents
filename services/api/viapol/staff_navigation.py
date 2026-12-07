@@ -5,16 +5,24 @@ from uuid import UUID, uuid4
 from psycopg.types.json import Jsonb
 
 from .delivery import CASE_NOT_EXPIRED, retention_parameters
-from .routing import ensure_topic, handoff_request_text, queue, tourist_turn_text, visible_message
+from .routing import (
+    ensure_topic,
+    handoff_request_text,
+    queue,
+    tourist_turn_text,
+    visible_message,
+)
 from .staff_access import administrator_chats
 from .store import config
-from .team import public_reply, staff_name
+from .team import current_staff, public_reply, staff_name
 
 
-def private_message(db, chat, text, buttons=None):
+def private_message(db, chat, text, buttons=None, *, thread=None):
     args = {"text": text}
     if buttons:
         args["reply_markup"] = {"inline_keyboard": buttons}
+    if thread is not None:
+        args["message_thread_id"] = thread
     queue(db, "staff", chat, "sendMessage", args)
 
 
@@ -39,6 +47,8 @@ def status(db, case, viewer):
 
 
 def case_card(db, case, chat, cfg, *, existing_only=False):
+    from .staff_translation import message_translation_button
+
     if not existing_only:
         ensure_topic(db, case, chat)
     topic = db.execute("""
@@ -58,7 +68,7 @@ def case_card(db, case, chat, cfg, *, existing_only=False):
     if latest:
         lines.append("Последнее подтверждённое условие: " + latest["text"])
     message = db.execute("""
-        SELECT body FROM messages WHERE case_id=%s AND author='tourist' ORDER BY id DESC LIMIT 1
+        SELECT id,body FROM messages WHERE case_id=%s AND author='tourist' ORDER BY id DESC LIMIT 1
     """, (case["id"],)).fetchone()
     latest_text = tourist_turn_text(message["body"], case["lang"]) if message else None
     if latest_text:
@@ -88,6 +98,8 @@ def case_card(db, case, chat, cfg, *, existing_only=False):
     buttons = [[{"text": "Переписка", "callback_data": "/history"},
                 {"text": "Внутренняя заметка", "callback_data": "/note"}],
                [{"text": "Перевести резюме", "callback_data": "/translate-summary"}]]
+    if latest_text:
+        buttons.append([message_translation_button(message["id"], latest_text, case["lang"])])
     if case["owner"] != chat:
         buttons.append([{"text": "Взять диалог", "callback_data": f"/take {case['assignment_version']}"}])
     else:
@@ -236,30 +248,42 @@ def save_draft(db, chat, text, cfg):
     private_message(db, chat, "Черновик сохранён. Выберите тему, затем подтвердите отправку.", buttons)
 
 
-def draft_action(db, chat, name, arg, cfg):
+def draft_action(db, chat, name, arg, cfg, *, thread=None):
+    def reply(text, buttons=None):
+        private_message(db, chat, text, buttons, thread=thread)
+
     identifier, _, choice = arg.partition(" ")
     try:
         ident = UUID(identifier)
     except ValueError:
+        reply("Откройте черновик через служебное меню.")
         return
-    draft = db.execute("SELECT * FROM staff_drafts WHERE id=%s AND chat=%s AND sent_at IS NULL",
+    if chat not in current_staff(db, cfg):
+        reply("У вас нет доступа к черновикам служебного бота.")
+        return
+    draft = db.execute("SELECT * FROM staff_drafts WHERE id=%s AND chat=%s",
                        (ident, chat)).fetchone()
     if not draft:
+        reply("Черновик недоступен.")
+        return
+    if draft["sent_at"] is not None:
+        reply("Этот черновик уже отправлен.")
         return
     case_id = (int(choice) if choice.isdecimal() and len(choice) < 19 else None) if name == "/draft" else draft["case_id"]
     if case_id is None:
+        reply("Выберите тему для черновика.")
         return
     case = db.execute(f"""
         SELECT c.* FROM cases c JOIN topics t ON t.case_id=c.id
         WHERE c.id=%s AND t.staff_id=%s AND t.thread IS NOT NULL AND ({CASE_NOT_EXPIRED}) FOR UPDATE OF c
     """, (case_id, chat, *retention_parameters(cfg))).fetchone()
     if not case or case["mode"] not in ("human", "waiting") or case["owner"] not in (None, chat):
-        private_message(db, chat, "Эта тема недоступна. Черновик сохранён.")
+        reply("Эта тема недоступна. Черновик сохранён.")
         return
     if name in ("/draft", "/edit-draft"):
         body = choice.strip() if name == "/edit-draft" else draft["body"]
         if not body or len(body) > cfg["transport"]["message_characters"]:
-            private_message(db, chat, "Укажите текст одного сообщения.")
+            reply("Укажите текст одного сообщения.")
             return
         result = db.execute("""
             UPDATE staff_drafts SET case_id=%s,assignment_version=%s,body=%s
@@ -267,12 +291,14 @@ def draft_action(db, chat, name, arg, cfg):
         """, (case["id"], case["assignment_version"], body, ident)).fetchone()
         if result:
             title = f"№{case['id']} · {route(case)}"
-            private_message(db, chat, f"{title}\n\n{body}", [[
+            reply(f"{title}\n\n{body}", [[
                 {"text": f"Отправить в {title}"[:64], "callback_data": f"/send-draft {ident}"}
             ]])
+        else:
+            reply("Этот черновик уже отправлен.")
         return
     if draft["assignment_version"] != case["assignment_version"]:
-        private_message(db, chat, "Ведущий изменился. Черновик сохранён.")
+        reply("Ведущий изменился. Черновик сохранён.")
         return
     sent = db.execute("""
         UPDATE staff_drafts SET sent_at=now()
@@ -281,7 +307,9 @@ def draft_action(db, chat, name, arg, cfg):
     """, (ident, case_id, case["assignment_version"])).fetchone()
     if sent:
         public_reply(db, case, chat, sent["body"], cfg)
-        private_message(db, chat, f"Ответ отправлен в обращение №{case_id}.")
+        reply(f"Ответ отправлен в обращение №{case_id}.")
+    else:
+        reply("Этот черновик уже отправлен.")
 
 
 def navigate(db, chat, text, thread, cfg):
@@ -295,7 +323,7 @@ def navigate(db, chat, text, thread, cfg):
             if case:
                 case_card(db, case, chat, cfg)
     elif name in ("/draft", "/send-draft", "/edit-draft"):
-        draft_action(db, chat, name, arg, cfg)
+        draft_action(db, chat, name, arg, cfg, thread=thread)
     elif thread is None and not text.startswith("/"):
         save_draft(db, chat, text, cfg)
     else:

@@ -6,7 +6,15 @@ from zoneinfo import ZoneInfo
 
 from psycopg.types.json import Jsonb
 
-from .routing import ensure_topic, handoff, public, queue, staff_text, summary, tourist_turn_text, visible_message
+from .routing import (
+    ensure_topic,
+    handoff,
+    public,
+    staff_text,
+    summary,
+    tourist_turn_text,
+    visible_message,
+)
 from .staff_access import administrator_chats
 from .store import message
 
@@ -132,15 +140,16 @@ def send_invitations(db, case, chat, arg, cfg):
             VALUES(%s,%s,%s,%s,%s,now()+make_interval(mins=>%s))
         """, (invitation, case["id"], chat, recipient, case["assignment_version"], minutes))
         ensure_topic(db, case, recipient)
-        text = summary(case, case["state"], "Принять передачу")
+        en = case["lang"] == "en"
+        text = summary(case, case["state"], "Accept handoff" if en else "Принять передачу")
         latest = db.execute("""SELECT body FROM messages WHERE case_id=%s AND author='tourist'
                              ORDER BY id DESC LIMIT 1""", (case["id"],)).fetchone()
         if latest:
-            text += "\nПоследний вопрос туриста: " + tourist_turn_text(latest["body"], case["lang"])
+            text += ("\nLatest question: " if en else "\nПоследний вопрос туриста: ") + tourist_turn_text(latest["body"], case["lang"])
         staff_text(db, recipient, case["id"], text, [[
             {"text": "Принять", "callback_data": f"/accept {invitation}"},
             {"text": "Отклонить", "callback_data": f"/decline {invitation}"},
-        ]])
+        ]], translatable_summary=True)
         db.execute("INSERT INTO tasks(case_id,staff_id,kind) VALUES(%s,%s,'accept') ON CONFLICT DO NOTHING",
                    (case["id"], recipient))
     invitations_menu(db, case, chat, cfg, "Ведёте диалог до принятия приглашения.")
@@ -262,6 +271,8 @@ def internal_note(db, case, chat, action, arg, cfg):
 
 
 def history(db, case, chat, cfg, cursor=""):
+    from .staff_translation import message_translation_button
+
     before = int(cursor) if cursor.isdecimal() and len(cursor) < 19 else None
     limit = max(1, cfg["handoff"]["staff_history_page_size"])
     rows = db.execute("""
@@ -280,9 +291,8 @@ def history(db, case, chat, cfg, cursor=""):
         lines.append(f"{label} · {visible_message(row, case['lang'])['body']}")
     text = "\n\n".join(lines)
     buttons = [[{"text": "Показать предыдущие", "callback_data": f"/history {visible[-1]['id']}"}]] if len(rows) > limit else []
-    original = next((row for row in visible if row["author"] == "tourist"), None)
-    if original:
-        buttons.append([{"text": "Перевести сообщение туриста", "callback_data": f"/translate {original['id']}"}])
+    buttons.extend([message_translation_button(row["id"], tourist_turn_text(row["body"], case["lang"]), case["lang"])]
+                   for row in reversed(visible) if row["author"] == "tourist")
     # All messages are plain text, split only for the Telegram transport limit.
     maximum = max(1, cfg["transport"]["message_characters"])
     for offset in range(0, max(1, len(text)), maximum):

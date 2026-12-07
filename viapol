@@ -21,6 +21,7 @@ docker compose version >/dev/null || exit 2
 mkdir -p "$state"
 exec 9>"$state/up.lock"
 flock 9
+mkdir -p services/api/config/local/installation
 
 required() {
     step=$1

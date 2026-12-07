@@ -1,8 +1,6 @@
-import os
-from urllib.request import Request,urlopen
-
 import pendulum
-from airflow.sdk import dag,task,get_current_context
+from airflow.sdk import dag, get_current_context, task
+from viapol_job_api import run_job
 
 
 def workflow(job):
@@ -11,12 +9,7 @@ def workflow(job):
     def run():
         @task
         def call_api():
-            context=get_current_context()
-            run_id=context['run_id']
-            scheduled=not run_id.startswith('manual')
-            url=os.environ['VIAPOL_API_URL'].rstrip('/')+'/internal/jobs/'+job+'?scheduled='+str(scheduled).lower()
-            req=Request(url,data=b'',headers={'Authorization':'Bearer '+os.environ['VIAPOL_AIRFLOW_SERVICE_TOKEN'],'Idempotency-Key':run_id})
-            with urlopen(req,timeout=300) as response:response.read()
+            return run_job(job, get_current_context()['run_id'])
         call_api()
     return run()
 

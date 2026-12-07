@@ -2,6 +2,10 @@
 from datetime import date, datetime, time, timedelta
 
 
+def departure_identity(card):
+    return (card.get("source_key", card["key"]), card["url"], card["date"], card.get("start_time", ""))
+
+
 def journey_dates(card):
     start = date.fromisoformat(card["date"])
     published_end = card.get("end_date")

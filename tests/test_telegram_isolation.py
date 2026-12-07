@@ -1,4 +1,5 @@
 """Exercise case-scoped input, topic ordering and restart on an isolated PostgreSQL."""
+import json
 import os
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
@@ -41,6 +42,27 @@ def client(monkeypatch):
 def update(seq, chat, text):
     return {"update_id": seq, "message": {"chat": {"type": "private", "id": chat},
             "from": {"id": chat}, "text": text}}
+
+
+def fake_telegram_model(monkeypatch, responses):
+    from psycopg.types.json import Jsonb
+    from services.api.viapol import dialogue, privacy
+
+    with store.connect() as db:
+        cfg = store.config(db)
+        cfg["models"]["controller"]["name"] = "privacy"
+        cfg["models"]["primary"] = {"name": "model", "url": "http://model.invalid/v1"}
+        db.execute("UPDATE settings SET value=%s", (Jsonb(cfg),))
+    monkeypatch.setattr(privacy, "entity_spans", lambda *args: [])
+
+    def call_model(settings, role, instruction, content):
+        if role == "controller":
+            return "SAFE"
+        payload = json.loads(content)
+        response = responses[payload["fragments"][0]]
+        return json.dumps(response(payload) if callable(response) else response)
+
+    monkeypatch.setattr(dialogue, "_call_model", call_model)
 
 
 def test_webhook_authenticates_role_and_reuses_the_durable_inbox(client):
@@ -134,8 +156,15 @@ def test_queued_tomorrow_uses_message_date_after_minsk_midnight(client, monkeypa
             return cls(2026, 12, 7, 21, 15, tzinfo=timezone.utc).astimezone(tz)
 
     monkeypatch.setattr(dialogue, "datetime", FrozenDatetime)
-    monkeypatch.setattr(dialogue, "consult_model", lambda turn, missing: "Уточните дату поездки.")
     day = "2026-12-08"
+    def tomorrow(payload):
+        assert payload["message_dates"] == ["2026-12-07"]
+        return {"intent": "plan", "date_options": [{"start": day, "end": day}]}
+
+    fake_telegram_model(monkeypatch, {
+        "Хочу на экскурсию 2 человека": {"intent": "plan", "people": 2},
+        "завтра": tomorrow,
+    })
     departure = dict(key="one", date=day, price="180 BYN", seats="2", route="Несвиж",
                      title="Несвиж", photo="", url="https://viapol.by/test", cached=False, checked=day)
     monkeypatch.setattr(dialogue.catalog, "refresh", lambda db, cfg: [departure])
@@ -145,6 +174,7 @@ def test_queued_tomorrow_uses_message_date_after_minsk_midnight(client, monkeypa
             event = update(seq, 101, text)
             event["message"]["date"] = int(datetime(2026, 12, 7, 20, 45, tzinfo=timezone.utc).timestamp())
             assert ingress.accept(db, "public", event)
+    assert ingress.execute(ingress.claim("public"))
     assert ingress.execute(ingress.claim("public"))
     with store.connect() as db:
         profile = db.execute("SELECT state FROM cases").fetchone()["state"]
@@ -189,8 +219,15 @@ def test_partial_catalog_refresh_preserves_unseen_departure_and_its_check_time(c
         assert complete[0]["seats"] == "2"
 
 
-def test_slow_search_does_not_delay_second_case(client):
+def test_slow_search_does_not_delay_second_case(client, monkeypatch):
     started, proceed, finished = Event(), Event(), Event()
+    fake_telegram_model(monkeypatch, {
+        "Несвиж, нас 4, 2032-01-01": {
+            "intent": "plan", "route": "Несвиж", "people": 4,
+            "date_options": [{"start": "2032-01-01", "end": "2032-01-01"}],
+        },
+        "Help me choose a tour": {"intent": "clarify"},
+    })
 
     def search(db, cfg):
         started.set()
@@ -275,9 +312,18 @@ def test_crashed_last_attempt_exhausts_only_its_stream(client):
         assert row == {"attempts": 1, "failed": True}
 
 
-def test_midflight_change_supersedes_old_pick(client):
+@pytest.mark.parametrize("new_message", ["Нас пятеро", "Расскажите о Виаполе"])
+def test_midflight_input_preserves_only_independent_results(client, monkeypatch, new_message):
     started, proceed = Event(), Event()
     calls = []
+    fake_telegram_model(monkeypatch, {
+        "Несвиж, нас 4, 2032-01-01": {
+            "intent": "plan", "route": "Несвиж", "people": 4,
+            "date_options": [{"start": "2032-01-01", "end": "2032-01-01"}],
+        },
+        "Нас пятеро": {"intent": "plan", "people": 5},
+        "Расскажите о Виаполе": {"intent": "company"},
+    })
 
     def search(db, cfg):
         calls.append(True)
@@ -293,17 +339,25 @@ def test_midflight_change_supersedes_old_pick(client):
                             json=update(31, 101, "Несвиж, нас 4, 2032-01-01"))
         try:
             assert started.wait(3)
-            change = client.post("/internal/telegram/public/updates",json=update(32,101,"Нас пятеро"))
+            change = client.post("/internal/telegram/public/updates",json=update(32,101,new_message))
             assert change.status_code == 200
         finally:
             proceed.set()
         assert first.result().status_code == 200
     with store.connect() as db:
         case=db.execute("SELECT state FROM cases").fetchone()
-        assert case["state"]["people"] == 5 and case["state"]["options"] == []
         texts=[r["body"] for r in db.execute("SELECT body FROM messages WHERE author='ai' ORDER BY id")]
-        assert any("вас 5" in body for body in texts)
-        assert not any("Семейный Несвиж" in body for body in texts)
+        if new_message == "Нас пятеро":
+            assert case["state"]["people"] == 5 and case["state"]["options"] == []
+            assert not case["state"].get("previous_options")
+            assert any("вас 5" in body for body in texts)
+            assert not any("Семейный Несвиж" in body for body in texts)
+        else:
+            assert case["state"]["people"] == 4
+            assert [card["title"] for card in case["state"]["options"]] == ["Семейный Несвиж"]
+            assert len(texts) == 3
+            assert "Семейный Несвиж" in texts[1]
+        assert not db.execute("SELECT 1 FROM inbox WHERE event ? 'deferred_search'").fetchone()
 
 
 def test_only_current_healthcheck_can_set_available(client):

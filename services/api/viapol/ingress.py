@@ -6,7 +6,12 @@ from uuid import uuid4
 
 from psycopg.types.json import Jsonb
 
-from . import catalog, dialogue, failure_cycles, knowledge, routing, store
+from . import catalog, catalog_progress, combined_itinerary, dialogue, failure_cycles, knowledge, reply_stream, routing, store
+
+
+SEARCH_FIELDS = ("route", "start", "end", "date_options", "people", "party_sizes",
+                 "adults", "children", "budget", "combine")
+PUBLISHED_LISTS = ("options", "previous_options")
 
 
 def fields(update):
@@ -44,6 +49,7 @@ def accept(db, bot, update):
 
 def bind_tourist_turn(db, seq, update, stream):
     callback, message, chat, sender, text = fields(update)
+    text = routing.public_menu_text(text)
     if not text or routing.public_navigation(text):
         return
     lang = "en" if sender.get("language_code", "").startswith("en") else "ru"
@@ -55,9 +61,13 @@ def bind_tourist_turn(db, seq, update, stream):
     bind_turn(db, case, "public", seq, text, posted_at=posted_at)
 
 
-def accept_web(db, case, text, lang, program_context, mode=None):
+def accept_web(db, case, text, lang, program_context, mode=None, *, operation=None, identity=None):
     seq = str(db.execute("SELECT nextval('web_event_sequence') AS id").fetchone()["id"])
     event = {"lang": lang, "mode": mode}
+    if operation is not None:
+        event["operation"] = str(operation)
+    if identity is not None:
+        event["identity"] = identity
     if program_context:
         event["program_context"] = program_context
     db.execute("INSERT INTO inbox(bot,seq,event,stream_key) VALUES ('web',%s,%s,%s)",
@@ -67,14 +77,14 @@ def accept_web(db, case, text, lang, program_context, mode=None):
 
 def bind_turn(db, case, bot, seq, text, *, posted_at=None):
     posted_at = posted_at or datetime.now(timezone.utc)
-    part = {"text": text, "posted_at": posted_at.isoformat()}
     message_id = store.message(db, case["id"], "tourist", routing.tourist_turn_text(text, case["lang"]))
+    part = {"text": text, "posted_at": posted_at.isoformat(), "message_id": message_id}
     db.execute("UPDATE cases SET last_tourist=clock_timestamp() WHERE id=%s", (case["id"],))
     db.execute("""
         UPDATE inbox SET case_id=%s,work_text=%s,turn_parts=%s,phase='queued',created_at=clock_timestamp(),event=event || jsonb_build_object('public_input_id',%s::bigint)
         WHERE bot=%s AND seq=%s
     """, (case["id"], text, Jsonb([part]), message_id, bot, seq))
-    if case["mode"] != "ai" or text.startswith(("/", "pick:")):
+    if bot == "public" or case["mode"] != "ai" or text.startswith(("/", "pick:")):
         return
     # Only fold explicit trip constraints. Independent questions retain their own turn.
     probe = dialogue.understand({"text": text, "profile": {}, "posted_at": posted_at})
@@ -85,8 +95,8 @@ def bind_turn(db, case, bot, seq, text, *, posted_at=None):
     if not facts or probe["intent"] != "plan" or "?" in text:
         return
     previous = db.execute("""
-        SELECT bot,seq,work_text,turn_parts,failed FROM inbox
-        WHERE case_id=%s AND bot IN ('public','web') AND NOT done AND (bot,seq)!=(%s,%s)
+        SELECT * FROM inbox
+        WHERE case_id=%s AND bot='web' AND NOT done AND (bot,seq)!=(%s,%s)
         ORDER BY created_at DESC,seq::numeric DESC LIMIT 1
     """, (case["id"], bot, seq)).fetchone()
     if previous and previous["failed"]:
@@ -98,11 +108,16 @@ def bind_turn(db, case, bot, seq, text, *, posted_at=None):
         # Keep one original history entry per message. Local extraction applies
         # corrections in arrival order; replacing text via concatenation could
         # make a regex select the original number instead of the corrected one.
+        event = db.execute("SELECT event FROM inbox WHERE bot=%s AND seq=%s", (bot, seq)).fetchone()["event"]
+        request = {key: event.get(key) for key in ("operation", "identity")}
+        request["public_input_id"] = message_id
         db.execute("""
             UPDATE inbox SET turn_parts=%s,attempt_id=NULL,attempt_until=NULL,
-                   next_attempt=NULL,attempts=0,phase='queued',event=event || jsonb_build_object('public_input_id',%s::bigint) WHERE bot=%s AND seq=%s AND NOT failed
+                   next_attempt=NULL,attempts=0,phase='queued',event=event || %s
+            WHERE bot=%s AND seq=%s AND NOT failed
         """, (Jsonb([*(previous["turn_parts"] or [previous["work_text"]]),part]),
-              message_id,previous["bot"],previous["seq"]))
+              Jsonb(request),previous["bot"],previous["seq"]))
+        finish_progress(db, previous)
         db.execute("UPDATE inbox SET done=true WHERE bot=%s AND seq=%s", (bot,seq))
     elif not case["state"].get("options"):
         return
@@ -151,6 +166,7 @@ def claim(bot, *, stream=None, case_id=None):
             # able to call fail(). Expiry must consume that attempt as well.
             record_failure(db, row, store.config(db), exhausted=True)
         attempt = uuid4()
+        finish_progress(db, row)
         db.execute("""UPDATE inbox SET attempt_id=%s,attempt_until=now()+%s*interval '1 second',
                    attempts=attempts+1,phase='working' WHERE bot=%s AND seq=%s""",
                    (attempt,cfg["attempt_lease_seconds"],row["bot"],row["seq"]))
@@ -190,40 +206,157 @@ def held(db,item):
                       (item["bot"],item["seq"],item["attempt_id"])).fetchone()
 
 
+def finish_progress(db, item):
+    catalog_progress.finish(db, item)
+    reply_stream.finish(db, item)
+
+
 def complete(db,item):
     failure_cycles.succeeded(db,item["bot"],item["seq"])
     db.execute("""UPDATE inbox SET done=true,attempt_id=NULL,attempt_until=NULL,next_attempt=NULL
                   WHERE bot=%s AND seq=%s AND attempt_id=%s""",
                (item["bot"],item["seq"],item["attempt_id"]))
+    finish_progress(db, item)
 
 
 def turn_parts(item):
-    for part in item["turn_parts"] or [item["work_text"]]:
+    parts = item["turn_parts"] or [item["work_text"]]
+    for index, part in enumerate(parts):
+        latest_id = item["event"].get("public_input_id") if index == len(parts) - 1 else None
         if isinstance(part, str):
             # Older queued turns recorded only the text of each part.
-            yield part, item["created_at"]
+            yield part, item["created_at"], latest_id
         else:
-            yield part["text"], datetime.fromisoformat(part["posted_at"])
+            yield part["text"], datetime.fromisoformat(part["posted_at"]), part.get("message_id", latest_id)
 
 
-def calculate(case, cfg, item):
+def telegram_free_form(case, item):
+    return (item["bot"] == "public" and not item["event"].get("callback_query")
+            and not case["state"].get("manual")
+            and item["work_text"] is not None
+            and not item["work_text"].startswith(("/", "pick:", "keep:", "inspect:")))
+
+
+def authorize_turn(db, item, cfg):
+    if item["bot"] == "web":
+        identity = item["event"].get("identity")
+        kind = "web"
+    else:
+        _, _, chat, _, private_text = fields(item["event"])
+        identity = str(chat["id"]) if private_text else None
+        kind = "telegram"
+    return routing.channel_case_authorizer(db, kind, identity, cfg) if identity else lambda _: False
+
+
+def preferences_changed(before, after):
+    return any(before.get(key) != after.get(key) for key in SEARCH_FIELDS)
+
+
+def increase_selection_version(db, case):
+    case["selection_version"] = db.execute("""
+        UPDATE cases SET selection_version=selection_version+1 WHERE id=%s RETURNING selection_version
+    """, (case["id"],)).fetchone()["selection_version"]
+
+
+def acknowledge_preferences(case, context, item, provisional, result):
+    before, after = context["state"], result["profile"]
+    if (result["intent"] != "plan" or result.get("same_search") is False
+            or not (before.get("options") or provisional) or not preferences_changed(before, after)):
+        return
+    with store.connect() as db:
+        current = db.execute("SELECT * FROM cases WHERE id=%s FOR UPDATE", (case["id"],)).fetchone()
+        saved = held(db, item) if current else None
+        if (not saved or saved["event"].get("preference_acknowledged")
+                or current["mode"] == "human" or current["assignment_version"] != case["assignment_version"]
+                or current["selection_version"] != case["selection_version"]
+                or current["state"] != case["state"]):
+            return
+        t = {"lang": case["lang"]}
+        sizes = after.get("party_sizes")
+        if sizes and sizes != before.get("party_sizes"):
+            counts = ", ".join(str(size) for size in sizes)
+            note = dialogue.tr(t, f"Проверю места для составов группы: {counts}.",
+                               f"I’ll check availability for these group sizes: {counts}.")
+        elif after.get("people") and after["people"] != before.get("people"):
+            count = after["people"]
+            note = dialogue.tr(t, f"Учёл изменение: вас {count}. Проверю места для всей группы.",
+                               f"I’ve updated the group to {count}. I’ll check places for everyone.")
+        elif before.get("date_options") != after.get("date_options") or before.get("start") != after.get("start"):
+            note = dialogue.tr(t, "Учёл новые даты. Проверю выезды по обновлённым датам.",
+                               "I’ve updated your dates. I’ll check departures on those dates.")
+        else:
+            note = dialogue.tr(t, "Учёл новые пожелания. Перепроверю подходящие выезды.",
+                               "I’ve updated your preferences. I’ll check matching departures.")
+        routing.public(db, current, "ai", note)
+        increase_selection_version(db, case)
+        db.execute("""
+            UPDATE inbox SET event=event || '{"preference_acknowledged": true}'::jsonb WHERE bot=%s AND seq=%s
+        """, (item["bot"], item["seq"]))
+
+
+def deferred_search(db, case):
+    return db.execute("""
+        SELECT bot,seq,event,work_text FROM inbox
+        WHERE case_id=%s AND event ? 'deferred_search'
+        ORDER BY created_at DESC,seq::numeric DESC LIMIT 1
+    """, (case["id"],)).fetchone()
+
+
+def clear_deferred(db, row):
+    db.execute("UPDATE inbox SET event=event-'deferred_search' WHERE bot=%s AND seq=%s",
+               (row["bot"], row["seq"]))
+
+
+def forward_deferred(db, case, row):
+    if row:
+        routing.forward_to_owner(db, case, row["work_text"], message_id=row["event"].get("public_input_id"))
+        clear_deferred(db, row)
+
+
+def defer_search(db, case, item, turn):
+    if turn["intent"] != "plan":
+        return False
+    next_item = db.execute("""
+        SELECT bot,event,work_text FROM inbox WHERE case_id=%s AND NOT done AND (bot,seq)!=(%s,%s)
+        ORDER BY created_at,seq::numeric,bot LIMIT 1
+    """, (case["id"], item["bot"], item["seq"])).fetchone()
+    if not next_item or not telegram_free_form(case | {"state": turn["profile"]}, next_item):
+        return False
+    result = {key: turn[key] for key in ("intent", "profile", "reply", "cards", "actions") if key in turn}
+    db.execute("""
+        UPDATE inbox SET event=event || jsonb_build_object('deferred_search', %s::jsonb) WHERE bot=%s AND seq=%s
+    """, (Jsonb(result), item["bot"], item["seq"]))
+    return True
+
+
+def calculate(case, cfg, item, *, published_profile=None, on_interpretation=None, origin=None, group=None):
     parts = list(turn_parts(item))
     profile=dict(case["state"])
     mode = item["event"].get("mode") if item["bot"] == "web" else None
     if mode and cfg["conversation"]["allow_mode_switch"]:
         profile["manual"] = mode == "manual"
-    for text, posted_at in parts[:-1]:
-        profile = dialogue.understand({"text": text, "profile": profile, "posted_at": posted_at})["profile"]
-    text, posted_at = parts[-1]
+    model_messages = []
+    if telegram_free_form(case, item):
+        model_messages = [(text, posted_at) for text, posted_at, _ in parts]
+    else:
+        for text, posted_at, _ in parts[:-1]:
+            profile = dialogue.understand({"text": text, "profile": profile, "posted_at": posted_at})["profile"]
+    text, posted_at, _ = parts[-1]
     with store.connect() as io:
         io.autocommit=True
         def progress(phase):
-            io.execute("UPDATE inbox SET phase=%s WHERE bot=%s AND seq=%s AND attempt_id=%s",
-                       (phase,item["bot"],item["seq"],item["attempt_id"]))
+            catalog_progress.report(io, case, item, phase)
+        on_reply = None
+        public_generation = bool(model_messages) or item["bot"] == "web" and not text.startswith("/")
+        if origin is not None and public_generation and dialogue.reply_stream_configured(cfg):
+            on_reply = reply_stream.reporter(io, origin, item, group)
         with catalog.report_progress(progress):
-            return dialogue.build_graph(io).invoke({
+            return dialogue.build_graph(io, on_interpretation=on_interpretation, on_reply=on_reply).invoke({
                 "text":text, "posted_at":posted_at, "lang":case["lang"], "profile":profile,"cfg":cfg,
                 "case_id":case["id"], "program_context":item["event"].get("program_context"),
+                "telegram":item["bot"] == "public", "model_messages":model_messages,
+                "provisional_search":published_profile is not None, "published_profile":published_profile,
+                "provisional_reply":on_reply is not None,
             })
 
 
@@ -239,6 +372,7 @@ def execute(item):
             if not row:
                 return False
             case_id=row["case_id"]
+            item["case_id"]=case_id
             item["work_text"]=row["work_text"]
             item["turn_parts"]=row["turn_parts"]
             item["event"]=row["event"]
@@ -264,30 +398,84 @@ def execute(item):
         if requested_lang and requested_lang != case["lang"]:
             case["lang"] = requested_lang
             db.execute("UPDATE cases SET lang=%s WHERE id=%s", (requested_lang,case_id))
+        deferred = deferred_search(db, case)
         if case["mode"]=="human":
-            for text, _ in turn_parts(item):
-                routing.forward_to_owner(db,case,text)
+            forward_deferred(db, case, deferred)
+            for text, _, message_id in turn_parts(item):
+                routing.forward_to_owner(db,case,text,message_id=message_id)
             complete(db,item)
             return True
         cfg=store.config(db)
-    pending = knowledge.begin(cfg, case, item["work_text"])
+        authorize = authorize_turn(db, item, cfg)
+        group = combined_itinerary.snapshot(db, case, authorize=authorize)
+        if group and deferred:
+            clear_deferred(db, deferred)
+            deferred = None
+    earlier = deferred["event"]["deferred_search"] if deferred else None
+    visible = routing.visible_itinerary_options(case["state"], group)
+    context = case | {"state": combined_itinerary.profile(visible, group)}
+    if earlier:
+        profile = {key: value for key, value in earlier["profile"].items() if key not in PUBLISHED_LISTS}
+        profile.update({key: case["state"][key] for key in PUBLISHED_LISTS if key in case["state"]})
+        context = case | {"state": profile}
+    model_turn = telegram_free_form(context, item)
+    pending = None if model_turn else knowledge.begin(cfg, context, item["work_text"])
     with heartbeat(item):
-        turn=calculate(case,cfg,item)
+        def on_interpretation(result):
+            nonlocal pending
+            if result["intent"] in {"program", "company"}:
+                pending = knowledge.begin(cfg, context, item["work_text"])
+            acknowledge_preferences(case, context, item, earlier, result)
+
+        turn=calculate(context,cfg,item,published_profile=case["state"] if earlier else None,
+                       on_interpretation=on_interpretation, origin=case, group=group)
         fragment, delayed = knowledge.read_initial(cfg, pending)
     after_publish = None
     with store.connect() as db:
-        current=db.execute("SELECT * FROM cases WHERE id=%s FOR UPDATE",(case_id,)).fetchone()
-        if not current or not held(db,item):
+        ids = group["case_ids"] if group else [case_id]
+        locked = {row["id"]: row for row in db.execute(
+            "SELECT * FROM cases WHERE id=ANY(%s::bigint[]) ORDER BY id FOR UPDATE", (ids,))}
+        current = locked.get(case_id)
+        saved = held(db,item) if current else None
+        if not saved:
             return False
         if current["mode"]=="human":
-            for text, _ in turn_parts(item):
-                routing.forward_to_owner(db,current,text)
-        elif (current["assignment_version"],current["selection_version"],current["state"]) != (
-              case["assignment_version"],case["selection_version"],case["state"]):
+            forward_deferred(db, current, deferred)
+            for text, _, message_id in turn_parts(item):
+                routing.forward_to_owner(db,current,text,message_id=message_id)
+        elif (current["assignment_version"],current["selection_version"],current["mode"],current["state"]) != (
+              case["assignment_version"],case["selection_version"],case["mode"],case["state"]):
             db.execute("UPDATE inbox SET attempt_id=NULL,attempt_until=NULL WHERE bot=%s AND seq=%s",
                        (item["bot"],item["seq"]))
+            finish_progress(db, item)
             return False
         else:
+            if earlier:
+                same_search = model_turn and turn["intent"] == "plan" and turn.get("same_search") is not False
+                if not same_search:
+                    if preferences_changed(current["state"], earlier["profile"]):
+                        increase_selection_version(db, current)
+                    routing.publish_turn(db,current,deferred["work_text"],cfg,earlier,
+                                         message_id=deferred["event"].get("public_input_id"))
+                    current["state"] = earlier["profile"]
+                    if earlier["profile"].get("contact_offered"):
+                        turn["profile"]["contact_offered"] = True
+                    if earlier["profile"].get("phone"):
+                        turn["profile"].setdefault("phone", earlier["profile"]["phone"])
+                    if "cards" in turn and turn["intent"] == "plan":
+                        if earlier["profile"].get("options"):
+                            turn["profile"]["previous_options"] = earlier["profile"]["options"]
+                    else:
+                        for field in PUBLISHED_LISTS:
+                            if field in earlier["profile"]:
+                                turn["profile"][field] = earlier["profile"][field]
+                clear_deferred(db, deferred)
+            if model_turn and group is None and defer_search(db, current, item, turn):
+                complete(db,item)
+                return True
+            if (item["bot"] == "public" and not saved["event"].get("preference_acknowledged")
+                    and preferences_changed(current["state"], turn["profile"])):
+                increase_selection_version(db, current)
             if pending and not knowledge.current_source(store.config(db), pending[0]):
                 fragment, delayed, pending = None, False, None
             if turn.get("answer_basis", {}).get("staff_confirmation"):
@@ -301,7 +489,26 @@ def execute(item):
                     turn['handoff'] = False
                 elif excerpt and excerpt not in turn["reply"]:
                     turn["reply"] += "\n" + excerpt
-            answer = routing.publish_turn(db,current,item["work_text"],cfg,turn)
+            try:
+                itinerary = combined_itinerary.publish(
+                    db, current, group, turn, authorize=authorize_turn(db, item, cfg),
+                )
+            except combined_itinerary.StaleItinerary:
+                db.execute("""
+                    UPDATE inbox SET attempt_id=NULL,attempt_until=NULL,attempts=GREATEST(attempts-1,0)
+                    WHERE bot=%s AND seq=%s
+                """, (item["bot"], item["seq"]))
+                finish_progress(db, item)
+                return "recalculate"
+            origin = turn.get("itinerary_move_from") or {}
+            handoff_case = locked.get(origin.get(combined_itinerary.OWNER))
+            scope = routing.public_itinerary_scope.set(itinerary["id"] if itinerary else None)
+            try:
+                answer = routing.publish_turn(db,current,item["work_text"],cfg,turn,
+                                              message_id=item["event"].get("public_input_id"),
+                                              itinerary=itinerary, handoff_case=handoff_case)
+            finally:
+                routing.public_itinerary_scope.reset(scope)
             after_publish = knowledge.persist(db,current,cfg,pending,fragment,delayed,answer,
                                               item["event"].get("public_input_id"))
         complete(db,item)
@@ -324,6 +531,7 @@ def record_failure(db, row, cfg, exhausted):
     db.execute("""UPDATE inbox SET failed=%s,attempt_id=NULL,attempt_until=NULL,
                next_attempt=now()+%s*interval '1 minute' WHERE bot=%s AND seq=%s""",
                (exhausted,limits["recovery_interval_minutes"],row["bot"],row["seq"]))
+    finish_progress(db, row)
     if exhausted:
         failure_cycles.exhausted(db,row["bot"],row["seq"])
         if row["case_id"] and not row["delay_notified"]:
@@ -346,7 +554,7 @@ def process_one(bot, *, stream=None, case_id=None):
         return {"processed": False}
     try:
         result = execute(item)
-        return {"processed": result, "case_id": item["case_id"], "claimed": True}
+        return {"processed": result is True or result == "recalculate", "case_id": item["case_id"], "claimed": True}
     except Exception:
         fail(item)
         return {"processed": False, "retry": True, "claimed": True}

@@ -35,7 +35,8 @@ let context = null;
 let currentStream;
 let pendingLink;
 let flash = '';
-let phase = '';
+let progress = null;
+let responseDraft;
 let creatingSession;
 let sending = false;
 let flushing = false;
@@ -53,7 +54,16 @@ function status(key) {
 
 function renderStatus() {
   const notice = !store.persistent ? 'storageUnavailable' : '';
-  $('status').textContent = (flash || phase || notice) ? t(flash || phase || notice) : '';
+  const combineResult = ['combinedCases', 'combinedConflict', 'combineUnavailable'].includes(flash);
+  const label = (combineResult && progress?.phase) || flash || progress?.phase || notice;
+  $('status').textContent = label ? t(label) : '';
+}
+
+function applyProgress(data) {
+  const phase = data.phase === 'idle' ? '' : data.phase;
+  progress = {...data, phase};
+  if (flash === 'offline' || (flash === 'sent' && phase && phase !== 'queued')) flash = '';
+  renderStatus();
 }
 
 function postToParent(message) {
@@ -98,10 +108,32 @@ function append(message) {
   const content = $('content');
   const follow = content.scrollHeight - content.scrollTop - content.clientHeight < 100;
   const element = messageElement(message, t);
-  $('history').append(element);
+  $('history').insertBefore(element, responseDraft || null);
   $('intro').hidden = true;
   cursor = message.id;
   if (['staff', 'admin'].includes(message.author)) observer.observe(element);
+  if (follow) content.scrollTop = content.scrollHeight;
+}
+
+function applyResponseDraft(draft) {
+  if (!draft) {
+    responseDraft?.remove();
+    responseDraft = null;
+    return;
+  }
+  const content = $('content');
+  const follow = content.scrollHeight - content.scrollTop - content.clientHeight < 100;
+  if (responseDraft?.dataset.draft !== draft.id) {
+    responseDraft?.remove();
+    responseDraft = tag('article');
+    responseDraft.className = 'ai';
+    responseDraft.dataset.draft = draft.id;
+    responseDraft.setAttribute('aria-live', 'off');
+    responseDraft.append(tag('small', t('ai')), document.createTextNode(''));
+    $('history').append(responseDraft);
+    $('intro').hidden = true;
+  }
+  responseDraft.lastChild.textContent = draft.text;
   if (follow) content.scrollTop = content.scrollHeight;
 }
 
@@ -168,6 +200,7 @@ function stopStream() {
   clearTimeout(refreshTimer);
   currentStream?.abort();
   currentStream = null;
+  applyResponseDraft(null);
 }
 
 function setActive(history) {
@@ -180,7 +213,7 @@ function setActive(history) {
     suggestedActions = [];
     renderActions();
     comparing = false;
-    phase = '';
+    progress = null;
     observer.disconnect();
     $('history').replaceChildren();
     $('intro').hidden = false;
@@ -190,7 +223,12 @@ function setActive(history) {
     renderOptions();
   }
   applyHistory(history);
+  if (!currentStream) {
+    if (history.progress) applyProgress(history.progress);
+    applyResponseDraft(history.draft);
+  }
   if (changed) {
+    renderStatus();
     restoreDraft();
     renderPending();
     renderNotices();
@@ -284,7 +322,7 @@ async function flushPending() {
       if (accepted || !sendable) {
         store.patch('pending', operation);
         if (!accepted && activeCase === id) status('expired');
-        if (accepted && activeCase === id && (!phase || phase === 'queued')) {
+        if (accepted && activeCase === id && (!progress?.phase || progress.phase === 'queued')) {
           status('sent');
           setTimeout(() => { if (flash === 'sent') status(''); }, reconnectDelay);
         }
@@ -362,19 +400,26 @@ function scheduleRefresh() {
 async function refresh() {
   if (refreshing || !navigator.onLine || activeCase == null) return;
   const id = activeCase;
+  const previousProgress = progress;
   refreshing = true;
   try {
     const history = await api.json(historyUrl(id, cursor));
-    if (activeCase === id) applyHistory(history);
+    if (activeCase === id) {
+      applyHistory(history);
+      if (!currentStream && progress === previousProgress) {
+        if (history.progress) applyProgress(history.progress);
+        applyResponseDraft(history.draft);
+      }
+    }
   } catch {}
   finally { refreshing = false; }
 }
 
 function handleEvent(event, data) {
   if (event === 'progress') {
-    phase = data.phase === 'idle' ? '' : data.phase;
-    if (flash === 'offline' || (flash === 'sent' && phase && phase !== 'queued')) flash = '';
-    renderStatus();
+    applyProgress(data);
+  } else if (event === 'draft') {
+    applyResponseDraft(data);
   } else if (event === 'notice') {
     noticeCursor = Math.max(noticeCursor, data.id);
     store.write('noticeCursor', noticeCursor);
@@ -415,6 +460,7 @@ async function listen() {
   } finally {
     if (currentStream === controller) {
       currentStream = null;
+      applyResponseDraft(null);
       if (navigator.onLine) reconnectTimer = setTimeout(resume, reconnectDelay);
     }
   }
@@ -562,7 +608,26 @@ $('lang').onchange = () => {
   store.write('lang', lang);
   language();
 };
-$('case-switch').onchange = () => switchCase(Number($('case-switch').value));
+$('case-switch').onchange = async () => {
+  const choice = $('case-switch').value;
+  if (!choice.startsWith('combine:')) {
+    await switchCase(Number(choice));
+    return;
+  }
+  const original = activeCase;
+  const target = Number(choice.slice('combine:'.length));
+  showCases(cases, activeCase, t);
+  try {
+    const result = await api.json(`/v1/cases/${target}/combine?source=${original}`, {});
+    if (activeCase !== original || result.case !== original) return;
+    const history = await api.json(historyUrl(original));
+    if (activeCase !== original) return;
+    setActive(history);
+    status(history.actions.some(action => action.action.startsWith('keep:')) ? 'combinedConflict' : 'combinedCases');
+  } catch {
+    if (activeCase === original) status('combineUnavailable');
+  }
+};
 $('text').oninput = draftChanged;
 $('compose').onsubmit = event => {
   event.preventDefault();

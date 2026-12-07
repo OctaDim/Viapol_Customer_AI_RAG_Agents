@@ -117,7 +117,7 @@ def create(s3, cfg, operation):
         path = Path(work, "archive.enc")
         with path.open("wb") as encrypted:
             with subprocess.Popen(["pg_dump", "--format=custom", "--no-password",
-                                   "--exclude-schema=viapol_restore_state"],
+                                   "--exclude-schema=viapol_restore_state", "--exclude-table=*.viapol_installation_pending"],
                                   stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=database_env(source)) as proc:
                 try:
                     for block in iter(lambda: proc.stdout.read(BLOCK), b""):

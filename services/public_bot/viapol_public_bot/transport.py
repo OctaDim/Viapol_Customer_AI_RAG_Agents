@@ -6,14 +6,17 @@ from aiogram import Bot
 from aiogram.client.session.aiohttp import AiohttpSession
 from aiogram.client.telegram import TelegramAPIServer
 from aiogram.exceptions import TelegramAPIError, TelegramBadRequest, TelegramNetworkError, TelegramServerError
-from aiogram.methods import AnswerCallbackQuery, SendMessage, SendPhoto
+from aiogram.methods import AnswerCallbackQuery, DeleteMessage, EditMessageText, SendMessage, SendMessageDraft, SendPhoto
 
 from .settings import load
 
 ROLE = "public"
 METHODS = {
     "answerCallbackQuery": AnswerCallbackQuery,
+    "deleteMessage": DeleteMessage,
+    "editMessageText": EditMessageText,
     "sendMessage": SendMessage,
+    "sendMessageDraft": SendMessageDraft,
     "sendPhoto": SendPhoto,
 }
 log = logging.getLogger(__name__)
@@ -125,13 +128,19 @@ async def deliver_one(cmd, bot, api, *, retry_seconds, request_timeout):
         method = METHODS[cmd["method"]](**cmd["args"])
         try:
             result = await bot(method, request_timeout=request_timeout)
-        except TelegramBadRequest:
-            if cmd["method"] != "sendPhoto":
+        except TelegramBadRequest as error:
+            detail = error.message.casefold()
+            if cmd["method"] == "deleteMessage" and "message to delete not found" in detail:
+                result = True
+            elif cmd["method"] == "editMessageText" and "message is not modified" in detail:
+                result = True
+            elif cmd["method"] == "sendPhoto":
+                args = cmd["args"]
+                fallback = SendMessage(chat_id=args["chat_id"], text=args["caption"],
+                                       reply_markup=args.get("reply_markup"))
+                result = await bot(fallback, request_timeout=request_timeout)
+            else:
                 raise
-            args = cmd["args"]
-            fallback = SendMessage(chat_id=args["chat_id"], text=args["caption"],
-                                   reply_markup=args.get("reply_markup"))
-            result = await bot(fallback, request_timeout=request_timeout)
         message_id = getattr(result, "message_id", None)
         if isinstance(message_id, int):
             receipt["message_id"] = message_id

@@ -1,10 +1,12 @@
 import hashlib
 import os
 import secrets
+import sys
 from argon2 import PasswordHasher
 from argon2.exceptions import InvalidHashError, VerificationError
 import tomllib
 from pathlib import Path
+from uuid import uuid4
 
 import psycopg
 from psycopg.rows import dict_row
@@ -30,29 +32,91 @@ def local_defaults(*, include_local=True):
     return data
 
 
-def setup(*, recovering=False):
-    from .migrate import upgrade
-    from .recovery import holding
+def require_installation(db):
+    from .installation import configured
+
+    if identity := configured():
+        return identity.require(db)
+    return None
+
+
+def setup(*, adopting=False, recovering=False):
+    from .installation import Binding, mismatch, startup
+    from .migrate import head, revisions, startup_connection, upgrade
+    from .recovery import review
     from .staff_access import register_bound_staff
-    with connect() as db:
-        db.execute("SELECT pg_advisory_xact_lock(58291343)")
-        if not recovering and holding(db):
-            raise RuntimeError("Восстановленная БД закрыта до сверки. Выполните ./run recovery status.")
-        upgrade()
-        db.execute("SELECT pg_advisory_xact_lock(58291340)")
-        row = db.execute("SELECT value FROM settings").fetchone()
-        if row is None:
-            cfg = local_defaults()
-            db.execute("INSERT INTO settings(value) VALUES (%s)", (Jsonb(cfg),))
-            sync_staff(db, cfg)
-        else:
-            # A release can introduce a setting. A restart preserves all values
-            # already saved by an administrator.
-            defaults = local_defaults(include_local=False)
-            cfg = fill_missing(row["value"], defaults)
-            if cfg != row["value"]:
-                db.execute("UPDATE settings SET value=%s,revision=revision+1", (Jsonb(cfg),))
-        register_bound_staff(db)
+    dsn = os.environ["VIAPOL_DATABASE_URL"]
+    with startup() as identity, startup_connection(dsn) as (connection, db):
+        with connection.begin():
+            restored = review(db)
+            if recovering and (not restored or not restored["dump_restored"] or restored["released_at"]):
+                raise RuntimeError("Нет загруженного архива, ожидающего сверки")
+            if not recovering and restored and not restored["released_at"]:
+                raise RuntimeError("Восстановленная БД закрыта до сверки. Выполните ./run recovery status.")
+            binding = identity.prepare(db, ROOT, adopt=adopting, recovering=recovering) if identity else None
+            if binding and binding.pending and not recovering:
+                identity.remember_pending(db, binding)
+
+        with connection.begin():
+            if revisions(db) != [head()]:
+                if binding and not recovering and not (binding.pending and binding.pending["empty"]):
+                    from .jobs import backup_application
+
+                    saved = db.execute("SELECT value FROM settings WHERE id").fetchone()
+                    if saved is None:
+                        raise mismatch(db, "отсутствуют ранее загруженные настройки; восстановите их из проверенной копии")
+                    backup = (saved["value"].get("backup") or local_defaults()["backup"])["application"]
+                    archive = backup_application(backup, f"before-schema-upgrade:{uuid4()}", prune=False)
+                    if not isinstance(archive, dict) or not archive.get("archive_id"):
+                        raise RuntimeError("Перед обновлением схемы требуется проверенная резервная копия PostgreSQL")
+                    print(f"Резервная копия до обновления схемы · {archive['archive_id']}", file=sys.stderr)
+                upgrade(connection)
+            if binding:
+                db.execute("""
+                    INSERT INTO installation_identity(installation_id) VALUES(%s) ON CONFLICT(id) DO NOTHING
+                """, (binding.installation_id,))
+                if binding.pending and not recovering:
+                    db.execute("DROP TABLE viapol_installation_pending")
+
+        if binding and (binding.pending is not None or identity.load() is None):
+            identity.save(Binding(binding.installation_id))
+
+        with connection.begin():
+            marker = identity.require(db) if identity else None
+            db.execute("SELECT pg_advisory_xact_lock(58291340)")
+            row = db.execute("SELECT value FROM settings").fetchone()
+            if row is None:
+                if marker and marker["initialized"]:
+                    raise mismatch(db, "отсутствуют ранее загруженные настройки; восстановите их из проверенной копии")
+                cfg = local_defaults()
+                db.execute("INSERT INTO settings(value) VALUES (%s)", (Jsonb(cfg),))
+                sync_staff(db, cfg)
+            else:
+                # A release can introduce a setting. A restart preserves all values
+                # already saved by an administrator.
+                defaults = local_defaults(include_local=False)
+                cfg = fill_missing(row["value"], defaults)
+                if cfg != row["value"]:
+                    db.execute("UPDATE settings SET value=%s,revision=revision+1", (Jsonb(cfg),))
+            register_bound_staff(db)
+            if marker and not marker["initialized"]:
+                db.execute("UPDATE installation_identity SET initialized=true WHERE id")
+
+
+def ready(db):
+    from .installation import database_binding, mismatch
+    from .migrate import head, revisions
+    from .recovery import review
+
+    if database_binding(db) is None:
+        raise mismatch(db, "привязка отсутствует; используйте ./run init, для старой БД добавьте --adopt-existing")
+    marker = require_installation(db)
+    restored = review(db)
+    if restored and not restored["released_at"]:
+        raise RuntimeError("Восстановленная БД закрыта до сверки. Выполните ./run recovery status.")
+    if (not marker["initialized"] or revisions(db) != [head()]
+            or db.execute("SELECT 1 FROM settings WHERE id").fetchone() is None):
+        raise RuntimeError("Прикладная БД не готова. Выполните ./run init.")
 
 
 def fill_missing(saved, defaults):

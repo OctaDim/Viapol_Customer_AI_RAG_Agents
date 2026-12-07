@@ -85,12 +85,13 @@ def prepare(db, record, verified, staff_chats):
     """, (record["planned"],))
     db.execute("UPDATE outbox SET status='revoked' WHERE bot='staff' AND status='ready' AND NOT(target=ANY(%s::bigint[]))",
                (permitted,))
+    db.execute("UPDATE outbox SET status='superseded' WHERE method='sendMessageDraft' AND status='ready'")
     db.execute("""
         UPDATE outbox SET status='restore_review',lease=NULL,deadline=NULL,send_started=false
         WHERE status='ready' AND (NOT %s OR send_started OR failure_outcome='unknown')
     """, (record["planned"],))
     db.execute("""
-        UPDATE inbox SET attempt_id=NULL,attempt_until=NULL,
+        UPDATE inbox SET attempt_id=NULL,attempt_until=NULL,event=event-'response_draft',
             phase=CASE WHEN %s THEN phase ELSE 'restore_review' END, failed=NOT %s OR failed
         WHERE NOT done
     """, (record["planned"], record["planned"]))
@@ -137,6 +138,7 @@ def handle(args):
             raise SystemExit("Эта база не помечена как восстановленная")
         if action == "status":
             return status(db, record)
+        store.require_installation(db)
         if not record["dump_restored"] or record["released_at"]:
             raise SystemExit("Архив ещё не загружен или сверка уже завершена")
         if action == "prepare":

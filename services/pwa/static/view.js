@@ -38,6 +38,17 @@ export function showCases(cases, activeCase, t) {
     option.value = id;
     control.append(option);
   }
+  if (activeCase != null && cases.length > 1) {
+    const combine = tag('optgroup');
+    combine.label = t('combineCases');
+    for (const id of cases) {
+      if (id === activeCase) continue;
+      const option = tag('option', t('combineWith') + id);
+      option.value = 'combine:' + id;
+      combine.append(option);
+    }
+    control.append(combine);
+  }
   control.value = activeCase ?? '';
 }
 
