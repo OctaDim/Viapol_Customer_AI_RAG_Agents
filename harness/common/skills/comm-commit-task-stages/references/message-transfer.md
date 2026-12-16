@@ -1,5 +1,9 @@
 # Transfer Git/PR text as data
 
+For each new commit, write the subject and any message body in English
+regardless of the conversation, draft, or recent commit language. Keep names,
+paths, identifiers, and standard Git trailers verbatim.
+
 Use a structured tool/API parameter without constructing shell code. With CLI,
 write text safely as file data; use the body's body-file option or git commit -F.
 Create the file without executable substitutions. Pass paths and titles safely too.

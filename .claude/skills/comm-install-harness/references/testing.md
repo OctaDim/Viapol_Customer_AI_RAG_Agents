@@ -1,5 +1,7 @@
 # Tests
 
+До итогового полного прогона для созданного или изменённого Python-кода прочитай файл `harness/common/skills/comm-run-project-checks/references/python-static-checks.md`.
+
 Python 3.9+, uv; reuse .venv. From the confirmed root:
 
 ```sh

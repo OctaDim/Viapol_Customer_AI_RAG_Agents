@@ -7,7 +7,9 @@ description: Use when creating or completing a PR, selecting squash-merge or rem
 
 Inputs: repository, head/base and authorized scope.
 
-Before creation show and await one explicit choice:
+For an explicitly adopted work-branch-to-`main` route, before preparing the PR
+read `harness/common/skills/comm-process-pull-request/references/checked-main.md`.
+For all other routes, before creation show and await one explicit choice:
 
 1. Обычный PR (pull request)
 2. PR (pull request) + squash-merge

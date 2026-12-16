@@ -7,22 +7,12 @@ description: Use when resuming deferred branch work, synchronizing with integrat
 
 Inputs: task, repository/branch, agreed dependencies and authorized update.
 
-1. Прочитай файл `harness/common/skills/comm-commit-task-stages/references/work-safety.md`
-   перед изменением. Затем прочитай файл `harness/common/skills/comm-verify-project-facts/references/git-base-state.md`
-   for identity, fresh target and recorded SHAs. Inspect divergence and both changesets.
-2. Перед выбором способа сохранить изменения прочитай файл `harness/common/skills/comm-update-git-branch/references/methods.md`.
-   Agree unresolved choices; a necessary feature dependency never excuses stale
-   integration. Incorporate missing target changes before resumed implementation.
-3. При явном конфликте или пересечении смысла изменений прочитай файл `harness/common/skills/comm-update-git-branch/references/conflicts.md`. Unknown intent/authority blocks dependent edits.
-4. Verify saved behavior with the combined affected contracts on the resulting
-   stable revision. Use comm-test-project-behavior, comm-assess-project-tests and
-   comm-run-project-checks for application changes; harness checks use comm-validate-harness-instructions separately.
-   Old green results do not verify the new version.
-5. Recheck the target before final checks/integration under the base-state owner.
-   Finish with labeled fields `old=<full SHA or unknown>`,
-   `target=<full SHA or unknown>`, `result=<full SHA or not created>`,
-   preservation, executed checks and gaps.
+1. Before changes read `harness/common/skills/comm-commit-task-stages/references/work-safety.md` and `harness/common/skills/comm-verify-project-facts/references/git-base-state.md`. Verify the target and inspect divergence and both changesets.
+2. For the adopted direct-to-main route, read `harness/common/skills/comm-update-git-branch/references/checked-main.md` before fast-forwarding local main. Before choosing another preservation method read `harness/common/skills/comm-update-git-branch/references/methods.md`. Agree unresolved choices; incorporate required target changes before resuming work.
+3. On conflicts or semantic overlap read `harness/common/skills/comm-update-git-branch/references/conflicts.md`. Stop dependent edits if intent or authority is unclear.
+4. Recheck the target; verify combined behavior on the result via comm-test-project-behavior, comm-assess-project-tests and comm-run-project-checks for apps, or comm-validate-harness-instructions for harness.
 
-Done: work is compatible with the checked integration version, or a precise stop.
-No push/PR/merge/deletion or local mutation within PR operations is granted.
-Protected-harness changes retain inbox gates.
+Если обновлённая ветка содержит миграции БД, перед их проверкой прочитай файл
+`harness/common/skills/comm-verify-database-migrations/SKILL.md`.
+
+Report `old=<SHA or unknown>`, `target=<SHA or unknown>`, `result=<SHA or not created>`, preserved work, checks and gaps. Authorizations for remote actions, PR, local mutation during PR and protected harness remain separate.

@@ -1,11 +1,12 @@
 ---
 name: comm-commit-task-stages
-description: Use when deciding when to commit repository work, including ideation, brainstorming, planning, implementation, verification, fixes and documentation.
+description: Use when preparing any local Git commit or deciding when to commit repository work, including ideation, brainstorming, planning, implementation, verification, fixes and documentation.
 ---
 
 # Commit completed results
 
-Use compound-engineering:ce-commit for every local commit.
+Use `compound-engineering:ce-commit` for every local commit in every development
+workflow and when no workflow has been selected.
 
 Commit completed tasks or substantive independently useful, verified substages.
 Labels, task entry, answers, turns, small edits and passing checks alone are

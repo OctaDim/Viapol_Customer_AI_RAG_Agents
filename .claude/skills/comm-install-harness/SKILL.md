@@ -15,6 +15,9 @@ project-only is unsupported.
    target-root startup check and two isolated-mode/negative checks.
 4. Перед установкой или запуском тестов прочитай файл `harness/common/skills/comm-install-harness/references/testing.md`;
    preserve differing target configuration and use uv for Python dependencies.
+5. При подключении Common Harness к новому проекту прочитай файл
+   `harness/common/skills/comm-agree-github-actions-workflow/SKILL.md` для оценки CI.
+   Продолжай согласованную установку независимо от решения о CI.
 
 Done: chosen mode works without source-project/global-author dependencies,
 existing project preserved, repeat startup unchanged, resources/links and actual

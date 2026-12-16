@@ -1,11 +1,13 @@
 ---
 name: comm-test-project-behavior
-description: Use when adding, fixing or changing application code/files; excludes harness mechanisms.
+description: Use when adding, fixing, changing or migrating application behavior; excludes harness mechanisms.
 ---
 
 # Test behavior
 
 Inputs: contract, scope, revision/environment, checks.
+
+При переносе приложения или смене реализации проверь сохраняемое поведение и старые состояния. Перед выбором сценариев приёмки прочитай файл `harness/common/skills/comm-test-project-behavior/references/migration-acceptance.md`.
 
 1. Identify each change's contract/regression risk; size grants no exemption.
    Reuse sufficient tests; add/adapt gaps. For test design use
@@ -22,5 +24,7 @@ Inputs: contract, scope, revision/environment, checks.
    never omit testing. Missing authority blocks dependent work.
 6. Before finishing run the entire relevant set and assess coverage using
    `comm-run-project-checks`.
+
+При создании или изменении Python-кода прочитай файл `harness/common/skills/comm-run-project-checks/references/python-static-checks.md` перед проверкой первого завершённого изменения. Применяй указанную процедуру в ходе разработки.
 
 Done: evidence supports the contract; disclose gaps. Harness procedures stay separate.
