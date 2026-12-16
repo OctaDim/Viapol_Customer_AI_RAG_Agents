@@ -1,79 +1,83 @@
 # INBOX procedure
 
 Use common/inbox for all common changes and project/inbox for project mechanism.
-Save authorized application ideas, research, decisions, specs, plans, handoffs
-and check results in permanent project categories with factual statuses.
-Authorization to save excludes moving or cleaning existing material. Classify
-parent operations by contents. Mixed mechanism stays protected. Clarify unknown
-purpose. Skills cannot override these boundaries.
-
-Use comm-protect-harness-evidence for evidence and report changes. Only startup
-may create an absent neutral project from the approved skeleton without INBOX.
-Preserve existing projects and the shared template.
+Save authorized application records in permanent project categories with factual
+statuses. Ask before moving or cleaning. Classify parent operations by contents,
+protect mixed mechanism, clarify unknown purpose. Use comm-protect-harness-evidence
+for evidence and reports. Only startup may create an absent neutral project from
+the approved skeleton without INBOX. Preserve existing projects and the template.
 
 Creation, execution (including tests), publication and bypass need separate
-permission. Reuse granted stages. A path, number, deadline or error alone grants
-none. Direct bypass needs an explicit request naming material, paths and
-operation, a separate agent question, then an unequivocal yes. Check dialogue.
-Prior consent, skill invocation, deadlines and operation permission cannot
-replace this sequence. Reuse the pair only within its scope. Respect refusals.
-Only explicit user revocation changes the sequence. Checks, publication,
-protected inputs and template decisions still apply.
+permission. Reuse granted stages. Paths, numbers, deadlines, errors and skill
+invocation grant nothing. For bypass, require a request naming materials, paths
+and operation, then a separate question and unequivocal yes. Respect refusals.
+Only explicit revocation changes this sequence. Checks, protected inputs and template decisions still apply.
 
-Register in harness/<package>/inbox/YYYY-MM-DD-meaning/ using the actual creation
-date. Disambiguate by meaning. Record need time, circumstances, cause, problem,
-result, target project, baseline versions and artifact inventory. Include
-applicable Git SHA and file hashes. Include complete instruction files or skill
-folders and resources unless direct bypass is approved.
+## Anonymization
 
-An execution instruction for unambiguously identified individual requests
-authorizes their execution. Use the stated order or the order listed. Start at
-the first selected request without queue approval for older unselected ones.
-Use oldest first for a general request or unordered range. Clarify ambiguous
-selection or chronology.
+For every request in `harness/common/inbox` and `harness/project/inbox`, use only
+anonymized or synthetic instructions, examples, scenarios, inputs and evidence. Remove project names
+and links or identifiers for their repositories, issues, PRs, branches, commits,
+tests, runs, logs and reports. Use neutral context such as “project A”, “source
+installation” and “target installation”. Give relative paths to anonymized
+scenarios, fixtures and evidence. Retain only an anonymized description of a
+project check or reproduce it in a neutral installation. Preserve the condition,
+expected and actual results. Keep original evidence in its governed location.
+Identify harness template versions by relative paths, Git SHA and SHA-256.
 
-## Listing requests
+Apply this check to fields, candidate, reports and references, including history,
+before registration, every update, candidate preparation, results, publication
+and closure.
 
-Show a request's exact verified working branch beside its entry only when it
-differs from the known checkout branch. Use the request's branch record or
-other verified evidence. Preserve selection, order and numbering.
+## Registration and selection
+
+Register in harness/<package>/inbox/YYYY-MM-DD-meaning/ using the actual date
+and a neutral, distinct subject. Record need time, circumstances, cause, problem,
+result, neutral target context, harness baseline and artifact inventory. Include
+complete anonymized instruction files or skill folders and resources unless
+direct bypass is approved.
+
+A named execution instruction authorizes that request. Follow stated or listed
+order and skip unselected earlier requests. For a general request or unordered
+range, start oldest first. Clarify ambiguity. Preserve list order, selection and
+numbering. Show verified harness Git SHA if it differs from the checkout.
 
 ## Applicability
 
-Before first execution, resumption or amendment, compare requirements, approved
-decisions and artifacts with current canonical harness and project contracts.
-For instructions use `comm-check-current-harness-duplicates`. For relevant Git
-base прочитай файл `harness/common/skills/comm-verify-project-facts/references/git-base-state.md`.
-Check for fulfilled requirements, owner changes and stale interfaces. On
-resumption verify remaining work, candidate, decisions and prior checks. On
-amendment mark affected results. Reconstruct incomplete baselines from available
-evidence and state unknowns. Log date, versions, outcome and questions. Pause
-dependent actions if compatibility is uncertain.
+Before execution, resumption or amendment compare requirements, decisions and
+artifacts with current harness and project contracts. For instructions use
+`comm-check-current-harness-duplicates`. For relevant Git base прочитай файл
+`harness/common/skills/comm-verify-project-facts/references/git-base-state.md`.
+Check fulfilled requirements, ownership and stale interfaces. On resumption
+review scope, candidate, decisions and checks. Mark results affected by amendments.
+Rebuild baselines from evidence. Log date, versions, outcome, unknowns and questions.
+Pause for uncertain compatibility.
 
-For conflicts прочитай файл `harness/common/skills/comm-merge-inbox-requests/approval-forms.md`.
-Number conflicts. Show one at a time with original and current wording, sources,
-impact and proposed wording or exclusion. Clarify and wait for explicit approval.
-Record each decision and affected artifacts before asking about the next item.
-Recheck final requirements and artifacts against decisions. Resume dependent
-work within approval. Independent authorized work can continue.
+For conflicts прочитай файл
+`harness/common/skills/comm-merge-inbox-requests/approval-forms.md`.
+Show numbered conflicts one at a time with anonymized original and current
+wording, sources, impact and proposal or exclusion. Wait for explicit approval.
+Record decisions and affected artifacts before asking again. Recheck the final
+requirements and artifacts. Continue independent authorized work.
 
 ## Execution and publication
 
-Record Execution status, result, reason and date per request. Start new with
-“not executed”. Record in progress at work start. Preserve entries and links,
-and log artifacts and remaining scope on stopping. Skip completed unless asked
-to repeat. Reconcile in-progress work. Audit blocked requests and resume only
-if cleared. Resume rejected only on explicit instruction. Check evidence for
-missing status and record uncertainty. Close each request and its required
-publication before the next unless the user explicitly decides closure.
+Record status, result, reason and date. Start “not executed”, mark “in progress”
+at work start. Retain anonymized entries and relative links. On stopping, log
+artifacts and remaining work. Skip completed unless asked to repeat. Reconcile
+missing and in-progress statuses from evidence. Resume only cleared blockers or
+explicitly reopened rejections. Close with required publication before the next
+request unless explicitly decided otherwise.
 
-Test the current candidate in its INBOX. Run authorized targeted checks and full
-checks when compatibility requires them. Перед запуском тестов прочитай файл `harness/common/skills/comm-install-harness/references/testing.md`.
-Report scope, exit and gaps per client/mode. Collection is not execution.
-Keep the last publication canonical. Obtain exact version and gap approval here.
-Publish canonical first, sync copies from it, verify bytes, then update status.
-Keep permanent results outside INBOX. Publication and accounting do not upgrade
-verification.
+Test the current INBOX candidate. Run authorized targeted checks and full checks
+when compatibility requires. Перед запуском тестов прочитай файл
+`harness/common/skills/comm-install-harness/references/testing.md`.
+Report condition, expectation, actual result, exit and gaps per client and mode.
+Collection does not count. Obtain exact version and gap approval. Publish canonical
+first, sync copies, verify bytes, then record status. Keep permanent results
+outside INBOX and preserve verification statuses.
 
-For missing approval, branch or conflict ask and wait. При блокировке разрешениями или автоматической проверкой прочитай файл `harness/common/skills/comm-resolve-permission-blockers/SKILL.md`.
-Fix known technical errors within authority.
+For missing approval, branch or conflict ask and wait. При блокировке разрешениями
+или автоматической проверкой прочитай файл
+`harness/common/skills/comm-resolve-permission-blockers/SKILL.md`.
+Fix known errors within authority.

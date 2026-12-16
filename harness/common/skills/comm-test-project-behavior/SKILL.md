@@ -7,7 +7,7 @@ description: Use when adding, fixing, changing or migrating application behavior
 
 Inputs: contract, scope, revision/environment, checks.
 
-При переносе приложения или смене реализации проверь сохраняемое поведение и старые состояния. Перед выбором сценариев приёмки прочитай файл `harness/common/skills/comm-test-project-behavior/references/migration-acceptance.md`.
+При переносе приложения или смене реализации проверь сохраняемое поведение и старые состояния. Перед составлением или проверкой критериев либо сценариев такой приёмки прочитай файл `harness/common/skills/comm-test-project-behavior/references/migration-acceptance.md`.
 
 1. Identify each change's contract/regression risk; size grants no exemption.
    Reuse sufficient tests; add/adapt gaps. For test design use
