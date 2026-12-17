@@ -42,7 +42,7 @@ export AIRFLOW_DB_BIND=${AIRFLOW_DB_BIND:-0.0.0.0}
 export VIAPOL_MINIO_BIND=${VIAPOL_MINIO_BIND:-0.0.0.0}
 
 required "Конфигурация Compose" app config --quiet
-required "Сборка сервисов API, Telegram, PWA и виджета" app build
+required "Сборка сервисов API, MCP, Telegram, PWA и виджета" app build
 required "Прикладная PostgreSQL" services/database/run
 required "PostgreSQL метаданных Airflow" services/airflow/metadata-db/run
 required "MinIO и подготовка пространств резервных копий" services/minio/run
@@ -72,13 +72,23 @@ wait_airflow_jobs() {
     done
 }
 
+wait_mcp() {
+    remaining=${VIAPOL_STARTUP_ATTEMPTS:-60}
+    until app exec -T api ./run check-mcp "$1"; do
+        remaining=$((remaining - 1))
+        [ "$remaining" -gt 0 ] || return 1
+        sleep 1
+    done
+}
+
 api_url=${VIAPOL_API_HEALTH_URL:-http://127.0.0.1:8100/health}
 pwa_url=${VIAPOL_PWA_HEALTH_URL:-http://127.0.0.1:8101/runtime.json}
 widget_url=${VIAPOL_WIDGET_HEALTH_URL:-http://127.0.0.1:8102/runtime.json}
 airflow_url=${VIAPOL_AIRFLOW_HEALTH_URL:-http://127.0.0.1:8080}
-required "Базовые сервисы Compose" app up -d --no-build api pwa widget
+required "Базовые сервисы Compose" app up -d --no-build api mcp_domain mcp_sources pwa widget
 required "API · соединение с PostgreSQL" wait_http API "$api_url"
 required "API · схема и начальные данные" app exec -T api ./run check
+required "MCP Виаполя · предметные инструменты" wait_mcp domain
 required "PWA" wait_http PWA "${pwa_url%/runtime.json}/"
 required "Виджет" wait_http Виджет "${widget_url%/runtime.json}/"
 required "Airflow · инициализация, API и планировщик" services/airflow/run
@@ -86,6 +96,10 @@ required "Airflow · задания Виаполя" wait_airflow_jobs
 
 required "Процессы Telegram" app up -d --no-build public_bot staff_bot
 status=0
+if ! app exec -T api ./run check-mcp source; then
+    echo "MCP источников · доступны сохранённые сведения" >&2
+    status=10
+fi
 if ! app exec -T api ./run refresh-catalog; then
     echo "Каталог · доступны только подтверждённые источники и ручная передача" >&2
     status=10

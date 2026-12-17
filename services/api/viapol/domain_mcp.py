@@ -1,0 +1,138 @@
+"""Private MCP interface for the catalog operations owned by the Viapol API."""
+
+import asyncio
+from collections.abc import Collection
+
+import uvicorn
+from mcp.server.fastmcp.exceptions import ToolError
+from pydantic import field_validator, model_validator
+from viapol_mcp.models import (
+    CheckedAt,
+    Departure,
+    DepartureDate,
+    MCPModel,
+    ProgramResult,
+)
+from viapol_mcp.protocol import (
+    create_server,
+    decode,
+    discover,
+    peer,
+    protected_app,
+    session,
+)
+
+from . import catalog, programs, store
+
+
+class CatalogQuery(MCPModel):
+    start: DepartureDate | None = None
+    end: DepartureDate | None = None
+
+    @model_validator(mode="after")
+    def ordered_period(self):
+        if self.start and self.end and self.start > self.end:
+            raise ValueError("Invalid departure period")
+        return self
+
+
+class ProgramQuery(MCPModel):
+    url: str
+
+    @field_validator("url")
+    @classmethod
+    def official_address(cls, url: str) -> str:
+        if (canonical := programs.program_url(url)) is None:
+            raise ValueError("Invalid official program address")
+        return canonical
+
+
+class PublishedDeparture(Departure):
+    start_time: str = ""
+    duration_days: int | None = None
+    price_basis: str = "unknown"
+    route: str = ""
+    photo: str = ""
+    source: str
+    checked: CheckedAt
+    cached: bool
+
+
+class CatalogResult(MCPModel):
+    rows: list[PublishedDeparture]
+    complete_sources: list[str]
+
+
+class ProgramObservation(ProgramResult):
+    cached: bool
+
+
+def catalog_for_period(query: CatalogQuery) -> CatalogResult:
+    with store.connect() as db:
+        db.autocommit = True
+        store.require_installation(db)
+        departures = catalog.refresh(db, store.config(db))
+    return CatalogResult.model_validate({
+        "complete_sources": sorted(departures.complete_sources),
+        "rows": [
+            row for row in departures
+            if (query.start is None or row["date"] >= query.start)
+            and (query.end is None or row["date"] <= query.end)
+        ],
+    })
+
+
+def published_program(query: ProgramQuery) -> ProgramObservation:
+    with store.connect() as db:
+        db.autocommit = True
+        store.require_installation(db)
+        result = programs.observation(db, query.url, store.config(db))
+    if result is None:
+        raise ToolError("Published program is unavailable")
+    return ProgramObservation.model_validate(result)
+
+
+def build_app():
+    server = create_server("Viapol catalog operations", "DOMAIN", 8110)
+
+    @server.tool()
+    async def read_catalog(start: DepartureDate | None = None, end: DepartureDate | None = None) -> CatalogResult:
+        """Read published departures for an optional inclusive date range."""
+        return await asyncio.to_thread(catalog_for_period, CatalogQuery(start=start, end=end))
+
+    @server.tool()
+    async def read_program(url: str) -> ProgramObservation:
+        """Read the official program or its last verified observation."""
+        return await asyncio.to_thread(published_program, ProgramQuery(url=url))
+
+    return protected_app(server, "DOMAIN"), server.settings
+
+
+TOOLS: dict[str, tuple[type[MCPModel], type[MCPModel]]] = {
+    "read_catalog": (CatalogQuery, CatalogResult),
+    "read_program": (ProgramQuery, ProgramObservation),
+}
+
+
+async def list_tools(allowed: Collection[str], timeout: float):
+    """Return only the discovered definitions eligible for this request."""
+    async with session(peer("DOMAIN", 8110), timeout) as client:
+        return [tool for tool in await discover(client) if tool.name in allowed and tool.name in TOOLS]
+
+
+async def call_tool(name: str, arguments: dict, allowed: Collection[str], timeout: float):
+    """Validate the proposed operation before sending any protocol call."""
+    if name not in allowed or name not in TOOLS:
+        raise ValueError("MCP operation is not allowed for this request")
+    input_model, output_model = TOOLS[name]
+    command = input_model.model_validate(arguments)
+    async with session(peer("DOMAIN", 8110), timeout) as client:
+        if name not in {tool.name for tool in await discover(client)}:
+            raise ValueError("MCP tool is unavailable")
+        response = await client.call_tool(name, command.model_dump(exclude_none=True))
+        return decode(response, output_model).structured_content
+
+
+if __name__ == "__main__":
+    app, settings = build_app()
+    uvicorn.run(app, host=settings.host, port=settings.port)

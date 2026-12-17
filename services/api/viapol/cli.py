@@ -1,5 +1,6 @@
 """Local administrative commands for initializing and recovering the API."""
 import argparse
+import asyncio
 import getpass
 import os
 from importlib.util import find_spec
@@ -114,6 +115,35 @@ def check_airflow():
 
 
 def refresh_catalog():
+    from .source_mcp import enabled
+
+    if enabled():
+        from .domain_mcp import call_tool
+        from .jobs import claim_scheduled_run
+
+        with store.connect() as db:
+            store.require_installation(db)
+            cfg = store.config(db)
+            sources = set(cfg["source"].values())
+            if not claim_scheduled_run(db, "catalog", cfg):
+                saved = db.execute("SELECT count(*) AS n FROM snapshots WHERE source=ANY(%s)",
+                                   (list(sources),)).fetchone()["n"]
+                if saved != len(sources):
+                    raise SystemExit(f"Каталог MCP · сохранено источников {saved} из {len(sources)}")
+                print("Каталог MCP · сохранённые сведения доступны до следующей плановой проверки")
+                return
+            timeout = cfg["timeouts"]["viapol_website_seconds"] * (len(sources) + 1)
+            try:
+                result = asyncio.run(call_tool("read_catalog", {}, {"read_catalog"}, timeout))
+            except (ValueError, ExceptionGroup):
+                raise SystemExit("Предметный MCP не подтвердил состояние каталога") from None
+        fresh = len(sources.intersection(result.complete_sources))
+        saved = sum(row.cached for row in result.rows)
+        print(f"Каталог MCP · свежих источников {fresh} из {len(sources)} · сохранённых выездов {saved}")
+        if fresh != len(sources):
+            raise SystemExit("Каталог обновлён с ограничениями" if result.rows else "Каталог недоступен")
+        return
+
     from .jobs import run
 
     with store.connect() as db:
@@ -128,6 +158,26 @@ def refresh_catalog():
     print(f"Каталог · источников {checked['sources']} · старшая отметка {checked['oldest']}")
 
 
+def check_mcp(role):
+    from viapol_mcp.protocol import discover, peer, session
+
+    async def check_endpoint():
+        with store.connect() as db:
+            timeout = store.config(db)["timeouts"]["viapol_website_seconds"]
+        port = 8110 if role == "domain" else 8111
+        expected = {"read_catalog" if role == "domain" else "read_schedule", "read_program"}
+        async with session(peer(role.upper(), port), timeout) as client:
+            return expected <= {tool.name for tool in await discover(client)}
+
+    try:
+        ready = asyncio.run(check_endpoint())
+    except (ValueError, ExceptionGroup):
+        ready = False
+    if not ready:
+        raise SystemExit(f"MCP {role} · инициализация или обнаружение инструментов не подтверждены")
+    print(f"MCP {role} · инициализация и обнаружение инструментов подтверждены")
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser()
     commands = parser.add_subparsers(dest="command", required=True)
@@ -135,6 +185,7 @@ def main(argv=None):
     commands.add_parser("init").add_argument("--adopt-existing", action="store_true")
     commands.add_parser("check")
     commands.add_parser("check-airflow")
+    commands.add_parser("check-mcp").add_argument("role", choices=("domain", "source"))
     commands.add_parser("refresh-catalog")
     recovery = commands.add_parser("recovery").add_subparsers(dest="recovery_action", required=True)
     recovery.add_parser("status")
@@ -163,6 +214,9 @@ def main(argv=None):
     checks = {"check": check, "check-airflow": check_airflow, "refresh-catalog": refresh_catalog}
     if args.command in checks:
         checks[args.command]()
+        return
+    if args.command == "check-mcp":
+        check_mcp(args.role)
         return
     store.setup(adopting=args.command == "init" and args.adopt_existing)
     if args.command == "init" and not needs_superadmin():

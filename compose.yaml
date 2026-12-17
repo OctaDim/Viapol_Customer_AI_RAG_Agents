@@ -5,16 +5,40 @@ x-app: &app
   user: "${VIAPOL_UID:-1000}:${VIAPOL_GID:-1000}"
   cap_drop: [ALL]
   security_opt: [no-new-privileges:true]
+x-api-image: &api-image
+  context: .
+  dockerfile: services/api/Dockerfile
 services:
   api:
     <<: *app
-    build: ./services/api
+    build: *api-image
+    environment:
+      VIAPOL_MCP_REQUIRED: "1"
     env_file:
       - path: ./services/api/.env
         required: false
     volumes:
       - ./services/api/config:/opt/viapol/config:ro
       - ./services/api/config/local/installation:/opt/viapol/config/local/installation
+  mcp_domain:
+    <<: *app
+    build: *api-image
+    command: ["./run", "domain-mcp"]
+    environment:
+      VIAPOL_MCP_REQUIRED: "1"
+    env_file:
+      - path: ./services/api/.env
+        required: false
+    volumes:
+      - ./services/api/config:/opt/viapol/config:ro
+  mcp_sources:
+    <<: *app
+    build:
+      context: .
+      dockerfile: services/mcp_sources/Dockerfile
+    env_file:
+      - path: ./services/mcp_sources/.env
+        required: false
   public_bot:
     <<: *app
     build: ./services/public_bot

@@ -117,7 +117,7 @@ class Providers:
                         f'href="https://viapol.by/t{idx}">{route} {idx}</a>'
                         f'<div id="VApublish_pldc_{self.day}">5</div>'
                         f'<td class=tourTdbelassmb5>{route}<td class=tourTdbelassmb6>180<tr>')
-        return "".join(rows).encode()
+        return ("<html>" + "".join(rows) + "</html>").encode()
 
 
 @contextmanager

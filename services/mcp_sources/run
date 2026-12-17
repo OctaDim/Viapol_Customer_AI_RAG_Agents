@@ -1,0 +1,12 @@
+#!/bin/sh
+set -eu
+cd "$(dirname "$0")"
+if [ -f .env ]; then
+    set -a
+    . ./.env
+    set +a
+fi
+if [ -n "${VIAPOL_BUNDLED_PYTHON:-}" ]; then
+    exec "$VIAPOL_BUNDLED_PYTHON" server.py
+fi
+exec uv run --locked python server.py

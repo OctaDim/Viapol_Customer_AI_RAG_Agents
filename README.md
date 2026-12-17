@@ -16,6 +16,8 @@
 |---|---|
 | `services/database` | `VIAPOL_DB_PASSWORD`, при необходимости `VIAPOL_DB_BIND` и `VIAPOL_DB_PORT`. |
 | `services/api` | `VIAPOL_DATABASE_URL`, три отдельных ключа `VIAPOL_PUBLIC_SERVICE_TOKEN`, `VIAPOL_STAFF_SERVICE_TOKEN`, `VIAPOL_AIRFLOW_SERVICE_TOKEN`. Настройки моделей и адресов — в `config/defaults/runtime.toml`, локальные изменения первого старта — в `config/local/*.toml`. |
+| Предметный MCP в поставке API | Добавьте настройки из [шаблона API](services/api/.env.mcp.example), включая разные ключи `VIAPOL_MCP_DOMAIN_TOKEN` и `VIAPOL_MCP_SOURCE_TOKEN`. |
+| `services/mcp_sources` | Заполните [шаблон сервиса](services/mcp_sources/.env.example). Значение `VIAPOL_MCP_SOURCE_TOKEN` совпадает с настройкой API. |
 | `services/public_bot`, `services/staff_bot` | Каждый задаёт адрес Виаполь API и свой ключ API и токен Telegram. См. README конкретного бота. |
 | `services/pwa`, `services/widget` | `VIAPOL_API_URL`, `VIAPOL_BIND` и `PORT` либо `config/server.local.toml`. |
 | `services/airflow/metadata-db` | `AIRFLOW_DB_PASSWORD`, `AIRFLOW_DB_PORT` и `AIRFLOW_DB_BIND`. По умолчанию отдельный порт 5433. |
@@ -30,7 +32,7 @@
 
 API сохраняет идентификатор установки в своей БД и в `services/api/config/local/installation/identity.json`. Сохраняйте этот локальный файл при переносе API. Если `./viapol up` сообщает о несовпадении, проверьте адрес и имя PostgreSQL. Для перехода с прежней прикладной БД без привязки используйте `./run init --adopt-existing` из каталога API по инструкции сервиса. [services/api/README.md](services/api/README.md)
 
-После запуска `docker compose ps` показывает пять прикладных сервисов, `docker compose logs` выводит их журнал. Код `0` означает прохождение стартовых проверок. Код `10` означает, что приложение доступно с ограничением каталога или Telegram. Код `2` обозначает отказ обязательного шага.
+После запуска `docker compose ps` показывает семь прикладных процессов, включая два MCP. Код `0` означает прохождение стартовых проверок. Код `10` означает, что приложение доступно с ограничением MCP источников, каталога или Telegram. Код `2` обозначает отказ обязательного шага. [Команды проверки MCP](services/api/README.md#настройки-mcp)
 
 Для HTTP-стенда используется long polling. В разделе «Telegram» можно включить webhook отдельно для каждого бота, указав публичный HTTPS-адрес API. Уведомления PWA поступают на открытой странице. Внешняя база знаний по умолчанию выключена. Для её включения нужен адрес действующего источника. Демо-каталог обращается к официальному сайту Виаполя.
 
@@ -56,6 +58,8 @@ VIAPOL_RUN_STACK_TEST=1 uv run --locked pytest -q tests/test_stack_startup.py
 ```
 
 Тест вызывает `./viapol up` дважды в изолированной копии, использует отдельные Docker-проекты, порты и тома, дожидается выполнения задания Airflow и проверяет диалог RU/EN с локальной имитацией Telegram. Для него нужны доступ к локальному Docker и исходным репозиториям образов либо заполненные кэши сборки.
+
+Для чтения опубликованного каталога через обе точки MCP запустите `VIAPOL_MCP_LIVE_CATALOG=1 uv run --locked pytest -q tests/test_mcp_domain.py` с выделенной `VIAPOL_TEST_DATABASE_URL`. Проверка сохраняет снимки в тестовой схеме.
 
 Используйте выделенную тестовую PostgreSQL. Проверки создают собственные схемы, локальные имитации Telegram, внешнего каталога и LLM. Для живой приёмки нужны два настроенных Telegram-бота, допущенные личные чаты, опубликованный каталог и настроенное LLM-подключение. Тестовый бот не использует токены демонстрационного стенда.
 

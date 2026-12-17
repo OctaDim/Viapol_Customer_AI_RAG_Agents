@@ -3,6 +3,7 @@ name = "viapol-api"
 version = "0.1.0"
 requires-python = ">=3.12,<3.14"
 dependencies = [
+    "viapol-mcp",
     "alembic>=1.14,<2",
     "argon2-cffi>=23.1,<26",
     "beautifulsoup4>=4.12,<5",
@@ -24,3 +25,6 @@ nlp = [
     "en-core-web-sm @ https://github.com/explosion/spacy-models/releases/download/en_core_web_sm-3.8.0/en_core_web_sm-3.8.0-py3-none-any.whl",
     "ru-core-news-sm @ https://github.com/explosion/spacy-models/releases/download/ru_core_news_sm-3.8.0/ru_core_news_sm-3.8.0-py3-none-any.whl",
 ]
+
+[tool.uv.sources]
+viapol-mcp = { path = "../../packages/viapol_mcp" }

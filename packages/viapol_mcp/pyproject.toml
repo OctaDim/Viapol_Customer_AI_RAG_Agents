@@ -1,0 +1,14 @@
+[project]
+name = "viapol-mcp"
+version = "0.1.0"
+requires-python = ">=3.12,<3.14"
+dependencies = [
+    "beautifulsoup4>=4.12,<5",
+    "httpx>=0.27,<1",
+    "mcp==1.30.0",
+    "pydantic>=2.11,<3",
+]
+
+[build-system]
+requires = ["hatchling>=1.27,<2"]
+build-backend = "hatchling.build"

@@ -58,8 +58,11 @@ def isolated_copy(root):
     root.mkdir()
     shutil.copyfile(ROOT / "viapol", root / "viapol")
     shutil.copyfile(ROOT / "compose.yaml", root / "compose.yaml")
+    shutil.copyfile(ROOT / ".dockerignore", root / ".dockerignore")
+    shutil.copytree(ROOT / "packages/viapol_mcp", root / "packages/viapol_mcp",
+                    ignore=shutil.ignore_patterns(".venv", "__pycache__"))
     (root / "viapol").chmod(0o755)
-    for name in ("api", "public_bot", "staff_bot", "pwa", "widget", "database", "airflow", "minio"):
+    for name in ("api", "mcp_sources", "public_bot", "staff_bot", "pwa", "widget", "database", "airflow", "minio"):
         shutil.copytree(
             ROOT / "services" / name, root / "services" / name,
             ignore=shutil.ignore_patterns(".venv", "__pycache__", ".git", ".env", "local",
@@ -73,7 +76,7 @@ def test_full_stack_up_and_repeat_use_the_same_installation(tmp_path):
     isolated_copy(root)
     tag = "viapol-test-" + secrets.token_hex(4)
     ports = {}
-    for name in ("api", "pwa", "widget", "db", "metadata", "airflow", "minio"):
+    for name in ("api", "mcp_domain", "mcp_sources", "pwa", "widget", "db", "metadata", "airflow", "minio"):
         port = free_port()
         while port in ports.values():
             port = free_port()
@@ -92,7 +95,13 @@ def test_full_stack_up_and_repeat_use_the_same_installation(tmp_path):
                     "AIRFLOW_BACKUP_DATABASE_URL": "postgresql://airflow:" + password +
                     f"@host.docker.internal:{ports['metadata']}/airflow",
                     "VIAPOL_API_URL": f"http://host.docker.internal:{ports['api']}"},
-        "api": {"VIAPOL_DATABASE_URL": dsn, "VIAPOL_API_PORT": ports["api"]},
+        "api": {"VIAPOL_DATABASE_URL": dsn, "VIAPOL_API_PORT": ports["api"],
+                "VIAPOL_MCP_DOMAIN_PORT": ports["mcp_domain"],
+                "VIAPOL_MCP_DOMAIN_URL": addresses["mcp_domain"] + "/mcp",
+                "VIAPOL_MCP_SOURCE_URL": addresses["mcp_sources"] + "/mcp",
+                "VIAPOL_MCP_DOMAIN_TOKEN": secrets.token_hex(32),
+                "VIAPOL_MCP_SOURCE_TOKEN": secrets.token_hex(32)},
+        "mcp_sources": {"VIAPOL_MCP_SOURCE_PORT": ports["mcp_sources"]},
         "public_bot": {"VIAPOL_API_URL": addresses["api"], "VIAPOL_PUBLIC_BOT_TOKEN": TOKENS["public"]},
         "staff_bot": {"VIAPOL_API_URL": addresses["api"], "VIAPOL_STAFF_BOT_TOKEN": TOKENS["staff"]},
         "pwa": {"VIAPOL_API_URL": addresses["api"], "PORT": ports["pwa"]},
@@ -113,6 +122,7 @@ def test_full_stack_up_and_repeat_use_the_same_installation(tmp_path):
         name = f"VIAPOL_{role}_SERVICE_TOKEN"
         environments["api"][name] = environments[role.lower() if role == "AIRFLOW" else role.lower() + "_bot"][name] = secrets.token_hex(32)
     environments["api"]["VIAPOL_AIRFLOW_PASSWORD"] = environments["airflow"]["VIAPOL_AIRFLOW_PASSWORD"] = password
+    environments["mcp_sources"]["VIAPOL_MCP_SOURCE_TOKEN"] = environments["api"]["VIAPOL_MCP_SOURCE_TOKEN"]
     docker_projects = ("database", "airflow/metadata-db", "minio", "airflow")
     for index, (folder, subnet) in enumerate(zip(docker_projects, unused_subnets(), strict=True)):
         environments[folder]["COMPOSE_PROJECT_NAME"] = f"{tag}-{index}"
@@ -124,6 +134,7 @@ def test_full_stack_up_and_repeat_use_the_same_installation(tmp_path):
             environments[folder][key] = os.environ[key]
     # The application Compose project reaches the host-local fake providers.
     with test_providers(state) as provider:
+        environments["mcp_sources"]["VIAPOL_MCP_CATALOG_LOOPBACK_ORIGIN"] = provider
         today = datetime.now(ZoneInfo("Europe/Minsk")).date().isoformat()
         local = root / "services/api/config/local"
         local.mkdir()
@@ -191,7 +202,7 @@ def test_full_stack_up_and_repeat_use_the_same_installation(tmp_path):
             running = subprocess.check_output(
                 ["docker", "compose", "ps", "--services", "--status", "running"], cwd=root, env=env, text=True,
             ).splitlines()
-            assert set(running) == {"api", "public_bot", "staff_bot", "pwa", "widget"}
+            assert set(running) == {"api", "mcp_domain", "mcp_sources", "public_bot", "staff_bot", "pwa", "widget"}
             api = addresses["api"]
             airflow = addresses["airflow"]
             with httpx.Client(timeout=15, trust_env=False) as client:

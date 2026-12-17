@@ -10,22 +10,36 @@ from .store import config
 from .staff_access import administrator_chats
 
 
+def claim_scheduled_run(db, name, cfg):
+    now = datetime.now(ZoneInfo(cfg["work_calendar"]["timezone"]))
+    db.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s,0))", ("schedule:" + name,))
+    last = db.execute("SELECT finished FROM job_ticks WHERE name=%s", (name,)).fetchone()
+    section, key = {
+        "catalog": ("catalog", "departures_refresh_minutes"),
+        "knowledge-recovery": ("knowledge_base", "recovery_probe_interval_minutes"),
+        "recover-events": ("telegram_ingress", "recovery_interval_minutes"),
+        "backup-application": ("backup", "application"),
+    }.get(name, ("scheduler", "maintenance_minutes"))
+    interval = cfg[section][key]
+    if name == "backup-application":
+        interval = interval["interval_minutes"]
+    if last and (now - last["finished"]).total_seconds() < interval * 60:
+        return False
+    if name in {"programs", "retention"}:
+        at = (cfg["catalog"]["programs_refresh_local_time"] if name == "programs"
+              else cfg["scheduler"]["retention_local_time"])
+        if now.strftime("%H:%M") < at or (last and last["finished"].astimezone(now.tzinfo).date() == now.date()):
+            return False
+    db.execute("""
+        INSERT INTO job_ticks VALUES(%s,%s) ON CONFLICT(name) DO UPDATE SET finished=excluded.finished
+    """, (name, now))
+    return True
+
+
 def run(db,name,scheduled=False,*,operation=None):
     cfg=config(db)
-    now=datetime.now(ZoneInfo(cfg['work_calendar']['timezone']))
-    if scheduled:
-        db.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s,0))",('schedule:'+name,))
-        last=db.execute('SELECT finished FROM job_ticks WHERE name=%s',(name,)).fetchone()
-        interval=cfg['scheduler']['maintenance_minutes']
-        if name=='catalog':interval=cfg['catalog']['departures_refresh_minutes']
-        if name=='knowledge-recovery':interval=cfg['knowledge_base']['recovery_probe_interval_minutes']
-        if name=='recover-events':interval=cfg['telegram_ingress']['recovery_interval_minutes']
-        if name=='backup-application':interval=cfg['backup']['application']['interval_minutes']
-        if last and (now-last['finished']).total_seconds()<interval*60:return 'not due'
-        if name in ('programs','retention'):
-            at=cfg['catalog']['programs_refresh_local_time'] if name=='programs' else cfg['scheduler']['retention_local_time']
-            if now.strftime('%H:%M')<at or (last and last['finished'].astimezone(now.tzinfo).date()==now.date()):return 'not due'
-        db.execute('INSERT INTO job_ticks VALUES(%s,%s) ON CONFLICT(name) DO UPDATE SET finished=excluded.finished',(name,now))
+    if scheduled and not claim_scheduled_run(db, name, cfg):
+        return "not due"
     if name == 'backup-application':
         return backup_application(cfg['backup']['application'], operation)
     if name == "escalations":
