@@ -141,6 +141,8 @@ def test_full_stack_up_and_repeat_use_the_same_installation(tmp_path):
         settings = {
             "staff": {"telegram_ids": [700]},
             "source": {kind: provider + "/schedule" for kind in ("excursions", "tours", "seasonal")},
+            "models": {"primary": {"name": "primary", "url": provider + "/v1"},
+                       "controller": {"name": "controller"}},
             "transport": {"telegram_url": provider, "delivery_concurrency": 2, "assignment_wait_seconds": 1},
             "web": {"origins": [addresses["pwa"], addresses["widget"]]},
             "airflow": {"url": addresses["airflow"]},
@@ -157,6 +159,7 @@ def test_full_stack_up_and_repeat_use_the_same_installation(tmp_path):
         for owner, original in defaults.items():
             settings["backup"][owner] = original | settings["backup"][owner]
         (local / "test.toml").write_text(tomli_w.dumps(settings))
+        environments["api"]["VIAPOL_LLM_PRIMARY_KEY"] = "fixture-provider-key"
         for folder, values in environments.items():
             if folder in ("api", "public_bot", "staff_bot"):
                 cache = os.getenv("VIAPOL_TEST_" + ("API" if folder == "api" else "BOT") + "_UV_CACHE")
@@ -191,7 +194,7 @@ def test_full_stack_up_and_repeat_use_the_same_installation(tmp_path):
             )
             tainted_values = {
                 str(value) for group in environments.values() for key, value in group.items()
-                if any(part in key for part in ("PASSWORD", "TOKEN", "SECRET", "ENCRYPTION_KEY", "DATABASE_URL"))
+                if any(part in key for part in ("PASSWORD", "TOKEN", "SECRET", "_KEY", "DATABASE_URL"))
             }
             for value in sorted(tainted_values, key=len, reverse=True):
                 log = log.replace(value, "[fixture value]")

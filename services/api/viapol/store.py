@@ -50,11 +50,19 @@ def initial_settings():
         candidate = SETTINGS_TREE.validate_python(candidate, strict=True)
     except ValidationError:
         raise InitialSettingsError("Начальные настройки TOML содержат неподдерживаемый тип значения") from None
-    cfg, conflicts = validate(candidate, {}, replace=True)
+    cfg, conflicts = validate(remove_manual_settings(candidate), {}, replace=True)
     if conflicts:
         reasons = "\n".join(f"{item['key']} — {item['reason']}" for item in conflicts)
         raise InitialSettingsError(f"Начальные настройки TOML отклонены:\n{reasons}")
     return cfg
+
+
+def remove_manual_settings(settings):
+    if "conversation" not in settings or not isinstance(settings["conversation"], dict):
+        return settings
+    remaining = {key: value for key, value in settings["conversation"].items()
+                 if key not in {"manual_group_sizes", "allow_mode_switch"}}
+    return settings | {"conversation": remaining}
 
 
 def require_installation(db):

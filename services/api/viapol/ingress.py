@@ -6,7 +6,7 @@ from uuid import uuid4
 
 from psycopg.types.json import Jsonb
 
-from . import catalog, catalog_progress, combined_itinerary, dialogue, failure_cycles, knowledge, reply_stream, routing, store
+from . import catalog, catalog_progress, combined_itinerary, dialogue, failure_cycles, knowledge, reply_stream, routing, source_mcp, store
 
 
 SEARCH_FIELDS = ("route", "start", "end", "date_options", "people", "party_sizes",
@@ -84,7 +84,7 @@ def bind_turn(db, case, bot, seq, text, *, posted_at=None):
         UPDATE inbox SET case_id=%s,work_text=%s,turn_parts=%s,phase='queued',created_at=clock_timestamp(),event=event || jsonb_build_object('public_input_id',%s::bigint)
         WHERE bot=%s AND seq=%s
     """, (case["id"], text, Jsonb([part]), message_id, bot, seq))
-    if bot == "public" or case["mode"] != "ai" or text.startswith(("/", "pick:")):
+    if source_mcp.enabled() or bot == "public" or case["mode"] != "ai" or text.startswith(("/", "pick:")):
         return
     # Only fold explicit trip constraints. Independent questions retain their own turn.
     probe = dialogue.understand({"text": text, "profile": {}, "posted_at": posted_at})
@@ -230,11 +230,15 @@ def turn_parts(item):
             yield part["text"], datetime.fromisoformat(part["posted_at"]), part.get("message_id", latest_id)
 
 
-def telegram_free_form(case, item):
-    return (item["bot"] == "public" and not item["event"].get("callback_query")
-            and not case["state"].get("manual")
-            and item["work_text"] is not None
-            and not item["work_text"].startswith(("/", "pick:", "keep:", "inspect:")))
+def assistant_free_form(case, item):
+    text = item["work_text"]
+    if text is None or text.startswith(("/", "pick:", "keep:", "inspect:", "staff-question:")):
+        return False
+    if item["event"].get("callback_query"):
+        return False
+    if source_mcp.enabled():
+        return item["event"].get("mode") != "manual"
+    return item["bot"] == "public" and not case["state"].get("manual")
 
 
 def authorize_turn(db, item, cfg):
@@ -320,7 +324,7 @@ def defer_search(db, case, item, turn):
         SELECT bot,event,work_text FROM inbox WHERE case_id=%s AND NOT done AND (bot,seq)!=(%s,%s)
         ORDER BY created_at,seq::numeric,bot LIMIT 1
     """, (case["id"], item["bot"], item["seq"])).fetchone()
-    if not next_item or not telegram_free_form(case | {"state": turn["profile"]}, next_item):
+    if not next_item or not assistant_free_form(case | {"state": turn["profile"]}, next_item):
         return False
     result = {key: turn[key] for key in ("intent", "profile", "reply", "cards", "actions") if key in turn}
     db.execute("""
@@ -332,28 +336,32 @@ def defer_search(db, case, item, turn):
 def calculate(case, cfg, item, *, published_profile=None, on_interpretation=None, origin=None, group=None):
     parts = list(turn_parts(item))
     profile=dict(case["state"])
-    mode = item["event"].get("mode") if item["bot"] == "web" else None
-    if mode and cfg["conversation"]["allow_mode_switch"]:
-        profile["manual"] = mode == "manual"
+    installed = source_mcp.enabled()
+    if installed:
+        profile.pop("manual", None)
     model_messages = []
-    if telegram_free_form(case, item):
+    if assistant_free_form(case, item):
         model_messages = [(text, posted_at) for text, posted_at, _ in parts]
     else:
         for text, posted_at, _ in parts[:-1]:
             profile = dialogue.understand({"text": text, "profile": profile, "posted_at": posted_at})["profile"]
-    text, posted_at, _ = parts[-1]
+    text, posted_at, message_id = parts[-1]
+    if installed and (item["event"].get("mode") == "manual" or (
+        item["event"].get("callback_query") and dialogue.legacy_manual_action(text)
+    )):
+        text = "/manual"
     with store.connect() as io:
         io.autocommit=True
         def progress(phase):
             catalog_progress.report(io, case, item, phase)
         on_reply = None
         public_generation = bool(model_messages) or item["bot"] == "web" and not text.startswith("/")
-        if origin is not None and public_generation and dialogue.reply_stream_configured(cfg):
+        if not installed and origin is not None and public_generation and dialogue.reply_stream_configured(cfg):
             on_reply = reply_stream.reporter(io, origin, item, group)
         with catalog.report_progress(progress):
             return dialogue.build_graph(io, on_interpretation=on_interpretation, on_reply=on_reply).invoke({
                 "text":text, "posted_at":posted_at, "lang":case["lang"], "profile":profile,"cfg":cfg,
-                "case_id":case["id"], "program_context":item["event"].get("program_context"),
+                "case_id":case["id"], "message_id":message_id, "program_context":item["event"].get("program_context"),
                 "telegram":item["bot"] == "public", "model_messages":model_messages,
                 "provisional_search":published_profile is not None, "published_profile":published_profile,
                 "provisional_reply":on_reply is not None,
@@ -402,7 +410,8 @@ def execute(item):
         if case["mode"]=="human":
             forward_deferred(db, case, deferred)
             for text, _, message_id in turn_parts(item):
-                routing.forward_to_owner(db,case,text,message_id=message_id)
+                if not text.startswith("staff-question:"):
+                    routing.forward_to_owner(db,case,text,message_id=message_id)
             complete(db,item)
             return True
         cfg=store.config(db)
@@ -418,14 +427,15 @@ def execute(item):
         profile = {key: value for key, value in earlier["profile"].items() if key not in PUBLISHED_LISTS}
         profile.update({key: case["state"][key] for key in PUBLISHED_LISTS if key in case["state"]})
         context = case | {"state": profile}
-    model_turn = telegram_free_form(context, item)
+    model_turn = assistant_free_form(context, item)
     pending = None if model_turn else knowledge.begin(cfg, context, item["work_text"])
     with heartbeat(item):
         def on_interpretation(result):
             nonlocal pending
             if result["intent"] in {"program", "company"}:
                 pending = knowledge.begin(cfg, context, item["work_text"])
-            acknowledge_preferences(case, context, item, earlier, result)
+            if not source_mcp.enabled():
+                acknowledge_preferences(case, context, item, earlier, result)
 
         turn=calculate(context,cfg,item,published_profile=case["state"] if earlier else None,
                        on_interpretation=on_interpretation, origin=case, group=group)
@@ -442,7 +452,8 @@ def execute(item):
         if current["mode"]=="human":
             forward_deferred(db, current, deferred)
             for text, _, message_id in turn_parts(item):
-                routing.forward_to_owner(db,current,text,message_id=message_id)
+                if not text.startswith("staff-question:"):
+                    routing.forward_to_owner(db,current,text,message_id=message_id)
         elif (current["assignment_version"],current["selection_version"],current["mode"],current["state"]) != (
               case["assignment_version"],case["selection_version"],case["mode"],case["state"]):
             db.execute("UPDATE inbox SET attempt_id=NULL,attempt_until=NULL WHERE bot=%s AND seq=%s",

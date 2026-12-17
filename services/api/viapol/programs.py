@@ -67,6 +67,15 @@ def observation(db, url, cfg, *, prefer_saved=False):
 
 
 def read(db, url, cfg):
+    if source_mcp.enabled():
+        from . import catalog_workflow, domain_mcp
+
+        if not (canonical := program_url(url)):
+            return None
+        try:
+            return catalog_workflow.read({"cfg": cfg}, "read_program", {"url": canonical}).data.model_dump()
+        except domain_mcp.ToolResultUnavailable:
+            return None
     result = observation(db, url, cfg, prefer_saved=True)
     return result["data"] if result else None
 

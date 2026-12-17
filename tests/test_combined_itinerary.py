@@ -382,6 +382,6 @@ def test_itinerary_migration_preserves_existing_choices_and_protects_scoped_repl
 
     with store.connect() as db:
         assert combined.snapshot(db, second, authorize=allowed) == group
-        assert db.execute("SELECT version_num FROM alembic_version").fetchone()["version_num"] == "0020_combined_itineraries"
+        assert db.execute("SELECT version_num FROM alembic_version").fetchone()["version_num"] == migrate.head()
         assert db.execute("SELECT itinerary_id FROM combined_reply_scope WHERE message_id=%s",
                           (message_id,)).fetchone()["itinerary_id"] == group["id"]

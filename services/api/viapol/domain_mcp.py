@@ -67,6 +67,10 @@ class ProgramObservation(ProgramResult):
     cached: bool
 
 
+class ToolResultUnavailable(ValueError):
+    """The domain tool could not return a validated observation."""
+
+
 def catalog_for_period(query: CatalogQuery) -> CatalogResult:
     with store.connect() as db:
         db.autocommit = True
@@ -130,7 +134,10 @@ async def call_tool(name: str, arguments: dict, allowed: Collection[str], timeou
         if name not in {tool.name for tool in await discover(client)}:
             raise ValueError("MCP tool is unavailable")
         response = await client.call_tool(name, command.model_dump(exclude_none=True))
+    try:
         return decode(response, output_model).structured_content
+    except ValueError as error:
+        raise ToolResultUnavailable("Domain observation unavailable") from error
 
 
 if __name__ == "__main__":

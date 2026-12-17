@@ -89,7 +89,8 @@ def make_candidate(db, body, row):
             raise HTTPException(404, "Версия настроек не найдена")
         incoming = {k: v for k, v in row["value"].items() if k not in admin_settings.REVISABLE}
         defaults = store.local_defaults(include_local=False)
-        archived = {k: v for k, v in old["snapshot"].items() if k in admin_settings.REVISABLE}
+        archived = {k: v for k, v in store.remove_manual_settings(old["snapshot"]).items()
+                    if k in admin_settings.REVISABLE}
         incoming.update(store.fill_missing(archived, {k: v for k, v in defaults.items() if k in admin_settings.REVISABLE}))
         replace = True
     elif body.delete_exception:

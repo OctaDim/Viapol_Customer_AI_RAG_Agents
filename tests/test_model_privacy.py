@@ -12,7 +12,8 @@ from langchain_openai import ChatOpenAI
 from psycopg.types.json import Jsonb
 
 from services.api.viapol import dialogue, privacy, store
-from tests.test_telegram_isolation import client, update
+from tests.test_telegram_isolation import client as client  # noqa: PLC0414 - pytest fixture
+from tests.test_telegram_isolation import update
 
 
 def turn(lang="ru"):
@@ -263,41 +264,37 @@ def test_telegram_free_form_checks_model_alternatives_against_catalog(client, mo
     assert all("999" not in message["body"] for message in public)
 
 
-def test_telegram_provider_failure_opens_manual_form_without_parsing_message(client, monkeypatch):
+def test_telegram_provider_failure_preserves_preferences_until_model_recovers(client, monkeypatch):
     configure_telegram_models()
     monkeypatch.setattr(privacy, "entity_spans", lambda *args: [])
     day = f"{datetime.now(dialogue.MINSK).year + 1}-01-12"
     text = f"Нас 2 человека, в Несвиж {day}"
+    with store.connect() as db:
+        case = store.channel_case(db, "telegram", "55", "ru")
+        db.execute("UPDATE cases SET state=%s WHERE id=%s", (Jsonb({"people": 3, "route": "Сула"}), case["id"]))
     monkeypatch.setattr(dialogue.catalog, "refresh", lambda *args: [])
     with provider(monkeypatch, primary_ok=False, fallback_ok=False) as calls:
         assert client.post("/internal/telegram/public/updates", json=update(11, 55, text)).status_code == 200
-        callback = {"update_id": 12, "callback_query": {
-            "id": "group-size", "data": "3", "from": {"id": 55},
-            "message": {"chat": {"type": "private", "id": 55}},
-        }}
-        assert client.post("/internal/telegram/public/updates", json=callback).status_code == 200
-    assert [call[2]["model"] for call in calls] == ["privacy", "dialogue", "reserve"]
+    assert [call[2]["model"] for call in calls] == ["privacy", "privacy", "dialogue", "reserve"]
     with store.connect() as db:
         profile = db.execute("SELECT state FROM cases").fetchone()["state"]
         answers = db.execute("SELECT body FROM messages WHERE author='ai' ORDER BY id").fetchall()
-    assert profile["manual"] and profile["people"] == 3
-    assert "route" not in profile and "start" not in profile
-    assert any(action["action"] == "/ai" for action in profile["actions"])
-    assert len(answers) == 2
-    assert "Сколько человек" in answers[0]["body"]
-    assert "Какие даты" in answers[1]["body"]
+    assert not profile.get("manual") and profile["people"] == 3
+    assert profile["route"] == "Сула" and "start" not in profile
+    assert [action["text"] for action in profile["actions"]] == ["Поговорить с сотрудником"]
+    assert [answer["body"] for answer in answers] == [
+        "ИИ-помощник временно недоступен. Вы можете передать вопрос сотруднику Виаполя."
+    ]
     response = json.dumps({"intent": "plan", "date_options": [{"start": day, "end": day}]})
     with provider(monkeypatch, answer=response) as resumed:
-        callback["update_id"] = 13
-        callback["callback_query"].update(id="return-to-ai", data="/ai")
-        assert client.post("/internal/telegram/public/updates", json=callback).status_code == 200
-        assert client.post("/internal/telegram/public/updates", json=update(14, 55, "Подходит эта дата")).status_code == 200
+        assert client.post("/internal/telegram/public/updates", json=update(12, 55, "Подходит эта дата")).status_code == 200
     assert [call[2]["model"] for call in resumed if not call[2].get("stream")] == ["privacy", "privacy", "dialogue"]
     streamed, = [call[2]["messages"][-1]["content"] for call in resumed if call[2].get("stream")]
     assert "не удалось проверить расписание" in streamed
     with store.connect() as db:
         profile = db.execute("SELECT state FROM cases").fetchone()["state"]
-    assert not profile["manual"] and profile["people"] == 3 and profile["start"] == day
+    assert not profile.get("manual") and profile["people"] == 3 and profile["start"] == day
+    assert "fallback_question" not in profile
 
 
 @pytest.mark.parametrize("correction", [
@@ -310,7 +307,6 @@ def test_invalid_telegram_model_output_preserves_saved_preferences(monkeypatch, 
     t["model_messages"] = [(t["text"], timestamp)]
     t["telegram"] = True
     t["profile"] = {"people": 3, "route": "Сула", "start": "2030-01-05", "end": "2030-01-05"}
-    t["cfg"]["conversation"] = {"manual_group_sizes": [1, 2, 3, 4], "allow_mode_switch": True}
     monkeypatch.setattr(privacy, "entity_spans", lambda *args: [])
     answer = json.dumps({"intent": "plan", "route": "Несвиж", **correction})
     with provider(monkeypatch, answer=answer) as calls:
@@ -318,8 +314,8 @@ def test_invalid_telegram_model_output_preserves_saved_preferences(monkeypatch, 
     assert [call[2]["model"] for call in calls] == ["privacy", "privacy", "dialogue", "reserve"]
     assert result["intent"] == "model_unavailable"
     assert result["profile"].items() >= t["profile"].items()
-    assert result["profile"]["manual"]
-    assert result["actions"]
+    assert not result["profile"].get("manual")
+    assert result["actions"] == [{"action": "/staff", "text": "Поговорить с сотрудником"}]
 
 
 def test_partial_telegram_interpretation_asks_in_ai_mode_without_manual_buttons(monkeypatch):

@@ -68,6 +68,8 @@ def departure_button_text(lang):
 
 
 def tourist_turn_text(text, lang):
+    if text.startswith("staff-question:"):
+        return "Talk to Viapol staff" if lang == "en" else "Поговорить с сотрудником"
     if text.startswith("keep:"):
         return "Choose a trip" if lang == "en" else "Выбор поездки"
     return departure_button_text(lang) if text.startswith("pick:") else text
@@ -383,7 +385,7 @@ def visible_itinerary_options(profile, itinerary):
 def publish_turn(db,c,text,cfg,turn,*,message_id=None, itinerary=None, handoff_case=None):
     lang=c['lang']; en=lang=='en'; p=turn['profile'];reply=turn['reply']
     selection_version = c['selection_version'] if turn.get('cards') else None
-    first_reply = not p.get('contact_offered')
+    first_reply = not p.get('contact_offered') and turn.get("intent") != "model_unavailable"
     if first_reply:
         if not p.get('phone'):
             reply+='\n'+('You can leave a phone number for a callback, or continue here.' if en else 'Можете оставить номер для звонка или продолжить здесь.')
@@ -510,11 +512,11 @@ def public_navigation(text):
 
 
 def public_welcome(lang):
-    parameters, requests = PUBLIC_MENU[lang]
+    _, requests = PUBLIC_MENU[lang]
     welcome = ("The bot is ready. Tell me what you're interested in or ask a question about your trip."
                if lang == "en" else "Бот запущен. Напишите, что вас интересует, или задайте вопрос о поездке.")
     return {"text": welcome, "reply_markup": {
-        "keyboard": [[{"text": parameters}, {"text": requests}]], "resize_keyboard": True, "is_persistent": True,
+        "keyboard": [[{"text": requests}]], "resize_keyboard": True, "is_persistent": True,
     }}
 
 

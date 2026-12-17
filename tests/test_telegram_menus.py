@@ -3,7 +3,8 @@ import pytest
 from psycopg.types.json import Jsonb
 
 from services.api.viapol import store
-from tests.test_telegram_isolation import client, update  # pytest fixture
+from tests.test_telegram_isolation import client as client  # noqa: PLC0414 - pytest fixture
+from tests.test_telegram_isolation import update
 
 
 def incoming(client, role, sequence, chat, text, *, lang="ru", thread=None, callback=False):
@@ -36,24 +37,27 @@ def outgoing(client, role):
     ("en", "The bot is ready. Tell me what you're interested in or ask a question about your trip.",
      "Choose by preferences", "My requests"),
 ])
-def test_tourist_start_uses_a_persistent_menu_then_opens_the_manual_form(
-    client, language, welcome, parameters, requests,
+def test_tourist_start_uses_a_persistent_menu_and_legacy_button_asks_about_the_trip(
+    client, monkeypatch, language, welcome, parameters, requests,
 ):
+    monkeypatch.setenv("VIAPOL_MCP_REQUIRED", "1")
     incoming(client, "public", 1, 120, "/start", lang=language)
     [start] = outgoing(client, "public")
     assert start["text"] == welcome
     menu = start["reply_markup"]
     assert menu["is_persistent"]
-    assert {button["text"] for row in menu["keyboard"] for button in row} == {parameters, requests}
+    assert menu["keyboard"] == [[{"text": requests}]]
     assert "inline_keyboard" not in menu
     with store.connect() as db:
         count = db.execute("SELECT count(*) FROM messages WHERE author='tourist'").fetchone()["count"]
         assert count == 0
 
     incoming(client, "public", 2, 120, parameters, lang=language)
-    [form] = outgoing(client, "public")
-    assert "How many people" in form["text"] if language == "en" else "Сколько человек" in form["text"]
-    assert "inline_keyboard" in form["reply_markup"]
+    [question] = outgoing(client, "public")
+    expected = "Which trip would you like to plan or discuss?" if language == "en" else "Какую поездку хотите подобрать или обсудить?"
+    assert question["text"].startswith(expected)
+    with store.connect() as db:
+        assert not db.execute("SELECT state FROM cases").fetchone()["state"].get("manual")
 
 
 def test_requests_keyboard_opens_the_same_accessible_cases_as_command(client):

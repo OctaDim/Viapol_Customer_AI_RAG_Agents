@@ -6,10 +6,12 @@ from datetime import date,timedelta
 from unittest.mock import patch
 from uuid import uuid4
 
+import pytest
 from fastapi.testclient import TestClient
 from psycopg.types.json import Jsonb
 from services.api.viapol import store
 from services.api.viapol.app import app
+from tests.test_telegram_isolation import fake_telegram_model
 
 
 class TelegramJourney(unittest.TestCase):
@@ -29,7 +31,16 @@ class TelegramJourney(unittest.TestCase):
         day=(date.today()+timedelta(days=10)).isoformat()
         rows=[dict(key=str(i),date=day,price='180 BYN',seats='5',route=route,title=route+' '+str(i),photo='',url='https://viapol.by/test',cached=False,checked=day)
               for i,route in enumerate(['Несвиж']*3+['Мир']*3,1)]
-        with patch('services.api.viapol.catalog.refresh',return_value=rows),TestClient(app) as client:
+        with (patch('services.api.viapol.catalog.refresh', return_value=rows),
+              TestClient(app) as client, pytest.MonkeyPatch.context() as monkeypatch):
+            fake_telegram_model(monkeypatch, {
+                'Подберите поездку': {'intent': 'clarify', 'clarification': 'group'},
+                'Help me choose a tour': {'intent': 'clarify', 'clarification': 'group'},
+                f'Несвиж, нас 4, {day}': {'intent': 'plan', 'route': 'Несвиж', 'people': 4,
+                                        'date_options': [{'start': day, 'end': day}]},
+                f'Mir, 2 adults, {day}': {'intent': 'plan', 'route': 'Мир', 'people': 2,
+                                        'date_options': [{'start': day, 'end': day}]},
+            })
             with store.connect() as db:
                 cfg=store.config(db);cfg['staff']['telegram_ids']=[700,701]
                 db.execute('UPDATE settings SET value=%s',(Jsonb(cfg),));store.sync_staff(db,cfg)

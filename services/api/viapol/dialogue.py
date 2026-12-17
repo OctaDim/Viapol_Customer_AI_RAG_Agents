@@ -13,7 +13,7 @@ from langgraph.graph import END, START, StateGraph
 
 from langsmith import tracing_context
 
-from . import catalog, itinerary, pricing, privacy, questions, telegram_intent
+from . import catalog, catalog_workflow, itinerary, pricing, privacy, questions, source_mcp, telegram_intent
 
 ROUTES = {"несвиж": "Несвиж", "nesvizh": "Несвиж", "мир": "Мир", "mir": "Мир",
           "минск": "Минск", "minsk": "Минск", "сула": "Сула", "sula": "Сула",
@@ -45,6 +45,7 @@ DECISION_DATE = re.compile(
 class Turn(TypedDict, total=False):
     itinerary_move_from: dict
     case_id: int
+    message_id: int | None
     program_context: dict | None
     text: str
     posted_at: datetime
@@ -256,18 +257,25 @@ def interpret_telegram(t):
                     contacts.add(candidate)
         callback_contact = next(iter(contacts)) if len(contacts) == 1 else None
         dates = [timestamp.astimezone(MINSK).date() for _, timestamp in messages]
-        content = json.dumps({"language": t["lang"], "message_dates": [day.isoformat() for day in dates],
-                              "fragments": prepared, "provisional_search": t.get("provisional_search", False)},
-                             ensure_ascii=False)
+        request = {"language": t["lang"], "message_dates": [day.isoformat() for day in dates],
+                   "fragments": prepared, "provisional_search": t.get("provisional_search", False)}
+        if source_mcp.enabled():
+            request["available_tools"] = catalog_workflow.definitions(t)
+        content = json.dumps(request, ensure_ascii=False)
         for role in ("primary", "fallback"):
             answer = _call_model(t["cfg"], role, telegram_intent.INSTRUCTION, content)
             if answer and (result := telegram_intent.apply(
                     answer, profile, dates[-1], ROUTES, independent_profile=t.get("published_profile"),
                     contact=callback_contact)):
-                if result["intent"] == "compare" and not profile.get("options"):
+                if result["intent"] == "compare" and (
+                    not profile.get("options") or any(
+                        result["profile"].get(key) != profile.get(key) for key in ("start", "end", "date_options")
+                    )
+                ):
                     result["intent"] = "plan"
+                result["profile"].pop("fallback_question", None)
                 return result
-    return {"profile": profile | {"manual": True}, "intent": "model_unavailable"}
+    return {"profile": profile, "intent": "model_unavailable"}
 
 
 def trip_dates(text, today):
@@ -321,15 +329,17 @@ def group_choices(text, existing):
     return []
 
 
+def legacy_manual_action(text):
+    return text.isdecimal() or text.casefold() in {"/manual", "/ai", "ближайшие даты", "next available dates"}
+
+
 def understand(t):
     text = t['text'].strip()
     low = text.casefold()
     p = dict(t['profile'])
-    allow_switch = t.get('cfg', {}).get('conversation', {}).get('allow_mode_switch', True)
-    if t.get('telegram') and low in {"/manual", "/ai"}:
-        if allow_switch:
-            p["manual"] = low == "/manual"
-        return {"profile": p, "intent": "manual_form" if p.get("manual") else "plan"}
+    if low in {"/manual", "/ai"}:
+        p.pop("manual", None)
+        return {"profile": p, "intent": "model_clarification", "clarification": "trip"}
     if low.startswith('keep:') or (p.get('departure_conflict') and questions.selected_card(
             low, [p['departure_conflict']['requested'], p['departure_conflict']['existing']])):
         return {'profile': p, 'intent': 'resolve'}
@@ -387,9 +397,6 @@ def understand(t):
             p['end'] = end
     if re.search(r'без предпочт|любой маршрут|any route|surprise me',low):
         p.pop('route',None)
-    if allow_switch:
-        if 'параметр' in low or low=='/manual': p['manual']=True
-        if low=='/ai': p['manual']=False
     context = t.get('program_context')
     if not routes and context and not p.get('route'):
         p['route'] = context['route'] or context['title']
@@ -423,21 +430,14 @@ def clarify(t):
                                           'Which dates work for you? You can enter “tomorrow”, YYYY-MM-DD or “next available”.')}
     if t.get('model_messages') and not p.get('manual'):
         return {'reply': ' '.join(prompts[field] for field in required), 'profile': p}
-    reply = None if p.get('manual') or t.get('telegram') or t.get('provisional_reply') else consult_model(t, required)
+    consult = not (p.get('manual') or t.get('telegram') or t.get('provisional_reply'))
+    reply = consult_model(t, required) if consult else None
+    if not reply and consult and reply_stream_configured(t['cfg']):
+        return unavailable_reply(t)
     actions = []
     if not reply:
         reply = ' '.join(prompts[m] for m in required)
-        reply += ' ' + tr(t, 'Можно продолжить подбор по параметрам или передать ваш вопрос сотруднику.',
-                          'You can continue by choosing parameters or ask a member of staff to help.')
-        if p['awaiting_people']:
-            presets = t.get('cfg', {}).get('conversation', {}).get('manual_group_sizes', [])
-            actions.extend({'text':str(count),'action':str(count)} for count in presets)
-        elif not p.get('start'):
-            actions.append({'text':tr(t,'Ближайшие даты','Next available dates'),
-                            'action':tr(t,'Ближайшие даты','Next available dates')})
         actions.append({'text':tr(t,'Поговорить с сотрудником','Talk to Viapol staff'),'action':'/staff'})
-    if t.get('telegram') and p.get('manual') and t['cfg']['conversation']['allow_mode_switch']:
-        actions.append({'text': tr(t, 'Вернуться к помощнику', 'Return to the assistant'), 'action': '/ai'})
     return {'reply':reply,'profile':p,'actions':actions}
 
 
@@ -453,31 +453,20 @@ def model_clarification(t):
     return {"reply": tr(t, *prompts[t["clarification"]]), "profile": p}
 
 
-def manual_form(t):
-    if form := clarify(t):
-        return form
-    p = t["profile"]
-    p["awaiting_people"] = True
-    presets = t["cfg"]["conversation"]["manual_group_sizes"]
-    nearest = tr(t, "Ближайшие даты", "Next available dates")
-    actions = [
-        *({"text": str(count), "action": str(count)} for count in presets),
-        {"text": nearest, "action": nearest},
-        {"text": tr(t, "Поговорить с сотрудником", "Talk to Viapol staff"), "action": "/staff"},
-    ]
-    if t["cfg"]["conversation"]["allow_mode_switch"]:
-        actions.append({"text": tr(t, "Вернуться к помощнику", "Return to the assistant"), "action": "/ai"})
-    return {"profile": p, "reply": tr(
-        t, "Ранее введённые условия сохранены. Можно изменить состав группы или даты.",
-        "Your preferences are saved. You can change the group size or travel dates."),
-        "actions": actions}
-
-
-def unavailable_form(t):
-    form = manual_form(t)
-    prefix = tr(t, "Помощник временно недоступен. Продолжим подбор по параметрам.",
-                "The assistant is temporarily unavailable. You can continue by choosing preferences.")
-    return form | {"reply": prefix + "\n" + form["reply"]}
+def unavailable_reply(t):
+    profile = dict(t["profile"])
+    profile.pop("manual", None)
+    message_id = t.get("message_id")
+    if message_id is not None:
+        profile["fallback_question"] = message_id
+    return {
+        "profile": profile,
+        "reply": tr(t, "ИИ-помощник временно недоступен. Вы можете передать вопрос сотруднику Виаполя.",
+                    "The AI assistant is temporarily unavailable. You can pass your question to a Viapol staff member."),
+        "actions": [{"text": tr(t, "Поговорить с сотрудником", "Talk to Viapol staff"),
+                     "action": f"staff-question:{message_id}" if message_id is not None else "/staff"}],
+        "primary_answer": False,
+    }
 
 
 def _exact_seats(value):
@@ -597,6 +586,8 @@ def departure_conflict_actions(requested, existing, *, legacy_groups=None):
 
 def build_graph(db, *, on_interpretation=None, on_reply=None):
     def interpret(t):
+        if t["text"].startswith("staff-question:"):
+            return {"intent": "staff_question"}
         if not t.get("model_messages"):
             return understand(t)
         result = interpret_telegram(t)
@@ -604,16 +595,40 @@ def build_graph(db, *, on_interpretation=None, on_reply=None):
             on_interpretation(result)
         return result
 
+    def staff_question(t):
+        profile = dict(t["profile"])
+        ident = profile.get("fallback_question")
+        if ident is not None and t["text"] == f"staff-question:{ident}":
+            row = db.execute("""
+                SELECT body FROM messages WHERE id=%s AND case_id=%s AND author='tourist' AND public
+            """, (ident, t["case_id"])).fetchone()
+            if row:
+                profile.pop("fallback_question")
+                return {
+                    "profile": profile, "handoff": True, "handoff_request": row["body"], "primary_answer": False,
+                    "reply": tr(t, "Передаю ваш вопрос сотруднику Виаполя.",
+                                "I’m passing your question to a Viapol staff member."),
+                }
+        return {"reply": tr(t, "Это действие больше недоступно.", "This action is no longer available."),
+                "primary_answer": False}
+
     def conflict_reply(t, p, card, existing):
         p["departure_conflict"] = {"requested": card, "existing": existing}
         actions = departure_conflict_actions(card, existing)
         return {"profile": p, "actions": actions, "reply": " / ".join(action["text"] for action in actions) + "\n" +
                 tr(t, "Какую поездку оставить на спорную дату?", "Which trip would you like to keep on that date?")}
 
+    def current_departures(t):
+        if not source_mcp.enabled():
+            return catalog.refresh(db, t["cfg"])
+        catalog.phase("searching")
+        result = catalog_workflow.read(t, "read_catalog", {})
+        return catalog.Departures([row.model_dump() for row in result.rows], set(result.complete_sources))
+
     def search(t):
         p = dict(t["profile"])
         p.pop("departure_conflict", None)
-        rows = catalog.refresh(db, t["cfg"])
+        rows = current_departures(t)
         connection = t["cfg"]["itinerary"]
         limit = connection["recommended_options"]
         cards = _matching(rows, p, len(rows) if p.get("budget") or p.get("reference_price") else limit, connection)
@@ -640,6 +655,10 @@ def build_graph(db, *, on_interpretation=None, on_reply=None):
         elif cards:
             reply = tr(t, "Вот подходящие выезды. Какой хотите обсудить?",
                        "Here are matching departures. Which one would you like to discuss?")
+        elif rows and source_mcp.enabled() and p.get("end") == p["start"]:
+            day = p["start"]
+            reply = tr(t, f"На {day} подходящих выездов пока нет. Попробуем другие даты?",
+                       f"There are no matching departures for {day}. Shall we try other dates?")
         elif rows:
             reply = tr(t, "По этим условиям подходящих выездов пока нет. Попробуем другие даты?",
                        "No matching departures for these preferences. Shall we try other dates?")
@@ -669,7 +688,7 @@ def build_graph(db, *, on_interpretation=None, on_reply=None):
             previous = next((r for r in options if r["key"] == key), None)
         if previous is None:
             return {"reply": tr(t, "Откройте актуальную подборку.", "Please open your latest shortlist.")}
-        rows = catalog.refresh(db, t["cfg"])
+        rows = current_departures(t)
         chosen_identity = _identity(previous)
         matches = [r for r in rows if _identity(r)[:3] == chosen_identity[:3]
                    and (not chosen_identity[3] or r.get("start_time") == chosen_identity[3])]
@@ -797,17 +816,20 @@ def build_graph(db, *, on_interpretation=None, on_reply=None):
     graph.add_node('understand',interpret)
     graph.add_edge(START,'understand')
     graph.add_node('program',lambda t:questions.question(db,t))
+    graph.add_node('program_availability', lambda t: catalog_workflow.answer(
+        t, approved_fragments, _call_model, _exact_seats, _option,
+    ))
     graph.add_node('company',lambda t:questions.company(db,t))
     graph.add_node('clarify',clarify);graph.add_node('search',search);graph.add_node('choose',choose)
     graph.add_node('resolve',resolve)
     graph.add_node('model_clarification',model_clarification)
-    graph.add_node('manual_form',manual_form)
-    graph.add_node('model_unavailable',unavailable_form)
+    graph.add_node('model_unavailable', unavailable_reply)
+    graph.add_node('staff_question', staff_question)
     graph.add_node('staff',lambda t:{'handoff':True,'reply':tr(t,'Передаю вашу просьбу сотруднику Виаполя.','I’m passing your request to Viapol staff.')})
     graph.add_node('compare',lambda t:{'cards':t['profile']['options'],'reply':tr(t,'Сравните даты, маршруты, места и цены:','Compare routes, dates, places and prices:')})
     graph.add_conditional_edges('understand',lambda t: {'plan': 'clarify', 'clarify': 'model_clarification'}.get(t['intent'], t['intent']),
-                                {k:k for k in ('clarify','choose','resolve','staff','compare','program','company',
-                                               'model_clarification','manual_form','model_unavailable')})
+                                {k:k for k in ('clarify','choose','resolve','staff','compare','program','program_availability','company',
+                                               'model_clarification','staff_question','model_unavailable')})
     final = 'public_reply' if on_reply is not None else END
     if on_reply is not None:
         graph.add_node(final, lambda t: stream_public_reply(t, on_reply))
@@ -815,7 +837,7 @@ def build_graph(db, *, on_interpretation=None, on_reply=None):
     graph.add_conditional_edges('clarify',lambda t:'done' if t.get('reply') else 'search',{'done':final,'search':'search'})
     graph.add_conditional_edges('program',lambda t:'search' if t.get('continue_search') else 'done',
                                 {'search':'clarify','done':END})
-    for node in ('search','choose','resolve','staff','compare','company','model_clarification','manual_form',
+    for node in ('search','choose','resolve','staff','compare','program_availability','company','model_clarification','staff_question',
                  'model_unavailable'):
         graph.add_edge(node, final)
     return _PrivateGraph(graph.compile())

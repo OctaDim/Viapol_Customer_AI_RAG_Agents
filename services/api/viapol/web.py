@@ -177,7 +177,7 @@ def settings(cfg):
     return {
         "draft_ttl_hours": cfg["conversation"]["draft_ttl_hours"],
         "pending_message_ttl_hours": cfg["conversation"]["pending_message_ttl_hours"],
-        "allow_mode_switch": cfg["conversation"]["allow_mode_switch"],
+        "allow_mode_switch": False,
         "show_website_link": cfg["catalog"]["show_website_link"],
     }
 
@@ -199,11 +199,11 @@ def get_history(after: int = 0, case: int | None = None, key=Depends(session_key
         authorize = routing.channel_case_authorizer(db, "web", key, config)
         trip = combined_itinerary.snapshot(db, row, authorize=authorize)
         state = routing.visible_itinerary_options(row["state"], trip)
-        actions = state.get("actions", [])
+        actions = [action for action in state.get("actions", []) if not dialogue.legacy_manual_action(action["action"])]
         if trip and (conflict := trip["departure_conflict"]):
             actions = dialogue.departure_conflict_actions(conflict["requested"], conflict["existing"])
         return {"case": row["id"], "lang": row["lang"], "mode": row["mode"],
-                "manual": bool(state.get("manual")), "settings": cfg,
+                "manual": False, "settings": cfg,
                 "messages": history(db, row, after, key, config),
                 "progress": catalog_progress.current(db, row["id"]),
                 "draft": reply_stream.current(db, row["id"], authorize=authorize),
