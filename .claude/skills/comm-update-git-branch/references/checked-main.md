@@ -1,7 +1,45 @@
-# Fast-forward local main
+# Сверка main и начало работы на новой ветке
 
-Run separately from PR operations, during authorized preparation or after confirmed merge. A manually opened PR merged without an active session waits for the first authorized follow-up.
+## Сверь обе main
 
-1. Verify the remote main SHA and record local main. Check index, working tree, untracked files and all worktrees for a main checkout.
-2. Fast-forward with `git fetch <remote> refs/heads/main:refs/heads/main` without force. Preserve state on divergence, edits or an occupied main.
-3. Recheck remote and local SHA; reassess on advancement. Report remote SHA, local SHAs before/after, PR and merge SHA when applicable.
+1. Получи фактический SHA `refs/heads/main` на согласованном remote через
+   `git ls-remote --exit-code <remote> refs/heads/main`. Сравни с локальной
+   `refs/heads/main`. При недоступном или неоднозначном SHA остановись до зависимого действия.
+2. При разных SHA получи серверный объект без обновления веток командой
+   `git fetch --no-tags --refmap= <remote> refs/heads/main`. Если fetch вернул
+   другой SHA, начни сверку заново. Проверь родство коммитов, рабочее дерево,
+   индекс, неотслеживаемые файлы и связанные worktree. При опережении, расхождении
+   или небезопасном состоянии сохрани состояние, назови причину и останови
+   зависимое действие. В разрешённом объёме продвигай только отстающую ветку
+   fast-forward без `force` и `reset`. Для незанятой `main` используй
+   `git fetch --no-tags --refmap= . <SHA>:refs/heads/main` с уже проверенным
+   серверным SHA.
+   Для `main` в текущем чистом worktree выполни `git merge --ff-only <SHA>`.
+   При занятой в другом worktree `main` продолжай только из этого worktree
+   после проверки его состояния и полномочий.
+3. Повторно проверь серверный и локальный SHA. При продвижении сервера повтори
+   сверку до продолжения. Если совпадение подтвердить не удаётся, отложи
+   зависимое действие. Зафиксируй серверный SHA и локальные SHA до и после.
+
+## Перед первой задачей на новой рабочей ветке
+
+Повтори сверку обеих `main`, даже сразу после создания ветки. Затем проверь
+`git merge-base --is-ancestor <main-SHA> <work-SHA>`. При успехе сохрани
+текущий SHA рабочей ветки и все её коммиты. Если рабочая ветка отстаёт и её SHA
+является предком актуальной `main`, после проверок безопасности продвинь её
+fast-forward. Для текущей ветки используй `git merge --ff-only <main-SHA>`.
+Для незанятой используй `git fetch --no-tags --refmap= . <main-SHA>:refs/heads/<work>`.
+Если ветка занята в другом worktree, применяются те же условия доступа и
+безопасности. При необходимости merge или rebase сохрани работу и согласуй
+способ до начала задачи. Перед началом подтверди актуальность `main` и её
+наличие в истории рабочей ветки.
+
+## Для PR в удалённую main
+
+Сверяй обе `main` отдельной операцией в разрешённом объёме, перед открытием,
+перед слиянием и после подтверждённого слияния. Если PR слили без активного
+сеанса, при первой разрешённой последующей работе прочитай секцию
+«Подтверждение результата» в файле
+`harness/common/skills/comm-process-pull-request/references/merge.md`.
+Подтверди слияние и выполни сверку, включая PR, открытые вручную. Цель —
+актуальный SHA на сервере. Зафиксируй SHA слияния отдельно от цели обновления.
