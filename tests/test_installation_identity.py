@@ -3,6 +3,8 @@ import os
 import shutil
 import subprocess
 import sys
+from concurrent.futures import ThreadPoolExecutor
+from threading import Barrier
 from uuid import uuid4
 
 import psycopg
@@ -12,7 +14,8 @@ from psycopg import sql
 from psycopg.conninfo import make_conninfo
 from psycopg.types.json import Jsonb
 
-from services.api.viapol import cli, installation as installation_identity, jobs, migrate, store
+from services.api.viapol import cli, jobs, migrate, store
+from services.api.viapol import installation as installation_identity
 from services.api.viapol.app import app
 
 
@@ -117,11 +120,79 @@ def test_interrupted_import_restarts_only_on_the_paired_database(installation, m
         assert db.execute("SELECT login FROM accounts WHERE role='super'").fetchone()["login"] == "owner"
 
 
-def test_interrupted_migration_rolls_back_and_keeps_the_intended_target(installation, monkeypatch):
+def test_first_start_rejects_invalid_toml_and_restart_uses_saved_settings(installation, monkeypatch, tmp_path):
+    monkeypatch.setenv("VIAPOL_DATABASE_URL", installation())
+    copied = tmp_path / "api"
+    shutil.copytree(store.ROOT / "config/defaults", copied / "config/defaults")
+    local = copied / "config/local"
+    local.mkdir()
+    patch = local / "timeouts.toml"
+    monkeypatch.setattr(store, "ROOT", copied)
+    patch.write_text("[timeouts]\nknowledge_base_initial_seconds = 2026-12-17\n", encoding="utf-8")
+    with pytest.raises(store.InitialSettingsError, match="неподдерживаемый тип"):
+        cli.main(["init"])
+
+    patch.write_text("[timeouts]\nknowledge_base_initial_seconds = 20\n", encoding="utf-8")
+    with pytest.raises(ValueError, match=r"timeouts\.knowledge_base_deadline_seconds"):
+        cli.main(["init"])
+    with store.connect() as db:
+        assert db.execute("SELECT 1 FROM settings").fetchone() is None
+        assert not db.execute("SELECT 1 FROM accounts").fetchone()
+
+    patch.write_text("[timeouts]\nknowledge_base_initial_seconds = 3\n", encoding="utf-8")
+    cli.main(["init"])
+    with store.connect() as db:
+        settings = db.execute("SELECT revision,value FROM settings").fetchone()
+    assert settings["value"]["timeouts"]["knowledge_base_initial_seconds"] == 3
+    assert settings["value"]["timeouts"]["knowledge_base_deadline_seconds"] == 15
+
+    patch.write_text("[timeouts]\nknowledge_base_initial_seconds = 20\n", encoding="utf-8")
+    cli.main(["init"])
+    with store.connect() as db:
+        assert db.execute("SELECT revision,value FROM settings").fetchone() == settings
+
+
+@pytest.mark.parametrize("populated", [False, True], ids=["empty", "prototype"])
+def test_interrupted_migration_rolls_back_and_keeps_the_intended_target(installation, monkeypatch, populated):
     original = installation()
     foreign = installation()
     monkeypatch.setenv("VIAPOL_DATABASE_URL", original)
     upgrade = migrate.upgrade
+    transfer = uuid4()
+
+    def active_cases(db):
+        return db.execute("""
+            SELECT c.id, c.owner, t.thread, m.actor, f.due_at, f.revision, i.done,
+                   b.number AS booking, o.target, o.status AS delivery
+            FROM cases c JOIN topics t ON t.case_id=c.id
+            LEFT JOIN transfers f ON f.case_id=c.id LEFT JOIN messages m ON m.case_id=c.id
+            LEFT JOIN outbox o ON o.case_id=c.id LEFT JOIN bookings b ON b.case_id=c.id
+            CROSS JOIN inbox i WHERE i.bot='staff' AND i.seq='91' ORDER BY c.id
+        """).fetchall()
+
+    if populated:
+        create_prototype()
+        with store.connect() as db:
+            case = db.execute("SELECT id FROM cases").fetchone()["id"]
+            db.execute("INSERT INTO staff(chat) VALUES (701)")
+            db.execute("UPDATE cases SET owner=701,mode='staff' WHERE id=%s", (case,))
+            db.execute("INSERT INTO topics(staff_id,case_id,thread) VALUES (701,%s,31)", (case,))
+            db.execute("INSERT INTO messages(case_id,author,body,actor) VALUES (%s,'staff','Fixture',701)", (case,))
+            db.execute("""
+                INSERT INTO transfers(id,case_id,requested,due_at,revision)
+                VALUES (%s,%s,'Fixture','2027-01-10T09:00:00+03:00',7)
+            """, (transfer, case))
+            db.execute("INSERT INTO inbox(bot,seq,event) VALUES ('staff','91','{}')")
+            other = db.execute("INSERT INTO cases(lang) VALUES ('en') RETURNING id").fetchone()["id"]
+            db.execute("INSERT INTO topics(staff_id,case_id,thread) VALUES (701,%s,32)", (other,))
+            db.execute("""
+                INSERT INTO outbox(bot,method,args,case_id,target)
+                VALUES ('public','sendMessage','{"text":"Fixture reply"}',%s,202)
+            """, (other,))
+            before = active_cases(db)
+            assert len(before) == 2
+
+    args = ["init", "--adopt-existing"] if populated else ["init"]
 
     def interrupted(connection):
         upgrade(connection)
@@ -130,19 +201,34 @@ def test_interrupted_migration_rolls_back_and_keeps_the_intended_target(installa
     with monkeypatch.context() as broken:
         broken.setattr(migrate, "upgrade", interrupted)
         with pytest.raises(RuntimeError, match="Fixture interruption"):
-            cli.main(["init"])
+            cli.main(args)
 
     with store.connect() as db:
         assert db.execute("SELECT to_regclass('alembic_version') AS version").fetchone()["version"] is None
+        if populated:
+            assert active_cases(db) == before
     monkeypatch.setenv("VIAPOL_DATABASE_URL", foreign)
     with pytest.raises(RuntimeError, match="Идентификатор установки"):
         cli.main(["init"])
     monkeypatch.setenv("VIAPOL_DATABASE_URL", original)
     before_restart = installation_identity.target
     monkeypatch.setattr(installation_identity, "target", lambda db: before_restart(db) | {"server_identity": "restarted"})
+    ready = Barrier(2, timeout=10)
+
+    def restart():
+        ready.wait()
+        cli.main(args)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        attempts = [pool.submit(restart) for _ in range(2)]
+        for attempt in attempts:
+            attempt.result(timeout=20)
     cli.main(["init"])
     with store.connect() as db:
+        assert migrate.revisions(db) == [migrate.head()]
         assert db.execute("SELECT to_regclass('viapol_installation_pending') AS marker").fetchone()["marker"] is None
+        if populated:
+            assert active_cases(db) == before
     with TestClient(app) as client:
         assert client.get("/health").status_code == 200
 
@@ -333,6 +419,16 @@ def test_service_entrypoint_keeps_binding_in_its_own_directory(installation, tmp
                             text=True, input="owner\ntest-password\ntest-password\n", capture_output=True, check=False)
     assert result.returncode == 0, result.stderr
     assert (api / "config/local/installation/identity.json").is_file()
+
+    settings_file = api / "settings.toml"
+    settings_file.write_text("[handoff]\nquoted_wait_minutes = 71\n", encoding="utf-8")
+    result = subprocess.run(
+        [str(api / "run"), "config", "import", str(settings_file), "--preview"],
+        cwd=tmp_path, env=env, start_new_session=True, text=True,
+        input="owner\ntest-password\n", capture_output=True, check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    assert "handoff.quoted_wait_minutes" in result.stdout
 
     env["VIAPOL_DATABASE_URL"] = installation()
     result = subprocess.run([str(api / "run"), "init"], cwd=tmp_path, env=env, start_new_session=True,

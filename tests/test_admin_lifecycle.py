@@ -71,6 +71,7 @@ def test_browser_session_checks_origin_and_cannot_return_after_reenabling(panel)
 
 def test_browser_login_upgrades_old_hash_and_password_reset_revokes_session(panel, monkeypatch):
     import hashlib
+
     from services.api.viapol import cli
 
     salt = bytes.fromhex("0123456789abcdef0123456789abcdef")
@@ -92,6 +93,54 @@ def test_browser_login_upgrades_old_hash_and_password_reset_revokes_session(pane
     assert panel.post("/admin/session", headers=origin, json=request).status_code == 401
     assert panel.post("/admin/session", headers=origin, json=request | {
         "password": "fixture-recovered",
+    }).status_code == 200
+
+
+def test_password_reset_wins_over_inflight_scrypt_login(panel, monkeypatch):
+    import hashlib
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    from services.api.viapol import cli
+
+    salt = bytes.fromhex("0123456789abcdef0123456789abcdef")
+    legacy = f"{salt.hex()}.{hashlib.scrypt(CHIEF[1].encode(), salt=salt, n=16384, r=8, p=1).hex()}"
+    with store.connect() as db:
+        db.execute("UPDATE accounts SET password=%s WHERE login=%s", (legacy, CHIEF[0]))
+        db.execute("UPDATE accounts SET password=%s, enabled=false WHERE login=%s", (legacy, OPERATOR[0]))
+
+    origin = {"Origin": "http://testserver"}
+    assert panel.post("/admin/session", headers=origin, json={
+        "login": OPERATOR[0], "password": CHIEF[1],
+    }).status_code == 401
+    with store.connect() as db:
+        assert db.execute("SELECT password FROM accounts WHERE login=%s", (OPERATOR[0],)).fetchone()["password"] == legacy
+
+    verified, continue_login = Event(), Event()
+    verify = store.password_ok
+
+    def pause_verified_legacy_password(password, encoded):
+        accepted = verify(password, encoded)
+        if accepted and encoded == legacy:
+            verified.set()
+            assert continue_login.wait(10)
+        return accepted
+
+    monkeypatch.setattr(store, "password_ok", pause_verified_legacy_password)
+    monkeypatch.setattr(cli.getpass, "getpass", lambda _: "fixture-reset")
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        login = executor.submit(panel.post, "/admin/session", headers=origin, json={
+            "login": CHIEF[0], "password": CHIEF[1],
+        })
+        try:
+            assert verified.wait(10)
+            cli.configure_superadmin(CHIEF[0])
+        finally:
+            continue_login.set()
+        assert login.result(timeout=10).status_code == 401
+    assert panel.get("/admin/config").status_code == 401
+    assert panel.post("/admin/session", headers=origin, json={
+        "login": CHIEF[0], "password": "fixture-reset",
     }).status_code == 200
 
 
@@ -132,6 +181,7 @@ def test_simultaneous_initialization_creates_only_the_first_superadmin(panel, mo
 
 def test_knowledge_probe_uses_current_settings(panel, monkeypatch):
     from psycopg.types.json import Jsonb
+
     from services.api.viapol import knowledge
 
     calls = []
@@ -173,6 +223,57 @@ def test_import_preview_requires_password_and_tracks_versions(panel):
     }
     result = panel.post("/admin/apply", auth=CHIEF, json=body)
     assert result.status_code == 409 and result.json()["detail"]["revision"] == applied.json()["revision"]
+
+
+def test_cli_import_reprompts_after_a_panel_change(panel, monkeypatch, tmp_path, capsys):
+    from services.api.viapol import cli
+
+    config_url = "/admin/config"
+    old = panel.get(config_url, auth=CHIEF).json()
+    source = tmp_path / "settings.toml"
+    source.write_text("[handoff]\nquoted_wait_minutes = 71\n", encoding="utf-8")
+    confirmation_prompts = []
+
+    def reply(prompt):
+        if prompt == "Логин: ":
+            return CHIEF[0]
+        confirmation_prompts.append(prompt)
+        if len(confirmation_prompts) > 1:
+            return "n"
+        body = {"revision": old["revision"], "patch": {"handoff": {"quoted_wait_minutes": 61}}}
+        preview = panel.post("/admin/preview", json=body, auth=CHIEF).json()
+        assert panel.post("/admin/apply", auth=CHIEF, json={
+            **body, "preview": preview["preview"], "password": CHIEF[1],
+        }).status_code == 200
+        return "y"
+
+    monkeypatch.setattr("builtins.input", reply)
+    monkeypatch.setattr(cli.getpass, "getpass", lambda _: CHIEF[1])
+    cli.main(["config", "import", str(source), "--apply"])
+    assert len(confirmation_prompts) == 2
+    assert "61 → 71" in capsys.readouterr().out
+    current = panel.get(config_url, auth=CHIEF).json()
+    assert current["revision"] == old["revision"] + 1
+    assert current["values"]["handoff"]["quoted_wait_minutes"] == 61
+
+
+def test_cli_can_confirm_full_replacement(panel, monkeypatch, tmp_path):
+    import tomli_w
+
+    from services.api.viapol import cli
+
+    config = panel.get("/admin/config", auth=CHIEF).json()
+    config["values"]["company_facts"].pop("guides")
+    source = tmp_path / "settings.toml"
+    source.write_text(tomli_w.dumps(config["values"]), encoding="utf-8")
+    monkeypatch.setattr("builtins.input", lambda prompt: CHIEF[0] if prompt == "Логин: " else "y")
+    monkeypatch.setattr(cli.getpass, "getpass", lambda _: CHIEF[1])
+
+    cli.main(["config", "import", str(source), "--preview", "--replace"])
+    assert "guides" in panel.get("/admin/config", auth=CHIEF).json()["values"]["company_facts"]
+    cli.main(["config", "import", str(source), "--apply", "--replace"])
+    config = panel.get("/admin/config", auth=CHIEF).json()
+    assert "guides" not in config["values"]["company_facts"]
 
 
 def test_personal_roles_restore_and_soft_delete(panel):
@@ -328,8 +429,9 @@ def test_admin_import_browser_round_trip(panel):
 
 
 def test_reports_keep_counts_when_identifying_data_expires(panel):
-    from services.api.viapol.delivery import expire_cases
     from psycopg.types.json import Jsonb
+
+    from services.api.viapol.delivery import expire_cases
 
     with store.connect() as db:
         case = db.execute("""
@@ -353,8 +455,9 @@ def test_reports_keep_counts_when_identifying_data_expires(panel):
 
 
 def test_disabled_linked_administrator_loses_telegram_rights(panel, monkeypatch):
-    from services.api.viapol import staff_access
     from psycopg.types.json import Jsonb
+
+    from services.api.viapol import staff_access
 
     chat = 9003
     account = next(r for r in panel.get("/admin/accounts", auth=CHIEF).json() if r["role"] == "admin")

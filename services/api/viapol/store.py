@@ -2,17 +2,23 @@ import hashlib
 import os
 import secrets
 import sys
-from argon2 import PasswordHasher
-from argon2.exceptions import InvalidHashError, VerificationError
 import tomllib
 from pathlib import Path
 from uuid import uuid4
 
 import psycopg
+from argon2 import PasswordHasher
+from argon2.exceptions import InvalidHashError, VerificationError
 from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
+from pydantic import JsonValue, TypeAdapter, ValidationError
 
 ROOT = Path(__file__).resolve().parent.parent
+SETTINGS_TREE = TypeAdapter(dict[str, JsonValue])
+
+
+class InitialSettingsError(ValueError):
+    """The first-start settings could not be loaded into a new database."""
 
 
 def connect():
@@ -23,13 +29,32 @@ def local_defaults(*, include_local=True):
     data = {}
     paths = sorted((ROOT / "config/defaults").glob("*.toml"))
     for p in paths:
-        data.update(tomllib.loads(p.read_text()))
+        data.update(tomllib.loads(p.read_text(encoding="utf-8")))
     if not include_local:
         return data
+    from .admin_settings import merge
+
     for p in sorted((ROOT / "config/local").glob("*.toml")):
-        for section, values in tomllib.loads(p.read_text()).items():
-            data.setdefault(section, {}).update(values)
+        data = merge(data, tomllib.loads(p.read_text(encoding="utf-8")))
     return data
+
+
+def initial_settings():
+    from .admin_settings import validate
+
+    try:
+        candidate = local_defaults()
+    except (OSError, UnicodeError, tomllib.TOMLDecodeError):
+        raise InitialSettingsError("Не удалось прочитать начальные настройки TOML") from None
+    try:
+        candidate = SETTINGS_TREE.validate_python(candidate, strict=True)
+    except ValidationError:
+        raise InitialSettingsError("Начальные настройки TOML содержат неподдерживаемый тип значения") from None
+    cfg, conflicts = validate(candidate, {}, replace=True)
+    if conflicts:
+        reasons = "\n".join(f"{item['key']} — {item['reason']}" for item in conflicts)
+        raise InitialSettingsError(f"Начальные настройки TOML отклонены:\n{reasons}")
+    return cfg
 
 
 def require_installation(db):
@@ -92,7 +117,7 @@ def setup(*, adopting=False, recovering=False):
             if row is None:
                 if marker and marker["initialized"]:
                     raise mismatch(db, "отсутствуют ранее загруженные настройки; восстановите их из проверенной копии")
-                cfg = local_defaults()
+                cfg = initial_settings()
                 db.execute("INSERT INTO settings(value) VALUES (%s)", (Jsonb(cfg),))
                 sync_staff(db, cfg)
             else:

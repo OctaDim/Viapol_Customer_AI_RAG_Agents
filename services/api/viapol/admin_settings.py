@@ -157,7 +157,10 @@ def validate(incoming, old, *, replace):
             if isinstance(example, dict):
                 check(value, example, current, required=required)
                 continue
-            if type(value) is not type(example):
+            expected_types = (type(example),)
+            if path == ("transport",) and key in {"retry_seconds", "idle_poll_seconds"}:
+                expected_types = (int, float)
+            if type(value) not in expected_types:
                 conflict(current, "Недопустимый тип значения")
                 continue
             if type(value) is float and not math.isfinite(value):

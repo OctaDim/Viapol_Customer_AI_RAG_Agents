@@ -181,5 +181,5 @@ if __name__ == "__main__":
     os.environ.setdefault("VIAPOL_INSTALLATION_FILE", str(store.ROOT / "config/local/installation/identity.json"))
     try:
         main()
-    except IdentityError as error:
+    except (IdentityError, store.InitialSettingsError) as error:
         raise SystemExit(str(error)) from None
