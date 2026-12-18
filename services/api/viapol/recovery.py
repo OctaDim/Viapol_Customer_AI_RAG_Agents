@@ -24,7 +24,7 @@ def status(db, record):
     result = dict(record)
     if record["prepared_at"]:
         result["deliveries"] = db.execute("""
-            SELECT id,bot,case_id,method FROM outbox WHERE status='restore_review' ORDER BY id
+            SELECT id,bot,case_id,method,failure_outcome FROM outbox WHERE status='restore_review' ORDER BY id
         """).fetchall()
         result["updates"] = db.execute("""
             SELECT bot,seq,case_id FROM inbox WHERE phase='restore_review' ORDER BY bot,seq
@@ -73,11 +73,13 @@ def prepare(db, record, verified, staff_chats):
                (permitted,))
     db.execute("UPDATE outbox SET status='superseded' WHERE method='sendMessageDraft' AND status='ready'")
     db.execute("""
-        UPDATE outbox SET status='restore_review',lease=NULL,deadline=NULL,send_started=false
+        UPDATE outbox SET status='restore_review',lease=NULL,deadline=NULL,send_started=false,
+            failure_outcome=CASE WHEN send_started THEN 'unknown' ELSE failure_outcome END
         WHERE status='ready' AND (NOT %s OR send_started OR failure_outcome='unknown')
     """, (record["planned"],))
+    db.execute("UPDATE outbox SET lease=NULL,deadline=NULL WHERE status='ready' AND lease IS NOT NULL")
     db.execute("""
-        UPDATE inbox SET attempt_id=NULL,attempt_until=NULL,event=event-'response_draft',
+        UPDATE inbox SET attempt_id=NULL,attempt_until=NULL,event=event-'response_draft'-'staff_handoff',
             phase=CASE WHEN %s THEN phase ELSE 'restore_review' END, failed=NOT %s OR failed
         WHERE NOT done
     """, (record["planned"], record["planned"]))
@@ -100,7 +102,7 @@ def decide(db, args):
     else:
         target = args.bot + ":" + args.event
         updated = db.execute("""
-            UPDATE inbox SET done=%s,failed=false,phase=%s
+            UPDATE inbox SET done=%s,failed=false,phase=%s,attempts=0,next_attempt=NULL
             WHERE bot=%s AND seq=%s AND phase='restore_review' RETURNING seq
         """, (not retry, "queued" if retry else None, args.bot, args.event)).fetchone()
     if not updated:

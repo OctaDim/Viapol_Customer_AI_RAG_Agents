@@ -112,7 +112,8 @@ def create(s3, cfg, operation):
     nonce = secrets.token_bytes(12)
     cipher = Cipher(algorithms.AES(encryption_key()), modes.GCM(nonce)).encryptor()
     cipher.authenticate_additional_data(aad(cfg, ident))
-    object_key = f"backups/data/{ident}/{secrets.token_hex(16)}.pgdump.enc"
+    storage = "protected" if operation.startswith("before-schema-upgrade:") else "data"
+    object_key = f"backups/{storage}/{ident}/{secrets.token_hex(16)}.pgdump.enc"
     with tempfile.TemporaryDirectory() as work:
         path = Path(work, "archive.enc")
         with path.open("wb") as encrypted:
@@ -159,7 +160,7 @@ def restore(s3, cfg, ident, target_env, *, planned=False):
         1, OWNER, cfg["installation"], ident
     ):
         raise ValueError("Invalid manifest")
-    if not re.fullmatch(f"backups/data/{ident}/[a-f0-9]{{32}}\\.pgdump\\.enc", record["object_key"]):
+    if not re.fullmatch(f"backups/(?:data|protected)/{ident}/[a-f0-9]{{32}}\\.pgdump\\.enc", record["object_key"]):
         raise ValueError("Invalid object key")
     target = os.environ[target_env]
     with tempfile.TemporaryDirectory() as work:
@@ -228,6 +229,8 @@ def prune(s3, cfg):
                 continue
             record = read_manifest(s3, cfg["bucket"], ident)
             if not record or record["installation"] != cfg["installation"] or record["owner"] != OWNER:
+                continue
+            if record["object_key"].startswith(f"backups/protected/{ident}/"):
                 continue
             if not re.fullmatch(f"backups/data/{ident}/[a-f0-9]{{32}}\\.pgdump\\.enc", record["object_key"]):
                 raise ValueError("Invalid deletion target")

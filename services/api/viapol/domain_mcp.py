@@ -63,7 +63,7 @@ class ComparisonQuery(MCPModel):
 
 def installation_settings():
     with store.connect() as db:
-        store.require_installation(db)
+        store.require_operational(db)
         return store.config(db)
 
 
@@ -135,7 +135,7 @@ class ToolResultUnavailable(ValueError):
 def catalog_for_period(query: CatalogQuery) -> CatalogResult:
     with store.connect() as db:
         db.autocommit = True
-        store.require_installation(db)
+        store.require_operational(db)
         departures = catalog.refresh(db, store.config(db))
     return CatalogResult.model_validate({
         "complete_sources": sorted(departures.complete_sources),
@@ -150,7 +150,7 @@ def catalog_for_period(query: CatalogQuery) -> CatalogResult:
 def published_program(query: ProgramQuery) -> ProgramObservation:
     with store.connect() as db:
         db.autocommit = True
-        store.require_installation(db)
+        store.require_operational(db)
         result = programs.observation(db, query.url, store.config(db))
     if result is None:
         raise ToolError("Published program is unavailable")
@@ -184,7 +184,7 @@ def build_app():
         def refresh():
             with store.connect() as db:
                 db.autocommit = True
-                store.require_installation(db)
+                store.require_operational(db)
                 return programs.refresh(db, store.config(db))
         return await asyncio.to_thread(refresh)
 

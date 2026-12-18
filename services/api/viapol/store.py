@@ -84,6 +84,15 @@ def require_installation(db):
     return None
 
 
+def require_operational(db):
+    from .recovery import holding
+
+    marker = require_installation(db)
+    if holding(db):
+        raise RuntimeError("Восстановленная БД закрыта до сверки. Выполните ./run recovery status.")
+    return marker
+
+
 def setup(*, adopting=False, recovering=False):
     from .installation import Binding, mismatch, startup
     from .migrate import head, revisions, startup_connection, upgrade
@@ -154,14 +163,10 @@ def setup(*, adopting=False, recovering=False):
 def ready(db):
     from .installation import database_binding, mismatch
     from .migrate import head, revisions
-    from .recovery import review
 
     if database_binding(db) is None:
         raise mismatch(db, "привязка отсутствует; используйте ./run init, для старой БД добавьте --adopt-existing")
-    marker = require_installation(db)
-    restored = review(db)
-    if restored and not restored["released_at"]:
-        raise RuntimeError("Восстановленная БД закрыта до сверки. Выполните ./run recovery status.")
+    marker = require_operational(db)
     if (not marker["initialized"] or revisions(db) != [head()]
             or db.execute("SELECT 1 FROM settings WHERE id").fetchone() is None):
         raise RuntimeError("Прикладная БД не готова. Выполните ./run init.")

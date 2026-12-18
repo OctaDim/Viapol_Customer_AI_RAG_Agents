@@ -88,7 +88,7 @@ def execute(key):
     from . import ingress, knowledge, routing
 
     with store.connect() as db:
-        store.require_installation(db)
+        store.require_operational(db)
         cfg = store.config(db)
         case = db.execute(f"""
             SELECT c.* FROM cases c WHERE c.id=%s AND ({CASE_NOT_EXPIRED}) FOR UPDATE

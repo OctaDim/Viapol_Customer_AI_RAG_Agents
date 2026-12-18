@@ -1,4 +1,5 @@
 """An old application snapshot remains offline until privileges and queues are reconciled."""
+import asyncio
 import os
 from uuid import uuid4
 
@@ -8,7 +9,9 @@ from psycopg import sql
 from psycopg.conninfo import make_conninfo
 from psycopg.types.json import Jsonb
 
-from services.api.viapol import cli, store
+from services.api.viapol import cli, domain_mcp, ingress, store
+from tests.test_mcp_domain import serve
+from tests.test_telegram_isolation import client as client  # noqa: PLC0414
 
 
 def test_old_snapshot_stays_offline_until_reconciliation(monkeypatch):
@@ -46,7 +49,10 @@ def test_old_snapshot_stays_offline_until_reconciliation(monkeypatch):
                     INSERT INTO outbox(bot,target,method,args,case_id,send_started)
                     VALUES ('public',700,'sendMessage','{}',%s,true) RETURNING id
                 """, (case,)).fetchone()["id"]
-                db.execute("INSERT INTO inbox(bot,seq,event,case_id) VALUES('public','14','{}',%s)", (case,))
+                db.execute("""
+                    INSERT INTO inbox(bot,seq,event,case_id,attempts,next_attempt)
+                    VALUES('public','14','{}',%s,%s,now()+interval '1 day')
+                """, (case, cfg['telegram_ingress']['max_processing_attempts']))
                 db.execute("""
                     CREATE SCHEMA viapol_restore_state;
                     CREATE TABLE viapol_restore_state.review (
@@ -77,8 +83,29 @@ def test_old_snapshot_stays_offline_until_reconciliation(monkeypatch):
             store.setup()
             with store.connect() as db:
                 assert db.execute("SELECT status FROM outbox WHERE id=%s", (delivery,)).fetchone()["status"] == "revoked"
-                assert db.execute("SELECT done,failed FROM inbox WHERE seq='14'").fetchone() == {
-                    "done": False, "failed": False,
-                }
+            claimed = ingress.claim("public")
+            assert claimed is not None and claimed["seq"] == "14"
         finally:
             host.execute(sql.SQL("DROP DATABASE {}").format(quoted))
+
+
+def test_restore_hold_blocks_domain_reads_and_catalog_cli(client, monkeypatch):
+    with store.connect() as db:
+        db.execute("""
+            CREATE SCHEMA viapol_restore_state;
+            CREATE TABLE viapol_restore_state.review (id boolean, released_at timestamptz);
+            INSERT INTO viapol_restore_state.review VALUES(true, NULL)
+        """)
+    try:
+        monkeypatch.setenv("VIAPOL_MCP_DOMAIN_TOKEN", "fixture-restore-domain")
+        with serve(domain_mcp.build_app()[0]) as address:
+            monkeypatch.setenv("VIAPOL_MCP_DOMAIN_URL", address + "/mcp")
+            with pytest.raises(domain_mcp.ToolResultUnavailable):
+                asyncio.run(domain_mcp.call_tool("read_facts", {}, {"read_facts"}, 3))
+        with pytest.raises(RuntimeError, match="БД закрыта до сверки"):
+            cli.refresh_catalog()
+        with store.connect() as db:
+            assert db.execute("SELECT 1 FROM job_ticks WHERE name='catalog'").fetchone() is None
+    finally:
+        with store.connect() as db:
+            db.execute("DROP SCHEMA viapol_restore_state CASCADE")

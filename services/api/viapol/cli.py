@@ -88,7 +88,7 @@ def import_config(args, login):
 def check():
     expected = ScriptDirectory(str(store.ROOT / "migrations")).get_current_head()
     with store.connect() as db:
-        marker = store.require_installation(db)
+        marker = store.require_operational(db)
         versions = [row["version_num"] for row in db.execute("SELECT version_num FROM alembic_version")]
         settings = db.execute("SELECT revision FROM settings WHERE id").fetchone()
         admin = db.execute("SELECT 1 FROM accounts WHERE role='super' LIMIT 1").fetchone()
@@ -122,7 +122,7 @@ def refresh_catalog():
         from .jobs import claim_scheduled_run
 
         with store.connect() as db:
-            store.require_installation(db)
+            store.require_operational(db)
             cfg = store.config(db)
             sources = set(cfg["source"].values())
             if not claim_scheduled_run(db, "catalog", cfg):
@@ -147,7 +147,7 @@ def refresh_catalog():
     from .jobs import run
 
     with store.connect() as db:
-        store.require_installation(db)
+        store.require_operational(db)
         sources = set(store.config(db)["source"].values())
         run(db, "catalog", scheduled=True)
         checked = db.execute("""
