@@ -1,9 +1,9 @@
 """Resolve follow-up questions against the published card or confirmed program."""
 import re
+from concurrent.futures import ThreadPoolExecutor
 from urllib.parse import urlsplit
 
-from . import competitors, programs
-
+from . import competitors, pricing, programs, source_mcp
 
 CONDITIONS = {
     "pickup": re.compile(r"трансфер|забер\w*|посадк\w*|pickup|pick (?:me|us|you) up|hotel transfer", re.I),
@@ -40,6 +40,32 @@ def record_list(profile, options):
     if previous and previous != options:
         profile["previous_options"] = previous
     profile["options"] = options
+
+
+def compare(db, turn):
+    options = turn["profile"]["options"]
+    urls = list(dict.fromkeys(card["url"] for card in options if programs.program_url(card.get("url"))))
+
+    def read(url):
+        return programs.read(db, url, turn["cfg"])
+
+    if source_mcp.enabled() and urls:
+        with ThreadPoolExecutor(max_workers=len(urls)) as pool:
+            evidence = dict(zip(urls, pool.map(read, urls), strict=True))
+    else:
+        evidence = {url: read(url) for url in urls}
+    parts = [translated(turn, "Сравнение опубликованных программ", "Comparison of published programs")]
+    for card in options:
+        details = evidence.get(card.get("url")) or {}
+        description = next(iter(details.get("description", [])), "")
+        included = next(iter(details.get("included", [])), "")
+        facts = "\n".join(item[:250] for item in (description, included) if item)
+        heading = f"{card_name(card)} · {pricing.visible_price(card, turn['lang'])}"
+        if card.get("duration_days"):
+            heading += f" · {card['duration_days']} " + translated(turn, "дн.", "days")
+        parts.append(heading + "\n" + (facts or translated(turn, "Условия программы уточняются.",
+                                                                       "Program conditions are yet to be verified.")))
+    return {"cards": options, "reply": "\n\n".join(parts)}
 
 
 def card_name(card):
@@ -185,6 +211,9 @@ def follow_link(db, turn, profile, raw):
     matches = rows or stored_cards(db, canonical)
     if matches:
         return confirm(turn, profile, matches, turn["text"])
+    if published := programs.read(db, canonical, turn["cfg"]):
+        card = {"url": canonical, "date": "", "title": published["title"], "schedule_unknown": True}
+        return confirm(turn, profile, [card], turn["text"])
     profile["program_question"] = {"unknown": True, "cards": [], "text": turn["text"]}
     return {"profile": profile, "reply": translated(
         turn, "Не нашёл программу по ссылке. Как назывался тур или какие места входили в маршрут?",
@@ -245,7 +274,11 @@ def answer(db, turn, profile, card, text):
     if data and not MEAL.search(text):
         excerpt = next(iter(data["description"]), "") or next(iter(data["included"]), "")
         if excerpt:
-            return {"profile": profile, "reply": name + "\n" + excerpt[:turn["cfg"]["transport"]["message_characters"]-len(name)-1],
+            reply = name + "\n" + excerpt[:turn["cfg"]["transport"]["message_characters"]-len(name)-100]
+            if card.get("schedule_unknown"):
+                reply += translated(turn, "\nВ расписании пока нет даты. На какую дату хотите уточнить выезд?",
+                                    "\nThere is no scheduled date yet. Which date should we ask about?")
+            return {"profile": profile, "reply": reply,
                     "answer_basis": {"program": card["url"]}}
     return handoff(turn, profile, name + "\n" + text)
 

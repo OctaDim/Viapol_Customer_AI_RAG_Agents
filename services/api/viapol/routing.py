@@ -6,11 +6,11 @@ from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 
 from psycopg.types.json import Jsonb
+
 from . import dialogue
 from .delivery import CASE_NOT_EXPIRED, retention_parameters
-from .store import channel_case, config, message
 from .staff_access import administrator_chats
-
+from .store import channel_case, config, message
 
 PUBLIC_MENU = {
     "ru": ("Выбор по параметрам", "Мои обращения"),
@@ -40,7 +40,6 @@ class StaffFeedback:
 
 
 staff_feedback = ContextVar("staff_feedback", default=None)
-public_itinerary_scope = ContextVar("public_itinerary_scope", default=None)
 
 
 def staff_button_icons(args):
@@ -68,6 +67,10 @@ def departure_button_text(lang):
 
 
 def tourist_turn_text(text, lang):
+    if text.startswith("/fare accept "):
+        return "Agree and contact staff" if lang == "en" else "Согласен на передачу"
+    if text.startswith("/fare back "):
+        return "Back to search" if lang == "en" else "Вернуться к подбору"
     if text.startswith("staff-question:"):
         return "Talk to Viapol staff" if lang == "en" else "Поговорить с сотрудником"
     if text.startswith("keep:"):
@@ -96,7 +99,6 @@ def queue(db, bot, chat, method, args, case=None, topic=False, transfer=None, se
 def public(db,c,author,body,buttons=None,selection_version=None,actor=None,*,primary_answer=False):
     actor = actor if actor is not None else c.get("owner") if author == "staff" else None
     ident = message(db,c['id'],author,body,actor=actor,primary_answer=primary_answer)
-    mark_public_scope(db, ident)
     for channel in db.execute("SELECT identity FROM channels WHERE kind='telegram' AND case_id=%s",(c['id'],)):
         if not telegram_public_message_allowed(db, ident, channel["identity"]):
             continue
@@ -123,12 +125,6 @@ def public(db,c,author,body,buttons=None,selection_version=None,actor=None,*,pri
     return ident
 
 
-def mark_public_scope(db, message_id):
-    from . import combined_itinerary
-    if (scope := public_itinerary_scope.get()) is not None:
-        combined_itinerary.mark_message(db, message_id, scope)
-
-
 def telegram_public_message_allowed(db, message_id, chat):
     from . import combined_itinerary
     if not (scope := db.execute("SELECT itinerary_id FROM combined_reply_scope WHERE message_id=%s",
@@ -151,9 +147,10 @@ def staff_text(db,chat,case,text,buttons=None,transfer=None,admin_summary=False,
 
 def card_text(card,lang):
     en=lang=='en'
-    lines=[card['title'],card['route'],card['date']+' · '+card['price'],
-           ('Published availability: ' if en else 'На сайте мест: ')+card['seats']]
-    from .pricing import explanation
+    from .pricing import explanation, visible_price
+    availability = (("Places at the last check: " if en else "Мест при последней проверке: ") if card.get('cached')
+                    else ("Published availability: " if en else "На сайте мест: "))
+    lines=[card['title'],card['route'],card['date']+' · '+visible_price(card, lang),availability+card['seats']]
     groups = card.get("party_availability", [])
     estimate = explanation(card.get("cost_estimate"), lang).strip() if not groups else ""
     if estimate:
@@ -201,10 +198,6 @@ def summary(c, p, request):
         group += (" Please verify whether participants can join later." if en else
                   " Уточнить возможность присоединиться позже.")
         lines.insert(3, group)
-    if len(p.get("selected_departures", [])) > 1:
-        label = "Combined itinerary" if en else "Совместный маршрут"
-        lines.append(label + ": " + "; ".join(
-            item["title"] + " · " + item["date"] for item in p["selected_departures"]))
     if len(p.get("date_options", [])) > 1:
         dates = []
         for item in p["date_options"]:
@@ -221,6 +214,25 @@ def summary(c, p, request):
         budget = p["budget"]
         label = "Declared budget" if en else "Бюджет туриста"
         lines.append(f"{label}: {budget['amount']} {budget['currency']}")
+    preferences = {
+        "duration_days": ("Длительность поездки, дней", "Tour duration in days"),
+        "interests": ("Интересы", "Interests"), "accommodation": ("Размещение", "Accommodation"),
+        "departure_city": ("Место отправления", "Departure city"),
+        "special_conditions": ("Пожелания", "Special requests"),
+    }
+    for name, labels in preferences.items():
+        if value := p.get(name):
+            text = ", ".join(value) if name == "interests" else str(value)
+            lines.append(f"{labels[en]}: {text}")
+    if change := p.get("fare_change"):
+        lines.append(dialogue.fare_change_text(c, change["previous"], change["current"]))
+        lines.append("The new fare has not been agreed." if en else "Новые условия пока не согласованы.")
+    if change := p.get("agreed_fare_change"):
+        lines.append(dialogue.fare_change_text(c, change["previous"], change["current"]))
+    if card and card.get("checked"):
+        source = card.get("source") or card.get("url", "")
+        lines.append(("Source and time checked: " if en else "Источник и время проверки: ") +
+                     " · ".join(filter(None, (source, card["checked"]))))
     original = p.get("original_booking")
     if p.get("move_requested") and original:
         departure = original["departure"]
@@ -244,24 +256,12 @@ def ensure_topic(db,c,chat):
 
 
 def deliver_summary(db,c,transfer,chat,*,admin_summary=False):
-    from . import combined_itinerary
-
     new=db.execute('INSERT INTO transfer_recipients VALUES(%s,%s) ON CONFLICT DO NOTHING RETURNING chat',(transfer['id'],chat)).fetchone()
     if not new:return
     ensure_topic(db,c,chat)
     buttons=[[{'text':'Переписка','callback_data':'/history'},{'text':'Взять диалог','callback_data':f"/take {c['assignment_version']}"}]]
     cfg = config(db)
-    retention = retention_parameters(cfg)
-
-    def retained(case_id):
-        return db.execute(f"SELECT 1 FROM cases c WHERE id=%s AND ({CASE_NOT_EXPIRED})",
-                          (case_id, *retention)).fetchone() is not None
-
-    group = combined_itinerary.snapshot(db, c, authorize=retained)
-    profile = c['state']
-    if group:
-        profile = profile | {"selected_departures": group["selected_departures"]}
-    text = summary(c, profile, transfer['requested'])
+    text = summary(c, c["state"], transfer["requested"])
     due = transfer['due_at']
     urgent = due is not None and due <= datetime.now(due.tzinfo)
     if due is not None:
@@ -287,7 +287,7 @@ def deliver_to_recipients(db, case, transfer, cfg, day):
     return bool(recipients)
 
 
-def handoff(db,c,p,request,cfg,*,reopening=None, itinerary=None):
+def handoff(db,c,p,request,cfg,*,reopening=None):
     from .calendar import deadlines
     today=datetime.now(ZoneInfo(cfg['work_calendar']['timezone']))
     if p.get("move_requested"):
@@ -295,8 +295,7 @@ def handoff(db,c,p,request,cfg,*,reopening=None, itinerary=None):
                              (c["id"],)).fetchone()
         if booking:
             p = p | {"original_booking": booking}
-    stored = local_itinerary_profile(p, itinerary, c["id"])
-    c=db.execute("UPDATE cases SET mode='waiting',owner=NULL,state=%s,assignment_version=assignment_version+1 WHERE id=%s RETURNING *",(Jsonb(stored),c['id'])).fetchone()
+    c=db.execute("UPDATE cases SET mode='waiting',owner=NULL,state=%s,assignment_version=assignment_version+1 WHERE id=%s RETURNING *",(Jsonb(p),c['id'])).fetchone()
     alert,due,remaining=deadlines(cfg,today)
     if reopening:
         extra = timedelta(minutes=cfg['handoff']['reopened_question_extra_minutes'])
@@ -369,20 +368,7 @@ def continue_buttons(lang):
     ]
 
 
-def local_itinerary_profile(profile, itinerary, case_id):
-    from . import combined_itinerary
-    return combined_itinerary.local_profile(profile, itinerary, case_id)
-
-
-def visible_itinerary_options(profile, itinerary):
-    scope = profile.get("options_scope")
-    if scope is not None and (itinerary is None or itinerary["id"] != scope):
-        blocked = {"options", "previous_options", "actions", "options_scope", "program_question"}
-        return {key: value for key, value in profile.items() if key not in blocked}
-    return profile
-
-
-def publish_turn(db,c,text,cfg,turn,*,message_id=None, itinerary=None, handoff_case=None):
+def publish_turn(db,c,text,cfg,turn,*,message_id=None):
     lang=c['lang']; en=lang=='en'; p=turn['profile'];reply=turn['reply']
     selection_version = c['selection_version'] if turn.get('cards') else None
     first_reply = not p.get('contact_offered') and turn.get("intent") != "model_unavailable"
@@ -396,8 +382,6 @@ def publish_turn(db,c,text,cfg,turn,*,message_id=None, itinerary=None, handoff_c
         p['actions'] = actions
     else:
         p.pop('actions', None)
-    if itinerary and (actions or "cards" in turn):
-        p["options_scope"] = itinerary["id"]
     if first_reply:
         buttons.extend(continue_buttons(lang))
     primary_answer = turn.get('primary_answer', True)
@@ -408,16 +392,6 @@ def publish_turn(db,c,text,cfg,turn,*,message_id=None, itinerary=None, handoff_c
             UPDATE cases c SET inactivity_due_at=m.created_at+%s*interval '1 minute'
             FROM messages m WHERE c.id=%s AND m.id=%s
         """, (cfg['handoff']['tourist_inactivity_minutes'], c['id'], reply_id))
-    if handoff_case and handoff_case["id"] != c["id"] and turn.get("handoff"):
-        from . import combined_itinerary
-        target = combined_itinerary.profile(handoff_case["state"], itinerary) | {
-            "chosen": p["chosen"], "move_requested": True,
-        }
-        request = "Перенести оформленную бронь" if handoff_case["lang"] == "ru" else "Move the confirmed booking"
-        handoff(db, handoff_case, target, request, cfg, itinerary=itinerary)
-        local = local_itinerary_profile(p | {"chosen": c["state"].get("chosen")}, itinerary, c["id"])
-        db.execute("UPDATE cases SET state=%s WHERE id=%s", (Jsonb(local), c["id"]))
-        return reply_id
     if turn.get('answer_basis'):
         book_answer_audit(db,c,p,text,reply,turn['answer_basis'])
     for card in turn.get('cards',[]):
@@ -428,10 +402,7 @@ def publish_turn(db,c,text,cfg,turn,*,message_id=None, itinerary=None, handoff_c
             card_buttons.append([{"text": "Viapol website" if en else "На сайт Виаполь", "url": card["url"]}])
         if card.get("photo") and len(body) <= cfg["transport"]["photo_caption_characters"]:
             ident = message(db,c['id'],'ai',body)
-            mark_public_scope(db, ident)
             for channel in db.execute("SELECT identity FROM channels WHERE kind='telegram' AND case_id=%s",(c['id'],)):
-                if not telegram_public_message_allowed(db, ident, channel["identity"]):
-                    continue
                 queue(db,'public',int(channel['identity']),'sendPhoto',
                       {'photo':card['photo'],'caption':body,'reply_markup':{'inline_keyboard':card_buttons}},
                       c['id'],selection_version=selection_version,public_message=ident)
@@ -466,9 +437,9 @@ def publish_turn(db,c,text,cfg,turn,*,message_id=None, itinerary=None, handoff_c
     elif turn.get('handoff'):
         from .knowledge import reopened_question
         reopening = reopened_question(db,c,p,text)
-        handoff(db,c,p,turn.get('handoff_request',text),cfg,reopening=reopening,itinerary=itinerary)
+        handoff(db,c,p,turn.get('handoff_request',text),cfg,reopening=reopening)
         return reply_id
-    db.execute('UPDATE cases SET state=%s WHERE id=%s',(Jsonb(local_itinerary_profile(p, itinerary, c["id"])),c['id']))
+    db.execute('UPDATE cases SET state=%s WHERE id=%s',(Jsonb(p),c['id']))
     return reply_id
 
 
@@ -554,7 +525,7 @@ def message_scope_filter(kind, identity, cfg):
     """, (*params, *retention_parameters(cfg)))
 
 
-def telegram_cases(db, lang, active_case, identity, page, cfg):
+def telegram_cases(db, lang, identity, page, cfg):
     count = max(1, cfg["handoff"]["staff_history_page_size"])
     before = int(page) if page.isdecimal() and len(page) < 19 else None
     permitted, params = case_access_filter("telegram", identity)
@@ -565,49 +536,12 @@ def telegram_cases(db, lang, active_case, identity, page, cfg):
     """, (*params, *retention_parameters(cfg), before, before, count + 1)).fetchall()
     visible = rows[:count]
     buttons = [[{"text": f"№{row['id']}", "callback_data": f"/switch {row['id']}"}] for row in visible]
-    if active_case is not None:
-        combine_label = "Combine with request" if lang == "en" else "Совместить с обращением"
-        buttons.extend([{"text": f"{combine_label} №{row['id']}",
-                         "callback_data": f"/combine {active_case} {row['id']}"}]
-                       for row in visible if row["id"] != active_case)
     if len(rows) > count:
         buttons.append([{"text": "Earlier requests" if lang == "en" else "Предыдущие обращения",
                          "callback_data": f"/cases {visible[-1]['id']}"}])
     if not buttons:
         return {"text": "You have no requests yet." if lang == "en" else "У вас пока нет обращений."}
     return {"text": PUBLIC_MENU[lang][1], "reply_markup": {"inline_keyboard": buttons}}
-
-
-def offer_combination(db, case, identity, requested, cfg, *, callback=False):
-    from . import combined_itinerary
-    en = case["lang"] == "en"
-    source, separator, target = requested.partition(" ")
-    if separator or callback:
-        if source != str(case["id"]) or not target:
-            return {"text": "Open this request before combining it." if en else
-                            "Откройте исходное обращение перед объединением."}
-        requested = target
-    if not requested or len(requested) >= 19 or not requested.isdecimal():
-        return {"text": "Choose a request to combine with this one." if en else "Выберите обращение для совместной поездки."}
-    try:
-        combined = combined_itinerary.combine(
-            db, case["id"], int(requested), cfg["itinerary"],
-            authorize=channel_case_authorizer(db, "telegram", identity, cfg),
-        )
-    except PermissionError:
-        return {"text": "That request is unavailable." if en else "Это обращение недоступно."}
-    except combined_itinerary.InvalidCombination:
-        return {"text": "These requests cannot be combined." if en else "Эти обращения нельзя объединить."}
-    numbers = ", ".join(f"№{number}" for number in combined["case_ids"])
-    text = ("Combined requests: " if en else "Объединены обращения: ") + numbers + "."
-    if conflict := combined["departure_conflict"]:
-        actions = dialogue.departure_conflict_actions(conflict["requested"], conflict["existing"])
-        text += "\n" + ("Which trip would you like to keep on that date?" if en
-                        else "Какую поездку оставить на спорную дату?")
-        return {"text": text, "navigation_scope": [combined["id"]], "reply_markup": {"inline_keyboard": [
-            [{"text": action["text"], "callback_data": action["action"]}] for action in actions
-        ]}}
-    return {"text": text, "navigation_scope": [combined["id"]]}
 
 
 def tourist_history(db, case, arg, cfg, identity):
@@ -669,13 +603,11 @@ def handle(db,bot,update):
             if text == "/start":
                 args = public_welcome(lang)
             elif action == "/cases":
-                args = telegram_cases(db, lang, locale["id"] if locale else None, str(chat_id), argument, cfg)
-            elif locale:
-                args = offer_combination(db, locale, str(chat_id), argument, cfg, callback=bool(callback))
+                args = telegram_cases(db, lang, str(chat_id), argument, cfg)
             else:
-                args = {"text": "Open a request first." if lang == "en" else "Сначала откройте обращение."}
-            queue(db, "public", chat_id, "sendMessage", args,
-                  locale["id"] if locale and "navigation_scope" in args else None)
+                args = {"text": "Combining requests is no longer available." if lang == "en"
+                        else "Объединение обращений больше недоступно."}
+            queue(db, "public", chat_id, "sendMessage", args)
             return
         c=channel_case(db,'telegram',str(chat_id),lang)
         if text.lower() in ('/en','/ru'):

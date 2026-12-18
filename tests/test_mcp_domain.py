@@ -7,6 +7,7 @@ from time import monotonic, sleep
 import uvicorn
 from mcp.server.fastmcp import FastMCP
 from mcp.types import CallToolResult
+from psycopg.types.json import Jsonb
 from starlette.applications import Starlette
 from starlette.responses import HTMLResponse
 from starlette.routing import Route
@@ -102,6 +103,10 @@ def test_both_levels_keep_original_snapshot_after_site_and_transport_failures(cl
         arguments = {key: value for key, value in {"start": start, "end": end}.items() if value}
         return await domain_mcp.call_tool("read_catalog", arguments, {"read_catalog"}, 4)
 
+    async def recheck(day, address="https://viapol.by/tour.htm"):
+        return await domain_mcp.call_tool("recheck_departure", {"url": address, "date": day},
+                                         {"recheck_departure"}, 4)
+
     async def validate_proposals():
         permitted = await domain_mcp.list_tools({"read_catalog"}, 4)
         assert [tool.name for tool in permitted] == ["read_catalog"]
@@ -109,6 +114,8 @@ def test_both_levels_keep_original_snapshot_after_site_and_transport_failures(cl
             await domain_mcp.call_tool("read_program", {"url": "https://viapol.by/tour.htm"}, {"read_catalog"}, 4)
         with pytest.raises(ValueError):
             await domain_mcp.call_tool("read_catalog", {"start": 123}, {"read_catalog"}, 4)
+        with pytest.raises(ValueError):
+            await recheck(saturday, origin + "/program")
 
     with serve(Starlette(routes=[Route("/schedule", schedule)])) as origin:
         url = origin + "/schedule"
@@ -127,6 +134,11 @@ def test_both_levels_keep_original_snapshot_after_site_and_transport_failures(cl
                 assert initial.complete_sources == [url]
                 observed, = initial.rows
                 assert (observed.date, observed.seats, observed.cached) == (saturday, "2", False)
+                selected = asyncio.run(recheck(saturday))
+                assert selected.match.date == saturday and not selected.ambiguous
+                assert selected.match.price == "180 BYN"
+                missing = asyncio.run(recheck(saturday, "https://viapol.by/other.htm"))
+                assert missing.match is None and not missing.ambiguous and missing.complete_sources == [url]
 
                 state.update(complete=False)
                 partial = asyncio.run(collect())
@@ -136,13 +148,14 @@ def test_both_levels_keep_original_snapshot_after_site_and_transport_failures(cl
                 assert cached.date == friday and cached.cached
 
                 state.update(code=503)
-                offline = asyncio.run(collect(saturday, saturday))
-                saved, = offline.rows
+                offline_recheck = asyncio.run(recheck(saturday))
+                saved = offline_recheck.match
                 assert saved == current.model_copy(update={"cached": True})
-                assert not offline.complete_sources
+                assert not offline_recheck.complete_sources
 
             offline_source = asyncio.run(collect(saturday, saturday))
-            assert offline_source == offline
+            assert offline_source.rows == [saved]
+            assert not offline_source.complete_sources
 
             state.update(code=200, complete=True)
             with serve(build_app()[0]) as moved_source:
@@ -151,7 +164,7 @@ def test_both_levels_keep_original_snapshot_after_site_and_transport_failures(cl
                 cli.check_mcp("source")
                 cli.refresh_catalog()
                 cli.refresh_catalog()
-    assert checked_urls == [url] * 4
+    assert checked_urls == [url] * 6
 
 
 def test_live_official_catalog_through_both_levels(client, monkeypatch):
@@ -167,14 +180,12 @@ def test_live_official_catalog_through_both_levels(client, monkeypatch):
         pytest.skip("Set VIAPOL_MCP_LIVE_CATALOG=1 for official catalog reads")
     monkeypatch.setenv("VIAPOL_MCP_SOURCE_TOKEN", "fixture-source")
     monkeypatch.setenv("VIAPOL_MCP_DOMAIN_TOKEN", "fixture-domain")
+    sources = store.local_defaults(include_local=False)["source"]
     with store.connect() as db:
-        configured = store.config(db)
-        url = configured["source"]["tours"]
-        db.execute("UPDATE settings SET value=jsonb_set(value,'{source}',jsonb_build_object('tours', %s::text))",
-                   (url,))
+        db.execute("UPDATE settings SET value=jsonb_set(value,'{source}',%s)", (Jsonb(sources),))
 
     def read_catalog():
-        return asyncio.run(domain_mcp.call_tool("read_catalog", {}, {"read_catalog"}, 30))
+        return asyncio.run(domain_mcp.call_tool("read_catalog", {}, {"read_catalog"}, 45))
 
     def read_program(url):
         return asyncio.run(domain_mcp.call_tool("read_program", {"url": url}, {"read_program"}, 30))
@@ -184,9 +195,12 @@ def test_live_official_catalog_through_both_levels(client, monkeypatch):
         with serve(build_app()[0]) as source:
             monkeypatch.setenv("VIAPOL_MCP_SOURCE_URL", source + "/mcp")
             live = read_catalog()
-            assert live.rows
-            assert all(row.source == url and not row.cached for row in live.rows)
-            program = read_program(live.rows[0].url)
+            assert {row.source for row in live.rows if not row.cached} == set(sources.values())
+            for name, address in sources.items():
+                dates = [row.date for row in live.rows if row.source == address]
+                print(f"{name}: {len(dates)} departures, {min(dates)} to {max(dates)}")
+            first_tour = next(row for row in live.rows if row.source == sources["tours"])
+            program = read_program(first_tour.url)
             assert program.data.title and (program.data.description or program.data.included)
             assert not program.cached
         fallback = read_catalog()

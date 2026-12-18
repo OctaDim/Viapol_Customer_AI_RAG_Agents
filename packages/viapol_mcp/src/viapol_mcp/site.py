@@ -10,6 +10,10 @@ from bs4 import BeautifulSoup
 
 from .models import ProgramResult, ScheduleResult
 
+GROUP_FARE = re.compile(r"(?:за|на)\s+(?:всю\s+)?группу|\bper\s+group\b", re.IGNORECASE)
+PERSON_FARE = re.compile(r"(?:за|на|с)\s+(?:1\s+)?человека|\bper\s+person\b", re.IGNORECASE)
+BARE_PRICE = re.compile(r"(?:от\s+)?\d[\d\s]*(?:[.,]\d{1,2})?", re.IGNORECASE)
+
 
 def clean(value):
     return " ".join(html.unescape(re.sub(r"<[^>]*>", " ", value)).split())
@@ -70,13 +74,21 @@ def parse_page(text, url):
         start_time = f"{int(start[1]):02d}:{start[2]}" if start else ""
         title = clean(link[3])
         duration = re.search(r"(?<!\d)(\d+)\s*(?:дн(?:я|ей)?|день)\b", title, re.IGNORECASE)
-        price = cell(6) + " BYN" if excursion else cell(5, 1 if seasonal else 0)
+        price = cell(6) if excursion else cell(5, 1 if seasonal else 0)
+        if excursion and BARE_PRICE.fullmatch(price):
+            price += " BYN"
+        if GROUP_FARE.search(price):
+            basis = "group"
+        elif excursion or seasonal or PERSON_FARE.search(price):
+            basis = "person"
+        else:
+            basis = "unknown"
         route = cell(5 if excursion or seasonal else 4)
         rows.append({
             "key": link[1], "title": title, "url": program_url, "start_time": start_time,
             "duration_days": int(duration[1]) if duration else None,
             "date": departure.isoformat(), "seats": seats,
-            "price": price, "price_basis": "person" if excursion or seasonal else "unknown", "route": route,
+            "price": price, "price_basis": basis, "route": route,
             "photo": official(url, photo[1]) if photo else "",
         })
     if not rows:

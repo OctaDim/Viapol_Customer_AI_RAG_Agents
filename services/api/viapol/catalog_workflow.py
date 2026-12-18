@@ -41,6 +41,11 @@ def read(t, name, arguments):
     return asyncio.run(domain_mcp.call_tool(name, arguments, ALLOWED_TOOLS, timeout(t)))
 
 
+def recheck(t, previous):
+    reference = {key: previous[key] for key in ("url", "date", "start_time") if key in previous}
+    return asyncio.run(domain_mcp.call_tool("recheck_departure", reference, {"recheck_departure"}, timeout(t)))
+
+
 def definitions(t):
     tools = asyncio.run(domain_mcp.list_tools(ALLOWED_TOOLS, timeout(t)))
     return [{"name": tool.name, "description": tool.description, "inputSchema": tool.inputSchema} for tool in tools]

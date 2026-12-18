@@ -54,8 +54,7 @@ function status(key) {
 
 function renderStatus() {
   const notice = !store.persistent ? 'storageUnavailable' : '';
-  const combineResult = ['combinedCases', 'combinedConflict', 'combineUnavailable'].includes(flash);
-  const label = (combineResult && progress?.phase) || flash || progress?.phase || notice;
+  const label = flash || progress?.phase || notice;
   $('status').textContent = label ? t(label) : '';
 }
 
@@ -608,26 +607,7 @@ $('lang').onchange = () => {
   store.write('lang', lang);
   language();
 };
-$('case-switch').onchange = async () => {
-  const choice = $('case-switch').value;
-  if (!choice.startsWith('combine:')) {
-    await switchCase(Number(choice));
-    return;
-  }
-  const original = activeCase;
-  const target = Number(choice.slice('combine:'.length));
-  showCases(cases, activeCase, t);
-  try {
-    const result = await api.json(`/v1/cases/${target}/combine?source=${original}`, {});
-    if (activeCase !== original || result.case !== original) return;
-    const history = await api.json(historyUrl(original));
-    if (activeCase !== original) return;
-    setActive(history);
-    status(history.actions.some(action => action.action.startsWith('keep:')) ? 'combinedConflict' : 'combinedCases');
-  } catch {
-    if (activeCase === original) status('combineUnavailable');
-  }
-};
+$('case-switch').onchange = () => switchCase(Number($('case-switch').value));
 $('text').oninput = draftChanged;
 $('compose').onsubmit = event => {
   event.preventDefault();

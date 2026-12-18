@@ -38,6 +38,12 @@ def departure_identity(row):
     return row["key"], row["url"], row["date"], row.get("start_time", "")
 
 
+def matching_departures(rows, reference):
+    # The numeric suffix of an HTML link is its position on that page.
+    return [row for row in rows if row["url"] == reference["url"] and row["date"] == reference["date"]
+            and (not reference.get("start_time") or row.get("start_time") == reference["start_time"])]
+
+
 def snapshot_rows(saved, source, *, cached=False):
     return [row | {"checked": row.get("checked") or saved["checked"].isoformat(),
                    "cached": cached or row.get("cached", False), "source": source}

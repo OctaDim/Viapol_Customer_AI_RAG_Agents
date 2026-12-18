@@ -38,34 +38,17 @@ export function showCases(cases, activeCase, t) {
     option.value = id;
     control.append(option);
   }
-  if (activeCase != null && cases.length > 1) {
-    const combine = tag('optgroup');
-    combine.label = t('combineCases');
-    for (const id of cases) {
-      if (id === activeCase) continue;
-      const option = tag('option', t('combineWith') + id);
-      option.value = 'combine:' + id;
-      combine.append(option);
-    }
-    control.append(combine);
-  }
   control.value = activeCase ?? '';
 }
 
 function fareDetails(estimate, t) {
   if (!estimate) return '';
-  const messages = {
-    unknown: 'fareUnknown',
-    missing_child_fare: 'fareMissingChild',
-    missing_participant_fare: 'fareMissingParticipant',
-    rate_unavailable: 'fareMissingRate',
-    above_budget: 'fareAboveBudget',
-    within_budget: 'fareWithinBudget',
-  };
+  const messages = {unknown: 'fareUnknown', above_budget: 'fareAboveBudget', within_budget: 'fareWithinBudget'};
+  const basis = estimate.basis === 'person' ? 'farePerson' : 'fareGroup';
   return [
-    estimate.amount && `${t('fareSubtotal')} ${estimate.amount} ${estimate.currency}`,
-    messages[estimate.status] && t(messages[estimate.status]),
-    estimate.rate_date && `${t('fareRateDate')} ${estimate.rate_date}`,
+    estimate.amount && estimate.basis && `${t(basis)} ${estimate.amount} ${estimate.currency}`,
+    estimate.budget && `${t('fareBudget')} ${estimate.budget.amount} ${estimate.budget.currency}`,
+    (estimate.budget || !estimate.amount) && messages[estimate.status] && t(messages[estimate.status]),
   ].filter(Boolean).join(' · ');
 }
 

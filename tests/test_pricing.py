@@ -1,41 +1,28 @@
-from datetime import date
-from decimal import Decimal
-
-import httpx
+import pytest
 
 from services.api.viapol import pricing
 
 
-def test_group_budget_partial_fare_explained():
-    profile = {}
-    pricing.extract(profile, "2 взрослых и ребёнок, бюджет 500 BYN за всех")
-    assert profile["people"] == 3
-    result = pricing.estimate({"price": "180 BYN", "price_basis": "person"}, profile, {}, {})
-    assert result["amount"] == "360"
-    assert result["status"] == "missing_child_fare"
-    profile["budget"]["amount"] = "350"
-    assert pricing.estimate({"price": "180 BYN", "price_basis": "person"}, profile, {}, {})["status"] == "above_budget"
+@pytest.mark.parametrize(("price", "basis", "currency", "people", "status", "total"), [
+    ("180 BYN", "person", "BYN", 3, "above_budget", "540"),
+    ("480 BYN", "group", "BYN", 3, "within_budget", "480"),
+    ("180 BYN", "person", "RUB", 3, "unknown", "540"),
+    ("180 BYN / 160 BYN", "person", "BYN", 3, "unknown", None),
+    ("180 BYN", "unknown", "BYN", 3, "unknown", None),
+])
+def test_one_published_fare_compared_with_group_budget(price, basis, currency, people, status, total):
+    profile = {"people": people, "adults": 2, "children": 1,
+               "budget": {"amount": "500", "currency": currency, "basis": "group"}}
+    result = pricing.estimate({"price": price, "price_basis": basis}, profile)
+    assert result["status"] == status
+    assert result.get("amount") == total
+    assert result["budget"] == profile["budget"]
+    assert not {"converted_budget", "rate_date"} & result.keys()
 
 
-def test_nbrb_uses_quotation_units_and_preserves_published_currency_on_error(monkeypatch):
-    day = date(2032, 1, 5)
-    cfg = {"timeouts": {"exchange_rates_seconds": 5}, "exchange_rates": {"endpoint": "https://api.nbrb.by/exrates/rates"}}
-
-    def quote(url, *, params, timeout):
-        assert params == {"parammode": 2, "ondate": day.isoformat()}
-        return httpx.Response(200, json={"Cur_Scale": 100, "Cur_OfficialRate": 3.2,
-                                        "Cur_Abbreviation": "RUB", "Date": day.isoformat()},
-                              request=httpx.Request("GET", url))
-
-    monkeypatch.setattr(pricing.httpx, "get", quote)
-    assert pricing.rate("RUB", cfg, day, {}) == Decimal("0.032")
-
-    def unavailable(*args, **kwargs):
-        raise httpx.ReadTimeout("test")
-
-    monkeypatch.setattr(pricing.httpx, "get", unavailable)
-    profile = {"budget": {"amount": "6000", "currency": "RUB", "basis": "group"}, "people": 1}
-    result = pricing.estimate({"price": "170 BYN", "price_basis": "person"}, profile, cfg, {}, day)
-    assert result["status"] == "rate_unavailable"
-    assert result["currency"] == "BYN"
-    assert result["amount"] == "170"
+def test_group_fare_does_not_get_divided_to_match_per_person_budget():
+    result = pricing.estimate({"price": "500 BYN", "price_basis": "group"}, {
+        "people": 4, "budget": {"amount": "180", "currency": "BYN", "basis": "person"},
+    })
+    assert result["status"] == "unknown"
+    assert result["amount"] == "500"

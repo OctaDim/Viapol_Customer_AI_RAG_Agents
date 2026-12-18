@@ -50,19 +50,24 @@ def initial_settings():
         candidate = SETTINGS_TREE.validate_python(candidate, strict=True)
     except ValidationError:
         raise InitialSettingsError("Начальные настройки TOML содержат неподдерживаемый тип значения") from None
-    cfg, conflicts = validate(remove_manual_settings(candidate), {}, replace=True)
+    cfg, conflicts = validate(remove_retired_settings(candidate), {}, replace=True)
     if conflicts:
         reasons = "\n".join(f"{item['key']} — {item['reason']}" for item in conflicts)
         raise InitialSettingsError(f"Начальные настройки TOML отклонены:\n{reasons}")
     return cfg
 
 
-def remove_manual_settings(settings):
-    if "conversation" not in settings or not isinstance(settings["conversation"], dict):
-        return settings
-    remaining = {key: value for key, value in settings["conversation"].items()
-                 if key not in {"manual_group_sizes", "allow_mode_switch"}}
-    return settings | {"conversation": remaining}
+def remove_retired_settings(settings):
+    filtered = {key: value for key, value in settings.items() if key != "exchange_rates"}
+    retired = {
+        "conversation": {"manual_group_sizes", "allow_mode_switch"},
+        "itinerary": {"allow_same_day", "minimum_connection_minutes", "allow_change_of_location"},
+        "timeouts": {"exchange_rates_seconds"},
+    }
+    for section, names in retired.items():
+        if isinstance(filtered.get(section), dict):
+            filtered[section] = {key: value for key, value in filtered[section].items() if key not in names}
+    return filtered
 
 
 def require_installation(db):

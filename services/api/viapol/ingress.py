@@ -6,11 +6,21 @@ from uuid import uuid4
 
 from psycopg.types.json import Jsonb
 
-from . import catalog, catalog_progress, combined_itinerary, dialogue, failure_cycles, knowledge, reply_stream, routing, source_mcp, store
-
+from . import (
+    catalog,
+    catalog_progress,
+    dialogue,
+    failure_cycles,
+    knowledge,
+    reply_stream,
+    routing,
+    source_mcp,
+    store,
+)
 
 SEARCH_FIELDS = ("route", "start", "end", "date_options", "people", "party_sizes",
-                 "adults", "children", "budget", "combine")
+                 "adults", "children", "budget", "duration_days", "interests", "priority", "accommodation",
+                 "departure_city", "special_conditions")
 PUBLISHED_LISTS = ("options", "previous_options")
 
 
@@ -241,17 +251,6 @@ def assistant_free_form(case, item):
     return item["bot"] == "public" and not case["state"].get("manual")
 
 
-def authorize_turn(db, item, cfg):
-    if item["bot"] == "web":
-        identity = item["event"].get("identity")
-        kind = "web"
-    else:
-        _, _, chat, _, private_text = fields(item["event"])
-        identity = str(chat["id"]) if private_text else None
-        kind = "telegram"
-    return routing.channel_case_authorizer(db, kind, identity, cfg) if identity else lambda _: False
-
-
 def preferences_changed(before, after):
     return any(before.get(key) != after.get(key) for key in SEARCH_FIELDS)
 
@@ -333,7 +332,7 @@ def defer_search(db, case, item, turn):
     return True
 
 
-def calculate(case, cfg, item, *, published_profile=None, on_interpretation=None, origin=None, group=None):
+def calculate(case, cfg, item, *, published_profile=None, on_interpretation=None, origin=None):
     parts = list(turn_parts(item))
     profile=dict(case["state"])
     installed = source_mcp.enabled()
@@ -357,11 +356,12 @@ def calculate(case, cfg, item, *, published_profile=None, on_interpretation=None
         on_reply = None
         public_generation = bool(model_messages) or item["bot"] == "web" and not text.startswith("/")
         if not installed and origin is not None and public_generation and dialogue.reply_stream_configured(cfg):
-            on_reply = reply_stream.reporter(io, origin, item, group)
+            on_reply = reply_stream.reporter(io, origin, item)
         with catalog.report_progress(progress):
             return dialogue.build_graph(io, on_interpretation=on_interpretation, on_reply=on_reply).invoke({
                 "text":text, "posted_at":posted_at, "lang":case["lang"], "profile":profile,"cfg":cfg,
-                "case_id":case["id"], "message_id":message_id, "program_context":item["event"].get("program_context"),
+                "case_id":case["id"], "case_mode":case["mode"], "message_id":message_id,
+                "program_context":item["event"].get("program_context"),
                 "telegram":item["bot"] == "public", "model_messages":model_messages,
                 "provisional_search":published_profile is not None, "published_profile":published_profile,
                 "provisional_reply":on_reply is not None,
@@ -410,19 +410,13 @@ def execute(item):
         if case["mode"]=="human":
             forward_deferred(db, case, deferred)
             for text, _, message_id in turn_parts(item):
-                if not text.startswith("staff-question:"):
+                if not text.startswith(("staff-question:", "keep:", "/fare ")):
                     routing.forward_to_owner(db,case,text,message_id=message_id)
             complete(db,item)
             return True
         cfg=store.config(db)
-        authorize = authorize_turn(db, item, cfg)
-        group = combined_itinerary.snapshot(db, case, authorize=authorize)
-        if group and deferred:
-            clear_deferred(db, deferred)
-            deferred = None
     earlier = deferred["event"]["deferred_search"] if deferred else None
-    visible = routing.visible_itinerary_options(case["state"], group)
-    context = case | {"state": combined_itinerary.profile(visible, group)}
+    context = case
     if earlier:
         profile = {key: value for key, value in earlier["profile"].items() if key not in PUBLISHED_LISTS}
         profile.update({key: case["state"][key] for key in PUBLISHED_LISTS if key in case["state"]})
@@ -434,25 +428,22 @@ def execute(item):
             nonlocal pending
             if result["intent"] in {"program", "company"}:
                 pending = knowledge.begin(cfg, context, item["work_text"])
-            if not source_mcp.enabled():
+            if earlier or not source_mcp.enabled():
                 acknowledge_preferences(case, context, item, earlier, result)
 
         turn=calculate(context,cfg,item,published_profile=case["state"] if earlier else None,
-                       on_interpretation=on_interpretation, origin=case, group=group)
+                       on_interpretation=on_interpretation, origin=case)
         fragment, delayed = knowledge.read_initial(cfg, pending)
     after_publish = None
     with store.connect() as db:
-        ids = group["case_ids"] if group else [case_id]
-        locked = {row["id"]: row for row in db.execute(
-            "SELECT * FROM cases WHERE id=ANY(%s::bigint[]) ORDER BY id FOR UPDATE", (ids,))}
-        current = locked.get(case_id)
+        current = db.execute("SELECT * FROM cases WHERE id=%s FOR UPDATE", (case_id,)).fetchone()
         saved = held(db,item) if current else None
         if not saved:
             return False
         if current["mode"]=="human":
             forward_deferred(db, current, deferred)
             for text, _, message_id in turn_parts(item):
-                if not text.startswith("staff-question:"):
+                if not text.startswith(("staff-question:", "keep:", "/fare ")):
                     routing.forward_to_owner(db,current,text,message_id=message_id)
         elif (current["assignment_version"],current["selection_version"],current["mode"],current["state"]) != (
               case["assignment_version"],case["selection_version"],case["mode"],case["state"]):
@@ -481,7 +472,7 @@ def execute(item):
                             if field in earlier["profile"]:
                                 turn["profile"][field] = earlier["profile"][field]
                 clear_deferred(db, deferred)
-            if model_turn and group is None and defer_search(db, current, item, turn):
+            if model_turn and defer_search(db, current, item, turn):
                 complete(db,item)
                 return True
             if (item["bot"] == "public" and not saved["event"].get("preference_acknowledged")
@@ -500,26 +491,8 @@ def execute(item):
                     turn['handoff'] = False
                 elif excerpt and excerpt not in turn["reply"]:
                     turn["reply"] += "\n" + excerpt
-            try:
-                itinerary = combined_itinerary.publish(
-                    db, current, group, turn, authorize=authorize_turn(db, item, cfg),
-                )
-            except combined_itinerary.StaleItinerary:
-                db.execute("""
-                    UPDATE inbox SET attempt_id=NULL,attempt_until=NULL,attempts=GREATEST(attempts-1,0)
-                    WHERE bot=%s AND seq=%s
-                """, (item["bot"], item["seq"]))
-                finish_progress(db, item)
-                return "recalculate"
-            origin = turn.get("itinerary_move_from") or {}
-            handoff_case = locked.get(origin.get(combined_itinerary.OWNER))
-            scope = routing.public_itinerary_scope.set(itinerary["id"] if itinerary else None)
-            try:
-                answer = routing.publish_turn(db,current,item["work_text"],cfg,turn,
-                                              message_id=item["event"].get("public_input_id"),
-                                              itinerary=itinerary, handoff_case=handoff_case)
-            finally:
-                routing.public_itinerary_scope.reset(scope)
+            answer = routing.publish_turn(db, current, item["work_text"], cfg, turn,
+                                          message_id=item["event"].get("public_input_id"))
             after_publish = knowledge.persist(db,current,cfg,pending,fragment,delayed,answer,
                                               item["event"].get("public_input_id"))
         complete(db,item)

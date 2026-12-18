@@ -71,11 +71,11 @@ def test_requests_keyboard_opens_the_same_accessible_cases_as_command(client):
     command, menu = outgoing(client, "public")
     assert command == menu
     assert {button["callback_data"] for row in menu["reply_markup"]["inline_keyboard"] for button in row} == {
-        f"/switch {first}", f"/switch {second}", f"/combine {first} {second}",
+        f"/switch {first}", f"/switch {second}",
     }
     incoming(client, "public", 3, 120, f"/combine {second}")
     [combined] = outgoing(client, "public")
-    assert combined["text"] == f"Объединены обращения: №{first}, №{second}."
+    assert combined["text"] == "Объединение обращений больше недоступно."
 
 
 def test_previous_case_combine_button_never_changes_the_new_current_case(client):
@@ -88,7 +88,7 @@ def test_previous_case_combine_button_never_changes_the_new_current_case(client)
     outgoing(client, "public")
     incoming(client, "public", 2, 120, f"/combine {source} {target}", callback=True)
     [result] = outgoing(client, "public")
-    assert "Откройте исходное обращение" in result["text"]
+    assert "Объединение обращений больше недоступно" in result["text"]
     with store.connect() as db:
         assert db.execute("SELECT id FROM combined_itineraries").fetchone() is None
 

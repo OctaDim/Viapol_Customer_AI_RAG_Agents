@@ -1,9 +1,9 @@
-"""Budget comparisons use published fares and optional dated NBRB quotations."""
+"""Compare one published fare and a budget on the same terms."""
 import re
-from datetime import date
-from decimal import Decimal, InvalidOperation
+from decimal import Decimal
+from typing import Annotated, Literal
 
-import httpx
+from pydantic import BaseModel, Field, ValidationError
 
 AMOUNT = r"(\d{1,3}(?:[ \u00a0\u202f]\d{3})+(?:[.,]\d{1,2})?|\d+(?:[.,]\d{1,2})?)"
 CURRENCY = {
@@ -19,6 +19,20 @@ ALL = re.compile(r'за всех|на всех|за семью|total|for all|who
 PERSON = re.compile(r'за человека|с человека|на человека|per person|each', re.I)
 CHILDREN = re.compile(r'(?:(\d+)\s*(?:реб[её]н\w*|дет\w*|child(?:ren)?)|\bреб[её]н(?:ок|ка)\b|\ba child\b)', re.I)
 ADULTS = re.compile(r'(\d+)\s*(?:взросл\w*|adults?)', re.I)
+EXCLUDED_FARE = re.compile(r'\b(?:детск\w*|дети|детей|реб[её]н\w*|child\w*|доплат\w*|supplement)\b', re.IGNORECASE)
+INDICATIVE = re.compile(r'^\s*(?:от|from)\s+', re.IGNORECASE)
+
+
+class Budget(BaseModel):
+    amount: Annotated[Decimal, Field(ge=0, allow_inf_nan=False)]
+    currency: str
+    basis: Literal["person", "group"] | None
+
+
+class PublishedFare(BaseModel):
+    amount: Annotated[Decimal, Field(ge=0, allow_inf_nan=False)]
+    currency: str
+    basis: Literal["person", "group"]
 
 
 def money(text):
@@ -54,56 +68,44 @@ def extract(profile, text):
             profile["people"] = int(adult[1]) + profile["children"]
 
 
-def rate(currency, cfg, day, cache):
-    if currency == "BYN":
-        return Decimal(1)
-    if currency not in cache:
-        timeout = cfg["timeouts"]["exchange_rates_seconds"]
-        url = cfg["exchange_rates"]["endpoint"].rstrip("/") + "/" + currency
-        try:
-            r = httpx.get(url, params={"parammode": 2, "ondate": day.isoformat()}, timeout=timeout)
-            r.raise_for_status()
-            quote = r.json()
-            if quote["Cur_Abbreviation"].upper() != currency or quote["Date"][:10] != day.isoformat():
-                raise ValueError("Unexpected quotation")
-            factor = Decimal(str(quote["Cur_OfficialRate"])) / Decimal(quote["Cur_Scale"])
-            cache[currency] = factor if factor.is_finite() and factor > 0 else None
-        except (httpx.HTTPError, KeyError, ValueError, InvalidOperation, TypeError, ZeroDivisionError):
-            cache[currency] = None
-    return cache[currency]
-
-
-def estimate(card, profile, cfg, rates, day=None):
-    budget = profile.get("budget")
-    if not budget or not budget["basis"]:
-        return None
-    day = day or date.today()
+def published_fare(card):
     known = money(card["price"])
-    result = {"budget": budget, "status": "unknown", "source": "published"}
-    by_currency = dict((currency, amount) for amount, currency in known)
-    if not known or len(by_currency) != len(known) or card.get("price_basis") != "person":
+    if (len(known) != 1 or card.get("price_basis") not in {"person", "group"}
+            or EXCLUDED_FARE.search(card["price"]) or INDICATIVE.search(card["price"])):
+        return None
+    (amount, currency), = known
+    return PublishedFare(amount=amount, currency=currency, basis=card["price_basis"])
+
+
+def visible_price(card, lang):
+    raw = card["price"]
+    if EXCLUDED_FARE.search(raw) or len(money(raw)) > 1:
+        return "Fare to be confirmed" if lang == "en" else "Тариф уточняется"
+    if fare := published_fare(card):
+        suffix = {"person": ("на человека", "per person"), "group": ("за группу", "per group")}[fare.basis]
+        return f"{fare.amount} {fare.currency} {suffix[lang == 'en']}"
+    return raw
+
+
+def estimate(card, profile):
+    raw_budget = profile.get("budget")
+    try:
+        budget = Budget.model_validate(raw_budget) if raw_budget is not None else None
+    except ValidationError:
+        return None
+    result = {"budget": budget.model_dump(mode="json") if budget else None, "status": "unknown", "source": "published"}
+    fare = published_fare(card)
+    if not fare:
         return result
-    adults = profile.get("adults")
-    children = profile.get("children", 0)
-    if adults is None and children:
+    basis = "person" if fare.basis == "person" and budget and budget.basis == "person" else "group"
+    multiplier = profile.get("people") if fare.basis == "person" and basis == "group" else 1
+    if type(multiplier) is not int or multiplier < 1:
         return result
-    adults = profile["people"] if adults is None else adults
-    multiplier = adults if budget["basis"] == "group" else 1
-    price, currency = known[0]
-    subtotal = price * multiplier
-    result |= {"amount": str(subtotal), "currency": currency, "count": multiplier}
-    if currency == budget["currency"]:
-        converted = Decimal(budget["amount"])
-    else:
-        from_rate = rate(budget["currency"], cfg, day, rates)
-        into_rate = rate(currency, cfg, day, rates)
-        if not from_rate or not into_rate:
-            return result | {"status": "rate_unavailable"}
-        converted = Decimal(budget["amount"]) * from_rate / into_rate
-        result |= {"converted_budget": f"{converted:.2f}", "rate_date": day.isoformat()}
-    if subtotal > converted:
-        return result | {"status": "above_budget"}
-    return result | {"status": "missing_child_fare" if children else "within_budget"}
+    total = fare.amount * multiplier
+    result |= {"amount": str(total), "currency": fare.currency, "basis": basis}
+    if budget and budget.currency == fare.currency and budget.basis == basis:
+        result["status"] = "above_budget" if total > budget.amount else "within_budget"
+    return result
 
 
 def explanation(estimate, lang):
@@ -111,23 +113,22 @@ def explanation(estimate, lang):
         return ""
     en = lang == "en"
     status = estimate["status"]
-    if status == "unknown":
-        return (" Staff must verify the fare conditions for this group." if en else
-                " Сотрудник уточнит применимые условия тарифа для вашей группы.")
-    amount = f'{estimate["amount"]} {estimate["currency"]}'
-    body = (" Published subtotal: " if en else " Известная часть стоимости — ") + amount + "."
-    if status == "missing_child_fare":
-        body += (" The child fare is not published. Staff will confirm whether the trip fits your budget." if en else
-                 " Детский тариф не опубликован. Сотрудник уточнит его и проверит, укладывается ли поездка в ваш бюджет.")
-    elif status == "missing_participant_fare":
-        body += (" Staff will verify fares for the remaining participants." if en else
-                 " Сотрудник уточнит тарифы остальных участников.")
-    elif status == "above_budget":
+    body = ""
+    if estimate.get("amount") is not None and estimate.get("basis"):
+        amount = f'{estimate["amount"]} {estimate["currency"]}'
+        if estimate["basis"] == "group":
+            body += f" For the group: {amount}." if en else f" За группу — {amount}."
+        else:
+            body += f" Per person: {amount}." if en else f" На человека — {amount}."
+    budget = estimate.get("budget")
+    if budget:
+        amount = f'{budget["amount"]} {budget["currency"]}'
+        body += f" Budget: {amount}." if en else f" Бюджет — {amount}."
+    if status == "above_budget":
         body += (" Above the stated budget." if en else " Этот вариант превышает указанный бюджет.")
-    elif status == "rate_unavailable":
-        body += (" The exchange rate is unavailable, so the fare is shown in the published currency." if en else
-                 " Курс недоступен, поэтому цена показана в валюте тура.")
-    if estimate.get("rate_date"):
-        body += (" Indicative NBRB rate on " if en else " Ориентировочный курс НБРБ на ") + estimate["rate_date"] + "."
-    return body + (" Viapol staff will confirm the final price and rate." if en else
-                   " Итоговую стоимость и применимый курс подтвердит сотрудник Виаполя.")
+    elif status == "within_budget":
+        body += (" Within the stated budget." if en else " Укладывается в бюджет.")
+    elif budget or not body:
+        body += (" Viapol staff will verify the applicable fare and budget." if en else
+                 " Сотрудник Виаполя уточнит применимый тариф и соответствие бюджету.")
+    return body

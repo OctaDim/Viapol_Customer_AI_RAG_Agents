@@ -2,16 +2,32 @@
 import asyncio
 import json
 import secrets
-from datetime import datetime
 from typing import Literal
 from urllib.parse import urlsplit
 from uuid import UUID
 
-from fastapi import APIRouter, BackgroundTasks, Depends, Header, HTTPException, Query, Request
+from fastapi import (
+    APIRouter,
+    BackgroundTasks,
+    Depends,
+    Header,
+    HTTPException,
+    Request,
+)
 from pydantic import AwareDatetime, BaseModel, Field
 from starlette.responses import StreamingResponse
 
-from . import catalog_progress, combined_itinerary, dialogue, ingress, links, reply_stream, routing, store, web_receipts
+from . import (
+    catalog_progress,
+    dialogue,
+    ingress,
+    links,
+    pricing,
+    reply_stream,
+    routing,
+    store,
+    web_receipts,
+)
 from .delivery import CASE_NOT_EXPIRED, retention_parameters
 
 router = APIRouter(prefix="/v1")
@@ -182,11 +198,12 @@ def settings(cfg):
     }
 
 
-def cards(state, show_website):
-    return [{k: card[k] for k in ("key", "title", "route", "date", "seats", "price", "photo",
+def cards(state, show_website, lang="ru"):
+    return [{k: card[k] for k in ("key", "title", "route", "date", "seats", "photo",
                                 "cached", "checked", "duration_days", "start_time", "url", "cost_estimate",
                                 "party_availability") if k in card}
-            | {"website_enabled": show_website} for card in state.get("options", [])]
+            | {"website_enabled": show_website, "price": pricing.visible_price(card, lang)}
+            for card in state.get("options", [])]
 
 
 @router.get("/history")
@@ -196,18 +213,15 @@ def get_history(after: int = 0, case: int | None = None, key=Depends(session_key
         row = case_for(db, key, case)
         config = store.config(db)
         cfg = settings(config)
-        authorize = routing.channel_case_authorizer(db, "web", key, config)
-        trip = combined_itinerary.snapshot(db, row, authorize=authorize)
-        state = routing.visible_itinerary_options(row["state"], trip)
-        actions = [action for action in state.get("actions", []) if not dialogue.legacy_manual_action(action["action"])]
-        if trip and (conflict := trip["departure_conflict"]):
-            actions = dialogue.departure_conflict_actions(conflict["requested"], conflict["existing"])
+        state = row["state"]
+        actions = [action for action in state.get("actions", [])
+                   if not dialogue.legacy_manual_action(action["action"]) and not action["action"].startswith("keep:")]
         return {"case": row["id"], "lang": row["lang"], "mode": row["mode"],
                 "manual": False, "settings": cfg,
                 "messages": history(db, row, after, key, config),
                 "progress": catalog_progress.current(db, row["id"]),
-                "draft": reply_stream.current(db, row["id"], authorize=authorize),
-                "options": cards(state, cfg["show_website_link"]),
+                "draft": reply_stream.current(db, row["id"]),
+                "options": cards(state, cfg["show_website_link"], row["lang"]),
                 "actions": actions}
 
 
@@ -231,8 +245,7 @@ def stream_batch(key, case, after, notice_after):
                 ) ORDER BY m.id
         """, (key, case, notice_after, *retention_parameters(config), *scope_params)).fetchall()
         progress = catalog_progress.current(db, case)
-        authorize = routing.channel_case_authorizer(db, "web", key, config)
-        draft = reply_stream.current(db, case, authorize=authorize)
+        draft = reply_stream.current(db, case)
     return rows, notices, progress, draft
 
 
@@ -375,18 +388,3 @@ def switch(number: int, key=Depends(session_key)):
             ON CONFLICT (kind,identity) DO UPDATE SET case_id=excluded.case_id
         """, (key,number))
     return {"case": number}
-
-
-@router.post("/cases/{number}/combine")
-def combine_cases(number: int, source: int = Query(ge=1), key=Depends(session_key)):
-    with store.connect() as db:
-        original = case_for(db, key, source)
-        cfg = store.config(db)
-        authorize = routing.channel_case_authorizer(db, "web", key, cfg)
-        try:
-            trip = combined_itinerary.combine(db, original["id"], number, cfg["itinerary"], authorize=authorize)
-        except PermissionError:
-            raise HTTPException(403) from None
-        except combined_itinerary.InvalidCombination as error:
-            raise HTTPException(409, str(error)) from None
-        return {"case": original["id"], "combined_cases": trip["case_ids"]}

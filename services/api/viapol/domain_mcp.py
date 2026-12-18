@@ -63,6 +63,24 @@ class CatalogResult(MCPModel):
     complete_sources: list[str]
 
 
+class DepartureReference(MCPModel):
+    url: str
+    date: DepartureDate
+    start_time: str = ""
+
+    @field_validator("url")
+    @classmethod
+    def official_address(cls, url: str) -> str:
+        if programs.program_url(url) is None:
+            raise ValueError("Invalid official program address")
+        return url
+
+
+class RecheckResult(CatalogResult):
+    match: PublishedDeparture | None
+    ambiguous: bool
+
+
 class ProgramObservation(ProgramResult):
     cached: bool
 
@@ -96,6 +114,14 @@ def published_program(query: ProgramQuery) -> ProgramObservation:
     return ProgramObservation.model_validate(result)
 
 
+def rechecked_departure(reference: DepartureReference) -> RecheckResult:
+    result = catalog_for_period(CatalogQuery())
+    matches = catalog.matching_departures(result.model_dump()["rows"], reference.model_dump())
+    return RecheckResult.model_validate(result.model_dump() | {
+        "match": matches[0] if len(matches) == 1 else None, "ambiguous": len(matches) > 1,
+    })
+
+
 def build_app():
     server = create_server("Viapol catalog operations", "DOMAIN", 8110)
 
@@ -109,12 +135,18 @@ def build_app():
         """Read the official program or its last verified observation."""
         return await asyncio.to_thread(published_program, ProgramQuery(url=url))
 
+    @server.tool()
+    async def recheck_departure(url: str, date: DepartureDate, start_time: str = "") -> RecheckResult:
+        """Refresh the official timetable and resolve exactly the selected program, day and start time."""
+        return await asyncio.to_thread(rechecked_departure, DepartureReference(url=url, date=date, start_time=start_time))
+
     return protected_app(server, "DOMAIN"), server.settings
 
 
 TOOLS: dict[str, tuple[type[MCPModel], type[MCPModel]]] = {
     "read_catalog": (CatalogQuery, CatalogResult),
     "read_program": (ProgramQuery, ProgramObservation),
+    "recheck_departure": (DepartureReference, RecheckResult),
 }
 
 

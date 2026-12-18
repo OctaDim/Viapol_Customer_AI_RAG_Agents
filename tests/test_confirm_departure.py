@@ -163,6 +163,37 @@ def test_legacy_card_can_only_resolve_to_unique_departure(monkeypatch):
     assert graph_turn(monkeypatch,[one],p,"pick:45").get("handoff")
     other={**row(START),"start_time":"12:00"}
     assert not graph_turn(monkeypatch,[one,other],p,"pick:45").get("handoff")
+    assert not graph_turn(monkeypatch, [one, other | {"cached": True}], p, "pick:45").get("handoff")
+
+
+def test_selected_departure_survives_schedule_row_renumbering(monkeypatch):
+    morning = row(START) | {"start_time": "09:00"}
+    afternoon = row(START) | {"key": "46", "start_time": "14:00"}
+    profile = {"people": 4, "route": "Несвиж", "start": START, "options": [dialogue._option(morning)]}
+    updated = [afternoon | {"key": "45"}, morning | {"key": "46"}]
+    result = graph_turn(monkeypatch, updated, profile, "pick:" + profile["options"][0]["key"])
+    assert result["handoff"]
+    assert result["profile"]["chosen"]["start_time"] == "09:00"
+
+
+@pytest.mark.parametrize("accept", [True, False])
+def test_price_change_offers_agreement_or_a_return_to_search(monkeypatch, accept):
+    saved = row(START) | {"price_basis": "person"}
+    current = saved | {"price": "200 BYN"}
+    card = dialogue._option(saved)
+    profile = {"people": 2, "route": "Несвиж", "start": START, "end": START, "options": [card]}
+    result = graph_turn(monkeypatch, [current], profile, "pick:" + card["key"])
+    assert not result.get("handoff")
+    assert "180 BYN" in result["reply"] and "200 BYN" in result["reply"]
+    agree, back = result["actions"]
+    action = (agree if accept else back)["action"]
+    next_turn = graph_turn(monkeypatch, [current], result["profile"], action)
+    assert bool(next_turn.get("handoff")) is accept
+    if accept:
+        assert next_turn["profile"]["chosen"]["price"] == "200 BYN"
+    else:
+        assert next_turn["cards"][0]["price"] == "200 BYN"
+        assert "chosen" not in next_turn["profile"]
 
 
 def test_seasonal_schedule_reads_second_price_cell():
@@ -181,6 +212,15 @@ def test_seasonal_schedule_reads_second_price_cell():
         "Minsk and Nesvizh", "2032-12-31", "400 BYN", "5")
 
 
+def test_group_fare_basis_from_timetable_overrides_the_table_default():
+    from services.api.viapol.catalog import parse_page
+    from tests.test_mcp_sources import departures
+
+    schedule = departures("2032-01-03", 5).replace(">180", ">480 BYN за группу")
+    published, = parse_page(schedule, "https://viapol.by/belarus.htm")
+    assert (published["price"], published["price_basis"]) == ("480 BYN за группу", "group")
+
+
 def test_program_reads_only_published_program_blocks():
     from services.api.viapol.programs import meal_included, parse_program
 
@@ -194,59 +234,74 @@ def test_program_reads_only_published_program_blocks():
     assert not meal_included({"included": ["lunch costs extra"]})
 
 
-def test_itinerary_waits_until_the_day_after_multiday_return():
-    from services.api.viapol.itinerary import compatible
+def test_link_without_a_departure_answers_from_the_published_program(monkeypatch):
+    from services.api.viapol import questions
 
-    first = {"date": "2032-04-01", "duration_days": 2}
-    same_return_day = {"date": "2032-04-02"}
-    following_day = {"date": "2032-04-03"}
-    assert not compatible(first, same_return_day, {"allow_same_day": False})
-    assert compatible(first, following_day, {"allow_same_day": False})
-
-
-@pytest.mark.parametrize("keep_requested", [True, False])
-def test_shared_selection_preserves_both_choices_until_date_conflict_resolved(monkeypatch, keep_requested):
-    later = (date.fromisoformat(NEXT) + timedelta(days=1)).isoformat()
-    original = row(START) | {"title": "Несвиж"}
-    conflicting = row(NEXT) | {"title": "Мир", "route": "Мир", "key": "47"}
-    moved = row(NEXT) | {"title": "Несвиж"}
-    alternative = row(later) | {"title": "Несвиж"}
-    choices = [original, conflicting]
-    profile = {"people": 2, "combine": True, "chosen": conflicting, "selected_departures": choices}
-    catalog = [original, conflicting, moved, alternative]
-
-    pending = graph_turn(monkeypatch, catalog, profile, f"Перенести Несвиж на {NEXT}")
-
-    assert pending["profile"]["selected_departures"] == choices
-    assert not pending.get("handoff")
-    assert "Какую поездку оставить" in pending["reply"]
-    action = pending["actions"][0 if keep_requested else 1]["action"]
-    resolved = graph_turn(monkeypatch, catalog, pending["profile"], action)
-    if keep_requested:
-        assert resolved["handoff"]
-        assert [(card["title"], card["date"]) for card in resolved["profile"]["selected_departures"]] == [
-            ("Несвиж", NEXT)]
-    else:
-        assert resolved["profile"]["selected_departures"] == choices
-        assert [card["date"] for card in resolved["cards"]] == [later]
-        assert not resolved.get("handoff")
+    monkeypatch.setattr(questions, "stored_cards", lambda *args: [])
+    monkeypatch.setattr(questions.programs, "read", lambda *args: {
+        "title": "Замки Радзивиллов", "description": ["Посещение замка"], "included": ["Экскурсия"],
+    })
+    url = "https://viapol.by/program.htm"
+    turn = {"cfg": {"transport": {"message_characters": 3900}}, "lang": "ru", "text": url}
+    confirmation = questions.follow_link(None, turn, {}, url)
+    assert "Замки Радзивиллов" in confirmation["reply"] and confirmation["actions"]
+    result = questions.question(None, turn | {"text": "Да", "profile": confirmation["profile"]})
+    assert "Замки Радзивиллов" in result["reply"] and "Посещение замка" in result["reply"]
+    assert "дату" in result["reply"]
+    assert result["answer_basis"] == {"program": url}
 
 
-def test_conflict_confirmation_from_an_old_card_has_no_effect_on_a_new_conflict(monkeypatch):
-    original = row(START) | {"title": "Несвиж"}
-    requested = original | {"date": NEXT}
-    mir = row(NEXT) | {"title": "Мир", "route": "Мир", "key": "47"}
-    sula = row(NEXT) | {"title": "Сула", "route": "Сула", "key": "48"}
-    profile = {"people": 2, "combine": True}
-    catalog = [original, requested, mir, sula]
-    old = graph_turn(monkeypatch, catalog, profile | {"chosen": mir, "selected_departures": [original, mir]},
-                     f"Перенести Несвиж на {NEXT}")
-    current = graph_turn(monkeypatch, catalog, profile | {"chosen": sula, "selected_departures": [original, sula]},
-                         f"Перенести Несвиж на {NEXT}")
-    stale = graph_turn(monkeypatch, catalog, current["profile"], old["actions"][0]["action"])
-    assert stale["profile"]["selected_departures"] == [original, sula]
-    assert stale["actions"] == current["actions"]
-    assert not stale.get("handoff")
+def test_catalog_uses_duration_and_reads_published_details_for_comparison(monkeypatch):
+    from services.api.viapol import questions
+
+    short = row(START) | {"duration_days": 1}
+    long = row(NEXT) | {"duration_days": 2, "key": "46", "url": "https://viapol.by/other.htm"}
+    profile = {"people": 2, "route": "Несвиж", "start": START, "duration_days": 2}
+    result = graph_turn(monkeypatch, [short, long], profile, "Покажите выезды")
+    assert [card["date"] for card in result["cards"]] == [NEXT]
+    profile = result["profile"] | {"options": [short, long]}
+    monkeypatch.setattr(questions.programs, "read", lambda db, url, cfg: {
+        "title": url, "description": ["Посещение музея"] if url == short["url"] else ["Экскурсия по замку"],
+        "included": ["Обед включён"] if url == short["url"] else ["Гостиница в Минске"],
+    })
+    compared = graph_turn(monkeypatch, [short, long], profile, "Сравните")
+    assert "Посещение музея" in compared["reply"] and "Экскурсия по замку" in compared["reply"]
+    assert "Обед включён" in compared["reply"] and "Гостиница в Минске" in compared["reply"]
+
+
+def test_interpreted_preferences_survive_a_date_correction():
+    from services.api.viapol import telegram_intent
+
+    first = telegram_intent.apply(
+        '{"intent":"plan","duration_days":2,"interests":["замки"],"accommodation":"гостиница в Минске"}',
+        {}, date.today(), dialogue.ROUTES,
+    )
+    correction = telegram_intent.apply(
+        f'{{"intent":"plan","date_options":[{{"start":"{NEXT}","end":"{NEXT}"}}]}}',
+        first["profile"], date.today(), dialogue.ROUTES,
+    )
+    assert correction["profile"] == {
+        "duration_days": 2, "interests": ["замки"], "accommodation": "гостиница в Минске",
+        "start": NEXT, "end": NEXT, "date_options": [{"start": NEXT, "end": NEXT}],
+    }
+
+
+def test_declared_priority_can_put_budget_ahead_of_program(monkeypatch):
+    costly = row(START) | {"title": "Замки", "price_basis": "person", "price": "300 BYN"}
+    affordable = row(NEXT) | {"title": "Поездка", "price_basis": "person", "price": "150 BYN"}
+    profile = {"people": 2, "start": START, "interests": ["замки"], "priority": "budget",
+               "budget": {"amount": "200", "currency": "BYN", "basis": "person"}}
+    result = graph_turn(monkeypatch, [costly, affordable], profile, "Покажите варианты")
+    assert [card["title"] for card in result["cards"]] == ["Поездка", "Замки"]
+    assert result["cards"][1]["cost_estimate"]["status"] == "above_budget"
+
+
+def test_obsolete_conflict_button_does_not_change_the_selected_departure(monkeypatch):
+    original = row(START)
+    result = graph_turn(monkeypatch, [], {"chosen": original}, "keep:old-selection")
+    assert result["profile"]["chosen"] == original
+    assert not result.get("handoff")
+    assert "больше недоступно" in result["reply"]
 
 
 def test_moving_a_booking_asks_for_a_date_and_offers_nearest_available(monkeypatch):
