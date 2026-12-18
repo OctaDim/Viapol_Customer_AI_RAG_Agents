@@ -48,12 +48,9 @@ def run(db,name,scheduled=False,*,operation=None):
         from .team import remind_invitations
         return remind_invitations(db)
     if name=='recover-events':
-        from .ingress import process_one
-        results = []
-        for bot in (None, "staff"):
-            while (result := process_one(bot)).get("claimed"):
-                results.append(result)
-        return results
+        from .ingress import recover
+
+        return recover(db)
     if name=='knowledge-recovery':
         from .knowledge import recover
         return recover(db,cfg)

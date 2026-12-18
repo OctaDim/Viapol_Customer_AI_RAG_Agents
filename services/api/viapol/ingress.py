@@ -1,4 +1,5 @@
 """Durable Telegram intake; network work never holds the conversation lock."""
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from threading import Event, Thread
@@ -542,6 +543,25 @@ def process_one(bot, *, stream=None, case_id=None):
     except Exception:
         fail(item)
         return {"processed": False, "retry": True, "claimed": True}
+
+
+def recover(db):
+    # An Airflow invocation can recover unrelated chats in parallel. Each
+    # stream still uses the usual claim, case ordering and attempt fencing.
+    streams = db.execute("""
+        SELECT bot,stream_key FROM inbox WHERE bot IN ('public','staff','web') AND NOT done AND NOT failed
+            AND (attempt_until IS NULL OR attempt_until<=now()) AND (next_attempt IS NULL OR next_attempt<=now())
+        GROUP BY bot,stream_key ORDER BY min(created_at),bot,stream_key
+    """).fetchall()
+
+    def recover_stream(stream):
+        outcomes = []
+        while (result := process_one(stream["bot"], stream=stream["stream_key"])).get("claimed"):
+            outcomes.append(result)
+        return outcomes
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        return [outcome for outcomes in pool.map(recover_stream, streams) for outcome in outcomes]
 
 
 def run_stream(bot,stream):

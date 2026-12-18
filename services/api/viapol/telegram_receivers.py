@@ -75,6 +75,11 @@ def report(db, bot, event):
     elif action == "registration_failed":
         if role["mode"] == "webhook" and role["webhook_url"] == url:
             db.execute("UPDATE telegram_receivers SET reason='registration_failed' WHERE bot=%s", (bot,))
+    elif action == "registration_lost" and url and row["url"] == url:
+        db.execute("""
+            UPDATE telegram_receivers SET url='',changed_at=now(),reason='registration_lost',first_failure_at=NULL
+            WHERE bot=%s
+        """, (bot,))
     elif url and row["url"] == url and action == "observed":
         if event.pending == 0:
             db.execute("""

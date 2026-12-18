@@ -6,7 +6,7 @@ from typing import Literal
 
 from fastapi import BackgroundTasks, Depends, FastAPI, Header, HTTPException, Response
 from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 from psycopg.types.json import Jsonb
 from starlette.concurrency import run_in_threadpool
 from starlette.datastructures import Headers
@@ -90,34 +90,42 @@ def health():
     return {'status':'ok'}
 
 
+class TelegramUpdate(BaseModel):
+    model_config = ConfigDict(extra="allow", strict=True)
+
+    update_id: int = Field(ge=0, lt=2**53)
+    message: dict | None = None
+    callback_query: dict | None = None
+
+
 @app.post('/internal/telegram/{bot}/updates',dependencies=[Depends(service)])
-def ingest(bot:Bot, update:dict, background_tasks:BackgroundTasks):
+def ingest(bot:Bot, update:TelegramUpdate, background_tasks:BackgroundTasks):
     return accept_telegram(bot, update, background_tasks)
 
 
 @app.post('/telegram/webhook/{bot}')
-def telegram_webhook(bot: Bot, update: dict, background_tasks: BackgroundTasks,
+def telegram_webhook(bot: Bot, update: TelegramUpdate, background_tasks: BackgroundTasks,
                      x_telegram_bot_api_secret_token: str = Header("")):
     return accept_telegram(bot, update, background_tasks, webhook_secret=x_telegram_bot_api_secret_token)
 
 
 def accept_telegram(bot, update, background_tasks, *, webhook_secret=None):
-    if type(update.get('update_id')) is not int:
-        raise HTTPException(422)
     with store.connect() as db:
         if webhook_secret is not None:
             telegram_receivers.authenticate(db, bot, webhook_secret)
-        new = ingress.accept(db, bot, update)
+        new = ingress.accept(db, bot, update.model_dump(exclude_unset=True))
         if new:
             stream = db.execute("SELECT stream_key FROM inbox WHERE bot=%s AND seq=%s",
-                                (bot, str(update['update_id']))).fetchone()['stream_key']
+                                (bot, str(update.update_id))).fetchone()['stream_key']
     if new:
         background_tasks.add_task(ingress.run_stream, bot, stream)
     return {'stored':True}
 
 
 class WebhookState(BaseModel):
-    action: Literal["registered", "registration_failed", "observed", "stopped", "fallback"]
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    action: Literal["registered", "registration_failed", "registration_lost", "observed", "stopped", "fallback"]
     url: str = Field(max_length=2048)
     last_error: int = Field(default=0, ge=0, lt=2**53)
     pending: int = Field(default=0, ge=0)
@@ -169,7 +177,7 @@ def claim_command(bot):
                 UPDATE outbox SET status='expired' WHERE bot='public' AND method='sendMessageDraft'
                     AND status='ready' AND send_started AND deadline<now()
             """)
-        cmd=db.execute("""SELECT o.* FROM outbox o WHERE o.bot=%s AND o.status='ready'
+        while cmd := db.execute("""SELECT o.* FROM outbox o WHERE o.bot=%s AND o.status='ready'
             AND (o.deadline IS NULL OR o.deadline<now())
             AND NOT (o.method='sendMessage' AND o.args ? 'catalog_progress' AND o.send_started)
             AND NOT (o.method='sendMessageDraft' AND o.send_started)
@@ -181,8 +189,15 @@ def claim_command(bot):
                    AND p.args->'catalog_progress'->>'origin'=o.args->'catalog_progress'->>'origin'))
               AND (p.method!='sendMessageDraft' OR (p.send_started AND p.deadline>now()))
               AND o.method!='createForumTopic' AND p.id<o.id AND p.status='ready' AND p.method!='answerCallbackQuery')
-            ORDER BY o.id LIMIT 1 FOR UPDATE OF o SKIP LOCKED""",(bot,)).fetchone()
-        if not cmd:return {}
+            ORDER BY o.id LIMIT 1 FOR UPDATE OF o SKIP LOCKED""", (bot,)).fetchone():
+            if not cmd['send_started']:
+                break
+            if cmd['method'] == 'answerCallbackQuery':
+                db.execute("UPDATE outbox SET status='expired',failure_outcome='unknown' WHERE id=%s", (cmd['id'],))
+            else:
+                defer_delivery(db, cmd, cfg['telegram_delivery'], 'unknown', keep_receipt=True)
+        if not cmd:
+            return {}
         args=cmd['args'].copy()
         args.pop("catalog_progress", None)
         args.pop("navigation_scope", None)
@@ -215,7 +230,7 @@ def begin(bot:Bot,command:int,body:Ack):
                        (command,bot)).fetchone()
         if not cmd or cmd['lease']!=body.lease:
             raise HTTPException(409)
-        if cmd['status']!='ready' or cmd['send_started']:
+        if cmd['status']!='ready' or cmd['send_started'] or cmd['reported_lease'] == body.lease:
             return {'send':False}
         if catalog_progress.is_command(cmd) and not catalog_progress.may_deliver(db, cmd):
             db.execute("UPDATE outbox SET status='superseded' WHERE id=%s", (command,))
@@ -257,7 +272,23 @@ def begin(bot:Bot,command:int,body:Ack):
 
 
 class SendFailure(Ack):
-    outcome:Literal['unknown','retry','topic_gone','message_gone']
+    outcome:Literal['unknown','retry','topic_gone','message_gone','chat_unavailable']
+
+
+def defer_delivery(db, cmd, policy, outcome, *, keep_receipt=False):
+    delay = policy[['first_retry_minutes', 'second_retry_minutes', 'subsequent_retry_minutes'][min(2, cmd['attempts'])]]
+    deferred = db.execute("""
+        UPDATE outbox SET attempts=attempts+1,send_started=false,reported_lease=lease,
+            lease=CASE WHEN %s THEN lease ELSE NULL END,failure_outcome=%s,
+            first_failure=COALESCE(first_failure,now()),deadline=now()+%s*interval '1 minute'
+        WHERE id=%s RETURNING deadline
+    """, (keep_receipt, outcome, delay, cmd['id'])).fetchone()
+    if outcome == "chat_unavailable":
+        db.execute("""
+            UPDATE outbox SET deadline=GREATEST(deadline,%s),reported_lease=lease,failure_outcome=%s
+            WHERE bot=%s AND target=%s AND id<>%s AND status='ready' AND NOT send_started
+                AND method<>'answerCallbackQuery'
+        """, (deferred['deadline'], outcome, cmd['bot'], cmd['target'], cmd['id']))
 
 
 @app.post('/internal/telegram/{bot}/{command}/fail',dependencies=[Depends(service)])
@@ -299,11 +330,7 @@ def send_failed(bot:Bot,command:int,body:SendFailure):
             if case and cleared:
                 name = f"№{case['id']} · " + case['state'].get('route','Виаполь')
                 routing.queue(db,'staff',cmd['target'],'createForumTopic',{'name':name[:128]},case['id'])
-        cfg=store.config(db)['telegram_delivery']
-        pause=cfg[['first_retry_minutes','second_retry_minutes','subsequent_retry_minutes'][min(2,cmd['attempts'])]]
-        db.execute("""UPDATE outbox SET attempts=attempts+1,send_started=false,reported_lease=lease,lease=NULL,failure_outcome=%s,
-                      first_failure=COALESCE(first_failure,now()),deadline=now()+%s*interval '1 minute'
-                      WHERE id=%s""",(body.outcome,pause,command))
+        defer_delivery(db, cmd, store.config(db)['telegram_delivery'], body.outcome)
         return {'recorded':True}
 
 

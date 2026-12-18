@@ -216,6 +216,7 @@ async function telegram() {
   const reasons = {
     webhook_unavailable: 'Telegram подтвердил длительный сбой webhook',
     registration_failed: 'Telegram пока не подтвердил регистрацию',
+    registration_lost: 'Telegram больше не подтверждает прежний адрес webhook',
     polling_applied: 'Telegram подтвердил отключение webhook',
     registered: 'Telegram подтвердил регистрацию',
   };

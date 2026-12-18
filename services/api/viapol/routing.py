@@ -586,6 +586,12 @@ def handle(db,bot,update):
     if chat.get('type')!='private' or who.get('id')!=chat.get('id'):return
     chat_id=chat['id']
     text=(callback.get('data') or m.get('text') or '').strip()
+    if bot == "staff" and callback and text.startswith("/retry "):
+        from .failure_cycles import retry_callback
+
+        target, status = retry_callback(db, chat_id, text.removeprefix("/retry "))
+        queue(db, bot, chat_id, "answerCallbackQuery", {"callback_query_id": callback["id"], "text": status[:200]})
+        return target
     if callback:queue(db,bot,chat_id,'answerCallbackQuery',{'callback_query_id':callback['id']})
     if not text and not callback:return
     if bot=='public':
@@ -685,16 +691,6 @@ def handle_staff(db,chat_id,thread,text,cfg,callback):
             return
         if feedback:
             feedback.fallback = "Действие требует доступа к служебному боту. Обратитесь к администратору."
-        return
-    if callback and text.startswith('/retry '):
-        from .failure_cycles import restart
-        candidate=text.removeprefix('/retry ')
-        if candidate.isdecimal():
-            restarted = restart(db,int(candidate),chat=chat_id)
-            if feedback:
-                feedback.fallback = ("Повторная обработка запущена." if restarted
-                                     else "Повтор недоступен. Проверьте текущий статус обработки в карточке.")
-            return restarted
         return
     from .availability import change_availability
     if change_availability(db,cfg,chat_id,text,callback,thread=thread):

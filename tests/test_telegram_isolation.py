@@ -89,6 +89,9 @@ def test_webhook_authenticates_role_and_reuses_the_durable_inbox(client):
     endpoint = "/telegram/webhook/public"
     assert client.post(endpoint, json=event, headers={header: staff["secret"]}).status_code == 403
     assert client.post(endpoint, json=event).status_code == 403
+    for malformed in ({}, event | {"update_id": "501"}, event | {"message": []}):
+        assert client.post(endpoint, json=malformed, headers={header: public["secret"]}).status_code == 422
+        assert client.post("/internal/telegram/public/updates", json=malformed).status_code == 422
     with store.connect() as db:
         assert db.execute("SELECT 1 FROM inbox WHERE bot='public'").fetchone() is None
 
@@ -145,6 +148,12 @@ def test_only_the_unavailable_webhook_falls_back_and_requires_an_explicit_return
         cfg = store.config(db)
         assert cfg["telegram_ingress"]["tourist"] == {"mode": "long_polling", "webhook_url": urls["public"]}
         assert db.execute("SELECT reason FROM telegram_receivers WHERE bot='public'").fetchone()["reason"] == "webhook_unavailable"
+        cfg["telegram_ingress"]["tourist"]["mode"] = "webhook"
+        db.execute("UPDATE settings SET value=%s", (Jsonb(cfg),))
+    assert control("public")["target"] == urls["public"]
+    assert control("public")["active"] == ""
+    post("public", "registered")
+    assert control("public")["active"] == urls["public"]
 
 
 def test_queued_tomorrow_uses_message_date_after_minsk_midnight(client, monkeypatch):
@@ -264,13 +273,22 @@ def test_handoff_without_configured_recipients_is_saved_without_a_deadline_promi
 
 
 def test_one_leased_topic_does_not_block_other_topic(client):
+    from services.api.viapol import routing
+
     with store.connect() as db:
+        db.execute("INSERT INTO staff(chat) VALUES (700)")
         for chat in [101, 102]:
             case = store.channel_case(db, "telegram", str(chat), "ru")["id"]
-            db.execute("INSERT INTO outbox(bot,target,method,args,case_id) VALUES ('staff',700,'createForumTopic','{}',%s)", (case,))
+            db.execute("INSERT INTO topics(staff_id,case_id,thread) VALUES (700,%s,%s)", (case, chat))
+            routing.queue(db, "staff", 700, "sendMessage", {"text": str(chat)}, case, topic=True)
     first = client.post("/internal/telegram/staff/next").json()
+    assert first["args"]["message_thread_id"] == 101
+    assert client.post(f"/internal/telegram/staff/{first['id']}/begin", json={"lease": first["lease"]}).json() == {"send": True}
     second = client.post("/internal/telegram/staff/next").json()
-    assert second.get("id") and second["id"] != first["id"]
+    assert second["args"]["message_thread_id"] == 102
+    second_receipt = {"lease": second["lease"], "message_id": 201}
+    assert client.post(f"/internal/telegram/staff/{second['id']}/begin", json=second_receipt).json() == {"send": True}
+    assert client.post(f"/internal/telegram/staff/{second['id']}/ack", json=second_receipt).json() == {"sent": True}
 
 
 @pytest.mark.parametrize("legacy_parts", [False, True])
@@ -291,6 +309,162 @@ def test_restart_keeps_unprocessed_event_and_lease_fences_old_attempt(client, le
     with store.connect() as db:
         assert db.execute("SELECT count(*) AS n FROM messages WHERE author='tourist'").fetchone()["n"] == 1
         assert db.execute("SELECT done FROM inbox WHERE seq='12'").fetchone()["done"]
+
+
+def test_airflow_recovers_other_chats_and_staff_while_one_search_waits(client, monkeypatch):
+    from services.api.viapol import catalog, ingress
+
+    monkeypatch.setenv("VIAPOL_AIRFLOW_SERVICE_TOKEN", "fixture-recovery")
+    ready, release, other_chat, staff = Event(), Event(), Event(), Event()
+    fake_telegram_model(monkeypatch, {
+        "Несвиж на двоих 2032-01-01": {"intent": "plan", "people": 2, "route": "Несвиж",
+                                      "date_options": [{"start": "2032-01-01", "end": "2032-01-01"}]},
+        "С чего начать?": {"intent": "clarify"},
+    })
+
+    def search(db, settings):
+        ready.set()
+        assert release.wait(10)
+        return []
+
+    execute = ingress.execute
+
+    def observe(item):
+        result = execute(item)
+        if result is True:
+            if (item["bot"], item["seq"]) == ("public", "2"):
+                other_chat.set()
+            if (item["bot"], item["seq"]) == ("staff", "1"):
+                staff.set()
+        return result
+
+    monkeypatch.setattr(catalog, "refresh", search)
+    monkeypatch.setattr(ingress, "execute", observe)
+    with store.connect() as db:
+        ingress.accept(db, "public", update(1, 101, "Несвиж на двоих 2032-01-01"))
+    stale = ingress.claim("public")
+    with store.connect() as db:
+        db.execute("UPDATE inbox SET attempt_until=now()-interval '1 second' WHERE bot='public' AND seq='1'")
+        ingress.accept(db, "public", update(2, 102, "С чего начать?"))
+        ingress.accept(db, "staff", update(1, 700, "/start"))
+
+    endpoint = "/internal/jobs/recover-events"
+    headers = {"Authorization": "Bearer fixture-recovery", "Idempotency-Key": "recover-after-stop"}
+    with ThreadPoolExecutor(1) as pool:
+        response = pool.submit(client.post, endpoint, headers=headers)
+        try:
+            assert ready.wait(5)
+            assert other_chat.wait(3), "An independent tourist chat waited for the stalled search"
+            assert staff.wait(3), "Staff reception waited for the stalled tourist search"
+        finally:
+            release.set()
+        result = response.result(timeout=10)
+    assert result.is_success and client.post(endpoint, headers=headers).json() == result.json()
+    assert not ingress.execute(stale)
+    with store.connect() as db:
+        assert db.execute("SELECT count(*) AS n FROM inbox WHERE bot IN ('public','staff') AND done").fetchone()["n"] == 3
+        assert db.execute("SELECT count(*) AS n FROM messages WHERE author='ai'").fetchone()["n"] == 2
+
+
+def test_recovery_discards_uncommitted_result_and_keeps_committed_delivery(client, monkeypatch):
+    from services.api.viapol import ingress
+
+    request = "С чего начать?"
+    fake_telegram_model(monkeypatch, {request: {"intent": "clarify"}})
+    monkeypatch.setenv("VIAPOL_AIRFLOW_SERVICE_TOKEN", "fixture-recovery")
+    with store.connect() as db:
+        ingress.accept(db, "public", update(12, 101, request))
+    first = ingress.claim("public")
+    calculated, release = Event(), Event()
+    calculate = ingress.calculate
+    attempts = []
+
+    def pause_before_commit(case, cfg, item, **kwargs):
+        result = calculate(case, cfg, item, **kwargs)
+        attempts.append(item["attempt_id"])
+        if item["attempt_id"] == first["attempt_id"]:
+            calculated.set()
+            assert release.wait(10)
+        return result
+
+    monkeypatch.setattr(ingress, "calculate", pause_before_commit)
+    endpoint = "/internal/jobs/recover-events"
+    headers = {"Authorization": "Bearer fixture-recovery", "Idempotency-Key": "recover-uncommitted-reply"}
+    with ThreadPoolExecutor(1) as pool:
+        old = pool.submit(ingress.execute, first)
+        try:
+            assert calculated.wait(5)
+            with store.connect() as db:
+                assert db.execute("SELECT 1 FROM messages WHERE author='ai'").fetchone() is None
+                db.execute("UPDATE inbox SET attempt_until=now()-interval '1 second' WHERE bot='public' AND seq='12'")
+            assert client.post(endpoint, headers=headers).is_success
+        finally:
+            release.set()
+        assert not old.result(timeout=10)
+
+    headers["Idempotency-Key"] = "recover-committed-reply"
+    assert client.post(endpoint, headers=headers).is_success
+    assert len(set(attempts)) == len(attempts) == 2
+    with store.connect() as db:
+        assert db.execute("SELECT done,attempts FROM inbox WHERE bot='public' AND seq='12'").fetchone() == {"done": True, "attempts": 2}
+        assert db.execute("SELECT count(*) AS n FROM messages WHERE author='ai'").fetchone()["n"] == 1
+        delivery = db.execute("SELECT id FROM outbox WHERE bot='public' AND target=101 AND status='ready'").fetchall()
+        assert len(delivery) == 1
+    assert client.post("/internal/telegram/public/next").json()["id"] == delivery[0]["id"]
+
+
+def test_expired_outgoing_lease_distinguishes_unstarted_and_uncertain_delivery(client):
+    from services.api.viapol import routing
+
+    with store.connect() as db:
+        first, second = [row["id"] for row in db.execute("INSERT INTO cases(lang) VALUES ('ru'),('ru') RETURNING id")]
+        first_send = routing.queue(db, "staff", 700, "sendMessage", {"text": "Отправление А"}, first)
+    base = "/internal/telegram/staff"
+    original = client.post(base + "/next").json()
+    with store.connect() as db:
+        db.execute("UPDATE outbox SET deadline=now()-interval '1 second' WHERE id=%s", (first_send,))
+    claimed = client.post(base + "/next").json()
+    assert claimed["id"] == first_send and claimed["lease"] != original["lease"]
+    with store.connect() as db:
+        assert db.execute("SELECT failure_outcome FROM outbox WHERE id=%s", (first_send,)).fetchone()["failure_outcome"] is None
+    assert client.post(f"{base}/{first_send}/begin", json={"lease": claimed["lease"]}).json() == {"send": True}
+    with store.connect() as db:
+        db.execute("UPDATE outbox SET deadline=now()-interval '1 second' WHERE id=%s", (first_send,))
+        second_send = routing.queue(db, "staff", 700, "sendMessage", {"text": "Отправление Б"}, second)
+    assert client.post(base + "/next").json()["id"] == second_send
+    with store.connect() as db:
+        failed = db.execute("SELECT failure_outcome, attempts FROM outbox WHERE id=%s", (first_send,)).fetchone()
+        assert failed == {"failure_outcome": "unknown", "attempts": 1}
+    late = {"lease": claimed["lease"], "message_id": 501}
+    assert client.post(f"{base}/{first_send}/begin", json=late).json() == {"send": False}
+    assert client.post(f"{base}/{first_send}/ack", json=late).json() == {"sent": True}
+    assert client.post(f"{base}/{first_send}/ack", json=late).json() == {"sent": True}
+
+
+def test_staff_chat_failure_delays_its_other_topics_without_blocking_another_chat(client):
+    from services.api.viapol import routing
+
+    with store.connect() as db:
+        db.execute("INSERT INTO staff(chat) VALUES (700),(701)")
+        first, second = [row["id"] for row in db.execute("INSERT INTO cases(lang) VALUES ('ru'),('ru') RETURNING id")]
+        db.execute("INSERT INTO topics(staff_id,case_id,thread) VALUES (700,%s,17), (700,%s,18), (701,%s,19)",
+                   (first, second, second))
+        topic_a = routing.queue(db, "staff", 700, "sendMessage", {"text": "А"}, first, topic=True)
+        topic_b = routing.queue(db, "staff", 700, "sendMessage", {"text": "Б"}, second, topic=True)
+        other_chat = routing.queue(db, "staff", 701, "sendMessage", {"text": "В"}, second, topic=True)
+    base = "/internal/telegram/staff"
+    command = client.post(base + "/next").json()
+    assert command["id"] == topic_a
+    receipt = {"lease": command["lease"]}
+    assert client.post(f"{base}/{topic_a}/begin", json=receipt).json() == {"send": True}
+    failure = client.post(f"{base}/{topic_a}/fail", json=receipt | {"outcome": "chat_unavailable"})
+    assert failure.status_code == 200 and failure.json() == {"recorded": True}
+    assert client.post(base + "/next").json()["id"] == other_chat
+    with store.connect() as db:
+        pending = db.execute("""
+            SELECT deadline>now() AS delayed,failure_outcome,attempts FROM outbox WHERE id=%s
+        """, (topic_b,)).fetchone()
+        assert pending == {"delayed": True, "failure_outcome": "chat_unavailable", "attempts": 0}
 
 
 def test_crashed_last_attempt_exhausts_only_its_stream(client):
@@ -425,6 +599,18 @@ def test_manual_restart_from_two_interfaces_replays_once(client):
         assert len(edits)==4
         for e in edits:
             assert e['args']['message_id']==e['target']+10 and row['actor'] in e['args']['text']
+        assert db.execute("SELECT count(*) AS n FROM outbox WHERE bot='staff' AND method='sendMessage'").fetchone()["n"] == 2
+
+    query["update_id"] = 92
+    query["callback_query"]["id"] = "92"
+    client.post("/internal/telegram/staff/updates", json=query).raise_for_status()
+    with store.connect() as db:
+        status = db.execute("""
+            SELECT args->>'text' AS text FROM outbox WHERE bot='staff' AND method='answerCallbackQuery'
+                AND args->>'callback_query_id'='92'
+        """).fetchone()
+        assert status == {"text": f"Обработка завершена успешно. Повтор запустил {row['actor']}."}
+        assert db.execute("SELECT count(*) AS n FROM outbox WHERE bot='staff' AND method='sendMessage'").fetchone()["n"] == 2
 
 
 def test_previous_owner_grace_reassigns_without_resetting_deadline(client):

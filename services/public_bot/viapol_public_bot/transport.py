@@ -39,27 +39,27 @@ class API:
 
 async def observe_webhook(bot, api, url, timeout):
     info = await bot.get_webhook_info(request_timeout=timeout)
-    last_error = int(info.last_error_date.timestamp()) if info.last_error_date else 0
-    await api.post("webhook-state", {
-        "action": "observed", "url": url, "last_error": last_error,
-        "pending": info.pending_update_count,
-    })
+    if info.url == url:
+        last_error = int(info.last_error_date.timestamp()) if info.last_error_date else 0
+        await api.post("webhook-state", {
+            "action": "observed", "url": url, "last_error": last_error,
+            "pending": info.pending_update_count,
+        })
+    return info.url
+
+
+async def remove_webhook(bot, api, cfg, action, active):
+    if not await bot.delete_webhook(drop_pending_updates=False, request_timeout=cfg["request_timeout_seconds"]):
+        raise ValueError("Telegram did not confirm webhook removal")
+    await report(api, "webhook-state", {"action": action, "url": active}, cfg["retry_seconds"])
 
 
 async def webhook_cycle(bot, api, cfg):
     state = cfg["webhook"]
     target, active = state["target"], state["active"]
     timeout = cfg["request_timeout_seconds"]
-    if state["fallback"]:
-        await observe_webhook(bot, api, active, timeout)
-        refreshed = (await api.settings())["webhook"]
-        if not refreshed["fallback"] or refreshed["active"] != active:
-            return
-    if state.get("clear") or (active and (not target or state["fallback"])):
-        if not await bot.delete_webhook(drop_pending_updates=False, request_timeout=timeout):
-            raise ValueError("Telegram did not confirm webhook removal")
-        action = "fallback" if state["fallback"] else "stopped"
-        await report(api, "webhook-state", {"action": action, "url": active}, cfg["retry_seconds"])
+    if state.get("clear") or (active and not target):
+        await remove_webhook(bot, api, cfg, "stopped", active)
     elif target != active:
         try:
             registered = await bot.set_webhook(
@@ -70,9 +70,20 @@ async def webhook_cycle(bot, api, cfg):
             registered = False
         action = "registered" if registered else "registration_failed"
         await report(api, "webhook-state", {"action": action, "url": target}, cfg["retry_seconds"])
+        if not registered and not active:
+            # Keep reading by polling when Telegram confirms the registration never took effect.
+            return not (await bot.get_webhook_info(request_timeout=timeout)).url
     else:
-        await observe_webhook(bot, api, active, timeout)
+        remote = await observe_webhook(bot, api, active, timeout)
+        if remote != active:
+            action = "fallback" if state["fallback"] and not remote else "registration_lost"
+            await report(api, "webhook-state", {"action": action, "url": active}, cfg["retry_seconds"])
+        elif state["fallback"]:
+            refreshed = (await api.settings())["webhook"]
+            if refreshed["fallback"] and refreshed["active"] == active:
+                await remove_webhook(bot, api, cfg, "fallback", active)
     await asyncio.sleep(cfg["poll_seconds"])
+    return False
 
 
 async def receive(bot, api, *, retry_seconds):
@@ -81,9 +92,8 @@ async def receive(bot, api, *, retry_seconds):
         try:
             cfg = await api.settings()
             state = cfg.get("webhook", {})
-            if state.get("target") or state.get("active") or state.get("clear"):
+            if (state.get("target") or state.get("active") or state.get("clear")) and not await webhook_cycle(bot, api, cfg):
                 offset = None
-                await webhook_cycle(bot, api, cfg)
                 continue
             poll_seconds = cfg["poll_seconds"]
             updates = await bot.get_updates(

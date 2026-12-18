@@ -34,6 +34,8 @@ class Providers:
         self.updates = {role: [] for role in TOKENS}
         self.sent = []
         self.offsets = {}
+        self.update_ids = dict.fromkeys(TOKENS, 0)
+        self.webhooks = {role: {} for role in TOKENS}
         self.day = (date.today() + timedelta(days=12)).isoformat()
         self.model_calls = []
         self.release_model_chunk = Event()
@@ -41,9 +43,10 @@ class Providers:
         self.release_model_end = Event()
         self.release_model_end.set()
 
-    def push(self, role, chat, text=None, topic=None, callback=None):
+    def push(self, role, chat, text=None, topic=None, callback=None, *, enqueue=True):
         with self.changed:
-            seq = len(self.updates[role]) + 1
+            self.update_ids[role] += 1
+            seq = self.update_ids[role]
             author = dict(id=chat, first_name="Tester", is_bot=False,
                           language_code="en" if chat == 102 else "ru")
             msg = {"message_id": seq, "from": author, "chat": {"id": chat, "type": "private"},
@@ -55,14 +58,19 @@ class Providers:
                                                "data": callback, "chat_instance": "integration"}}
             else:
                 content = {"message": dict(msg, text=text)}
-            self.updates[role].append(dict(content, update_id=seq))
+            event = dict(content, update_id=seq)
+            if enqueue:
+                self.updates[role].append(event)
             self.changed.notify_all()
+            return event
 
     def telegram(self, role, method, args):
         with self.changed:
             if method == "getUpdates":
-                offset = int(args.get("offset", 0))
-                self.offsets[role] = max(offset, self.offsets.get(role, 0))
+                assert not self.webhooks[role], "Polling while this bot has a webhook"
+                offset = max(int(args.get("offset", 0)), self.offsets.get(role, 0))
+                self.offsets[role] = offset
+                self.changed.notify_all()
                 queue = self.updates[role]
                 self.changed.wait_for(lambda: queue and queue[-1]["update_id"] >= offset, timeout=0.25)
                 return [item for item in queue if item["update_id"] >= offset]
@@ -77,7 +85,12 @@ class Providers:
                     "can_manage_bots": False, "supports_join_request_queries": False,
                 }
             if method == "getWebhookInfo":
-                return dict(url="", has_custom_certificate=False, pending_update_count=0)
+                return dict(url=self.webhooks[role].get("url", ""), has_custom_certificate=False, pending_update_count=0)
+            if method in {"setWebhook", "deleteWebhook"}:
+                assert args.get("drop_pending_updates") not in {True, "true", "True", "1"}
+                self.webhooks[role] = {key: args[key] for key in ("url", "secret_token")} if method == "setWebhook" else {}
+                self.changed.notify_all()
+                return True
             entry = dict(args)
             for key in ("chat_id", "message_thread_id"):
                 if key in entry:
@@ -242,6 +255,50 @@ def start_process(stack, cmd, cwd, env):
     return stop
 
 
+def verify_mixed_receivers(pg, schema, api_base, state, topics):
+    role_names = {"public": "tourist", "staff": "staff"}
+    with httpx.Client(timeout=5, trust_env=False) as api:
+        for webhook_bot in ("staff", "public"):
+            with pg.cursor() as cur:
+                cur.execute(sql.SQL("SET search_path TO {}").format(sql.Identifier(schema)))
+                for role, label in role_names.items():
+                    url = f"https://fixture.invalid/telegram/webhook/{role}"
+                    cur.execute("""
+                        UPDATE settings SET value=jsonb_set(value,ARRAY['telegram_ingress',%s],
+                            jsonb_build_object('mode', %s::text, 'webhook_url', %s::text))
+                    """, (label, "webhook" if role == webhook_bot else "long_polling", url if role == webhook_bot else ""))
+
+            deadline = time.monotonic() + 15
+            while True:
+                modes = {role: api.get(api_base + f"/internal/transport/{role}",
+                                      headers={"Authorization": f"Bearer test-{role}"}).raise_for_status().json()["webhook"]
+                         for role in role_names}
+                if all(bool(result["active"]) == (role == webhook_bot) for role, result in modes.items()):
+                    break
+                assert time.monotonic() < deadline, "API did not receive both mode confirmations"
+                time.sleep(0.1)
+
+            tourist = f"Уточнение из сценария {webhook_bot}"
+            reply = f"Ответ из темы в сценарии {webhook_bot}"
+            events = {
+                "public": (101, {"text": tourist}),
+                "staff": (700, {"text": reply, "topic": topics[101]}),
+            }
+            for role, (chat, args) in events.items():
+                update = state.push(role, chat, **args, enqueue=role != webhook_bot)
+                if role == webhook_bot:
+                    url = api_base + f"/telegram/webhook/{role}"
+                    secret = state.webhooks[role]["secret_token"]
+                    for _ in range(2):
+                        response = api.post(url, json=update, headers={"X-Telegram-Bot-Api-Secret-Token": secret})
+                        assert response.status_code == 200
+                if role == "public":
+                    received = state.wait_for("staff", 700, lambda message, text=tourist: message["text"] == text)
+                    assert [message["message_thread_id"] for message in received] == [topics[101]]
+                else:
+                    assert len(state.wait_for("public", 101, lambda message, text=reply: text in message["text"])) == 1
+
+
 def test_two_isolated_bots_keep_the_original_chats_after_restart(tmp_path):
     dsn = os.getenv("VIAPOL_TEST_DATABASE_URL")
     if not dsn:
@@ -344,6 +401,26 @@ name = "controller"
             assert "pick:" not in card["text"]
             assert f"Последнее сообщение туриста: {pick['text']}" in card["text"]
         assert topics[101] != topics[102]
+
+        # Keep a real polling receipt committed while the background worker is held back.
+        pg.execute(sql.SQL("SET search_path TO {}").format(sql.Identifier(schema)))
+        pg.execute("""
+            CREATE FUNCTION hold_recovery_fixture() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN
+                NEW.next_attempt := now() + interval '1 day';
+                RETURN NEW;
+            END
+            $$
+        """)
+        pg.execute("""
+            CREATE TRIGGER hold_recovery_fixture BEFORE INSERT ON inbox FOR EACH ROW
+            WHEN (NEW.bot='public' AND NEW.stream_key='103') EXECUTE FUNCTION hold_recovery_fixture()
+        """)
+        recovery_event = state.push("public", 103, "/start")["update_id"]
+        with state.changed:
+            assert state.changed.wait_for(lambda: state.offsets.get("public", 0) > recovery_event, timeout=15)
+        recovery_row = (str(recovery_event),)
+        assert pg.execute("SELECT done,attempts FROM inbox WHERE bot='public' AND seq=%s", recovery_row).fetchone() == (False, 0)
         staff_stop()
         api_stop()
         folders["staff_bot"] = folders["staff_bot"].rename(tmp_path / "relocated-staff")
@@ -354,6 +431,15 @@ name = "controller"
         folders["public_bot"] = folders["public_bot"].rename(tmp_path / "relocated-public")
         launch_bot("public")
         launch_bot("staff")
+        pg.execute("DROP TRIGGER hold_recovery_fixture ON inbox")
+        pg.execute("UPDATE inbox SET next_attempt=NULL WHERE bot='public' AND seq=%s", recovery_row)
+        with httpx.Client(timeout=10, trust_env=False) as client:
+            headers = {"Authorization": "Bearer test-airflow", "Idempotency-Key": "recover-confirmed-poll"}
+            endpoint = api_base + "/internal/jobs/recover-events"
+            recovered = client.post(endpoint, headers=headers).raise_for_status().json()
+            assert client.post(endpoint, headers=headers).raise_for_status().json() == recovered
+        assert len(state.wait_for("public", 103, lambda msg: bool(msg["text"]))) == 1
+        assert pg.execute("SELECT done,attempts FROM inbox WHERE bot='public' AND seq=%s", recovery_row).fetchone() == (True, 1)
         for chat, request in [(101, "Несвиж, нас 4"), (102, "Mir, 2 adults")]:
             topic = topics[chat]
             buttons = {button["text"]: button["callback_data"]
@@ -388,3 +474,4 @@ name = "controller"
                 raise
             assert [msg["message_thread_id"] for msg in received] == [topics[chat]]
         assert all(state.offsets.get(role,0) > 0 for role in TOKENS)
+        verify_mixed_receivers(pg, schema, api_base, state, topics)

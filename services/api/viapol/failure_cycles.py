@@ -17,10 +17,16 @@ def exhausted(db, bot, seq):
                    (command,failure,chat))
 
 
-def edit_notice(db, failure, recipient, message):
+def status_text(failure):
+    if not failure["actor"]:
+        return "Требует внимания. Исчерпаны попытки обработки."
     status = "Обработка завершена успешно. Повтор запустил" if failure["completed"] else "Повторную обработку запустил"
+    return f"{status} {failure['actor']}."
+
+
+def edit_notice(db, failure, recipient, message):
     routing.queue(db, "staff", recipient, "editMessageText",
-                  {"message_id": message, "text": f"{status} {failure['actor']}.",
+                  {"message_id": message, "text": status_text(failure),
                    "reply_markup": {"inline_keyboard": []}})
 
 
@@ -62,6 +68,27 @@ def restart(db, ident, *, chat=None, login=None):
                WHERE bot=%s AND seq=%s""",(ref["bot"],ref["seq"]))
     notify_existing(db, failure)
     return ref["bot"], item["stream_key"]
+
+
+def retry_callback(db, chat, candidate):
+    unavailable = "Повтор недоступен."
+    if not (candidate.isascii() and candidate.isdecimal() and len(candidate) <= 19):
+        return None, unavailable
+    ident = int(candidate)
+    if ident >= 2**63:
+        return None, unavailable
+    target = restart(db, ident, chat=chat)
+    if target:
+        return target, "Повторная обработка запущена."
+    current = db.execute("""
+        SELECT latest.actor,latest.completed FROM failures original
+        JOIN failures latest ON (original.bot,original.seq)=(latest.bot,latest.seq)
+        WHERE original.id=%s AND EXISTS (
+            SELECT FROM accounts WHERE telegram_chat=%s AND enabled AND NOT deleted AND role IN ('admin','super')
+        )
+        ORDER BY latest.id DESC LIMIT 1
+    """, (ident, chat)).fetchone()
+    return None, status_text(current) if current else unavailable
 
 
 def succeeded(db, bot, seq):
