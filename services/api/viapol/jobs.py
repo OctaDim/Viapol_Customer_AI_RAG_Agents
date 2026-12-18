@@ -44,9 +44,6 @@ def run(db,name,scheduled=False,*,operation=None):
         return backup_application(cfg['backup']['application'], operation)
     if name == "escalations":
         return alert_cases(db, cfg)
-    if name == "invitation-reminders":
-        from .team import remind_invitations
-        return remind_invitations(db)
     if name=='recover-events':
         from .ingress import recover
 

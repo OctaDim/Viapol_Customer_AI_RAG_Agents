@@ -480,9 +480,10 @@ def test_disabled_linked_administrator_loses_telegram_rights(panel, monkeypatch)
                         "message_thread_id": 77, "text": text},
         }, headers={"Authorization": "Bearer fixture-telegram-service"})
 
-    assert add(1, "/add Комментарий действующего администратора").status_code == 200
+    assert add(1, "/take 0").status_code == 200
+    assert add(2, "Комментарий действующего администратора").status_code == 200
     assert panel.patch(person, auth=CHIEF, json={"enabled": False}).status_code == 200
-    assert add(2, "/add Комментарий отключённого администратора").status_code == 200
+    assert add(3, "Комментарий отключённого администратора").status_code == 200
     with store.connect() as db:
         assert chat not in staff_access.administrator_chats(db, store.config(db))
         rows = db.execute("SELECT body FROM messages WHERE case_id=%s AND public AND author='admin'", (case,)).fetchall()

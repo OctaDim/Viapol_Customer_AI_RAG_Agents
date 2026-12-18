@@ -65,6 +65,7 @@ class Turn(TypedDict, total=False):
     chosen: dict
     handoff: bool
     handoff_request: str
+    booking_confirmed: bool
     actions: list
     continue_search: bool
     primary_answer: bool
@@ -370,13 +371,6 @@ def understand(t):
     if phone: p['phone']=phone[0].strip()
     routes=[dest for word,dest in ROUTES.items() if re.search(r'\b'+word,low)]
     if routes: p['route']=routes[0]
-    move_request = re.search(r"перенес\w*|перенос\w*|поменять дату|reschedul\w*|move (?:my|the) booking|change (?:my|the) booking date",low)
-    if move_request and p.get('chosen'):
-        p["move_requested"] = True
-        p.pop('date_options', None)
-        p.pop('start', None)
-        p.pop('end', None)
-        p.setdefault('route', p['chosen'].get('route', ''))
     posted_at = t.get('posted_at') or datetime.now(MINSK)
     today = posted_at.astimezone(MINSK).date()
     if p.get("party_sizes") and options and (decision := DECISION_DATE.search(low)):
@@ -401,8 +395,6 @@ def understand(t):
     intent='plan'
     if text.startswith('pick:'):
         intent='choose'
-    elif move_request and p.get('move_requested'):
-        intent='plan'
     elif re.search(r'позвон|перезвон|сотрудник|оператор|call me|staff|agent please|индивидуальн|private tour|отменить брон|cancel (?:my|the) booking|брониров|резервир|book now',low):
         intent='staff'
     elif re.search(r'сравн|compare',low) and p.get('options'):
@@ -589,6 +581,15 @@ def build_graph(db, *, on_interpretation=None, on_reply=None):
     def interpret(t):
         if t["text"].startswith("staff-question:"):
             return {"intent": "staff_question"}
+        if t.get("booking_confirmed"):
+            text = t["text"].casefold()
+            if text.startswith(("pick:", "/fare ", "/move", "/cancel", "/number")):
+                return {"intent": "retired_selection"}
+            if (questions.condition_kind(text) or re.search(
+                r"брон|отмен|изменить дату|поменять дату|перенес|перенос|booking|reservation|cancel|reschedul|change the date",
+                text,
+            )):
+                return {"intent": "staff"}
         if not t.get("model_messages"):
             return understand(t)
         result = interpret_telegram(t)
@@ -628,9 +629,6 @@ def build_graph(db, *, on_interpretation=None, on_reply=None):
         interests = [item.casefold() for item in p.get("interests", [])]
         exhaustive = interests or p.get("budget") or p.get("reference_price")
         cards = _matching(rows, p, len(rows) if exhaustive else limit)
-        nearest = not cards and p.get('move_requested') and p.get('end') == p['start']
-        if nearest:
-            cards = _matching(rows, p | {'end': None, 'date_options': []}, limit)
         if p.get("budget") or interests:
             def rank(card):
                 groups = card.get("party_availability")
@@ -646,10 +644,7 @@ def build_graph(db, *, on_interpretation=None, on_reply=None):
             cards = reference_order(cards, p["reference_price"], limit)
         cards = cards[:limit]
         questions.record_list(p, cards)
-        if cards and nearest:
-            reply = tr(t, 'На эту дату для вашей группы подходящих мест пока нет. Вот ближайшие доступные выезды для переноса.',
-                       'There are no matching places for your group on that date. Here are the next available departures.')
-        elif cards:
+        if cards:
             reply = tr(t, "Вот подходящие выезды. Какой хотите обсудить?",
                        "Here are matching departures. Which one would you like to discuss?")
             if p.get("accommodation"):
@@ -705,8 +700,6 @@ def build_graph(db, *, on_interpretation=None, on_reply=None):
             limit = t["cfg"]["itinerary"]["recommended_options"]
             candidates = [row for row in rows if row["date"] != previous["date"]] if ambiguous else rows
             cards = _matching(candidates, p, limit)
-            if not cards and p.get('move_requested') and p.get('end') == p['start']:
-                cards = _matching(rows,p | {'end': None, 'date_options': []},limit)
             if not cards and not ambiguous and previous.get("source") in getattr(rows, "complete_sources", ()):
                 expanded = p | {"start": datetime.now(MINSK).date().isoformat(), "date_options": [], "end": None}
                 candidates = [row for row in rows if row["date"] != previous["date"]]
@@ -747,18 +740,12 @@ def build_graph(db, *, on_interpretation=None, on_reply=None):
         p.pop("unconfirmed_departure", None)
         reply = tr(t, "Передаю выбранный выезд сотруднику. Бронь и итоговую стоимость подтвердит Виаполь.",
                    "I’m passing your chosen departure to a member of staff to confirm the booking and final price.")
-        if p.get("move_requested"):
-            reply += tr(t, " Исходная бронь сохраняется до подтверждения переноса сотрудником.",
-                        " Your original booking remains in place until staff confirm the move.")
         if card.get("cached"):
             reply += tr(t, " Последняя проверка: ", " Last checked: ") + card["checked"] + "."
         if _exact_seats(card["seats"]) is None or card.get("cached"):
             reply += tr(t, " Актуальное точное число мест уточнит сотрудник.",
                         " Staff will verify the current exact number of places.")
-        result = {"profile": p, "handoff": True, "reply": reply}
-        if p.get("move_requested"):
-            result["handoff_request"] = tr(t,"Перенести оформленную бронь","Move the confirmed booking")
-        return result
+        return {"profile": p, "handoff": True, "reply": reply}
 
     def fare_decision(t):
         p = dict(t["profile"])

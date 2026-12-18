@@ -135,12 +135,6 @@ def apply(reply, profile, today, routes, *, independent_profile=None, contact=No
     p.update(data.model_dump(include={"duration_days", "interests", "priority", "accommodation", "departure_city",
                                       "special_conditions"},
                              exclude_none=True))
-    if data.intent == "move" and p.get("chosen"):
-        p["move_requested"] = True
-        p.pop("date_options", None)
-        p.pop("start", None)
-        p.pop("end", None)
-        p.setdefault("route", p["chosen"].get("route", ""))
     date_options = data.date_options
     if data.weekday:
         days = ("monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday")
@@ -158,5 +152,7 @@ def apply(reply, profile, today, routes, *, independent_profile=None, contact=No
         p.pop("end", None)
         if len(p["date_options"]) == 1 and p["date_options"][0]["end"]:
             p["end"] = p["date_options"][0]["end"]
-    intent = "plan" if data.intent == "move" else data.intent
+    intent = "staff" if data.intent == "move" else data.intent
+    if data.intent == "move":
+        p = dict(profile)
     return {"profile": p, "intent": intent, "clarification": data.clarification, "same_search": data.same_search}

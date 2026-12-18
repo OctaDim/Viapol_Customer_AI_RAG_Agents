@@ -16,6 +16,83 @@ from services.api.viapol import catalog, store
 from tests.test_telegram_isolation import client as client  # noqa: PLC0414
 
 
+def test_handoff_mcp_recovers_saved_input_and_replays_only_the_receipt(client, monkeypatch):
+    import asyncio
+    from uuid import uuid4
+
+    import pytest
+
+    from services.api.viapol import domain_mcp
+    from tests.test_web_journey import new_session
+
+    monkeypatch.setenv("VIAPOL_MCP_REQUIRED", "1")
+    monkeypatch.setenv("VIAPOL_MCP_DOMAIN_TOKEN", "fixture-domain")
+    monkeypatch.setenv("VIAPOL_AIRFLOW_SERVICE_TOKEN", "fixture-recovery")
+    case, auth = new_session(client, "pwa")
+    with store.connect() as db:
+        cfg = store.config(db)
+        cfg["team"]["administrator_telegram_ids"] = [800]
+        db.execute("UPDATE settings SET value=%s", (Jsonb(cfg),))
+        store.sync_staff(db, cfg)
+    operation = str(uuid4())
+    offline = Starlette(routes=[Route("/mcp", lambda request: HTMLResponse("Unavailable", status_code=503),
+                                      methods=["POST", "GET", "DELETE"])])
+    with serve(offline) as endpoint:
+        monkeypatch.setenv("VIAPOL_MCP_DOMAIN_URL", endpoint + "/mcp")
+        response = client.post("/v1/messages", headers=auth, json={"case":case, "text":"/staff", "lang":"ru",
+                                                                    "operation":operation})
+        assert response.json() == {"accepted": True, "case": case}
+    with store.connect() as db:
+        assert not db.execute("SELECT 1 FROM transfers").fetchone()
+        assert not db.execute("SELECT 1 FROM messages WHERE author='ai'").fetchone()
+        event = db.execute("SELECT seq,event,done FROM inbox").fetchone()
+        assert "staff_handoff" in event["event"] and not event["done"]
+        db.execute("UPDATE inbox SET next_attempt=NULL")
+
+    with serve(domain_mcp.build_app()[0]) as endpoint:
+        monkeypatch.setenv("VIAPOL_MCP_DOMAIN_URL", endpoint + "/mcp")
+        call_tool = domain_mcp.call_tool
+
+        async def lose_reply(name, *args):
+            result = await call_tool(name, *args)
+            if name == "handoff_case":
+                raise domain_mcp.ToolResultUnavailable("simulated transport failure after commit")
+            return result
+
+        headers = {"Authorization":"Bearer fixture-recovery", "Idempotency-Key":"restore-handoff"}
+        with monkeypatch.context() as patch:
+            patch.setattr(domain_mcp, "call_tool", lose_reply)
+            assert client.post("/internal/jobs/recover-events", headers=headers).is_success
+        with store.connect() as db:
+            row = db.execute("SELECT event,done FROM inbox").fetchone()
+            assert row["done"]
+            arguments = {"case":case, "bot":"web", "sequence":event["seq"],
+                         "ticket":row["event"]["staff_handoff_receipt"]["ticket"]}
+
+        def invoke(args):
+            return asyncio.run(domain_mcp.call_tool("handoff_case", args, {"handoff_case"}, 3))
+
+        first = invoke(arguments)
+        assert first.recorded and not first.delivery_confirmed
+        assert invoke(arguments) == first
+
+        base = "/internal/telegram/staff"
+        for method, telegram_result in (("createForumTopic", {"thread": 21}), ("sendMessage", {"message_id": 75})):
+            outgoing = client.post(base + "/next").json()
+            assert outgoing["args"]["chat_id"] == 800 and outgoing["method"] == method
+            lease = {"lease": outgoing["lease"]}
+            assert client.post(f"{base}/{outgoing['id']}/begin", json=lease).json() == {"send": True}
+            assert client.post(f"{base}/{outgoing['id']}/ack", json=lease | telegram_result).json() == {"sent": True}
+        delivered = invoke(arguments)
+        assert delivered.transfer == first.transfer and delivered.delivery_confirmed
+        with pytest.raises(domain_mcp.ToolResultUnavailable):
+            invoke(arguments | {"case": case + 1})
+        with pytest.raises(domain_mcp.ToolResultUnavailable):
+            invoke(arguments | {"ticket": event["event"]["staff_handoff"]["ticket"]})
+    with store.connect() as db:
+        assert db.execute("SELECT count(*) AS n FROM transfers").fetchone()["n"] == 1
+
+
 @contextmanager
 def serve(app):
     with socket.socket() as listener:
@@ -83,6 +160,7 @@ def test_both_levels_keep_original_snapshot_after_site_and_transport_failures(cl
     from services.api.viapol import cli, domain_mcp
     from services.mcp_sources.server import build_app
     from tests.test_mcp_sources import departures
+    from tests.test_telegram_isolation import update
 
     saturday = "2032-01-03"
     friday = "2032-01-02"
@@ -140,6 +218,26 @@ def test_both_levels_keep_original_snapshot_after_site_and_transport_failures(cl
                 missing = asyncio.run(recheck(saturday, "https://viapol.by/other.htm"))
                 assert missing.match is None and not missing.ambiguous and missing.complete_sources == [url]
 
+                with store.connect() as db:
+                    case = store.channel_case(db, "telegram", "101", "ru")["id"]
+                    db.execute("UPDATE cases SET state=%s WHERE id=%s",
+                               (Jsonb({"people": 2, "options": [observed.model_dump()]}), case))
+                event = update(501, 101, "")
+                message = event.pop("message")
+                event["callback_query"] = {"message": message, "from": message["from"],
+                                           "data": "pick:" + observed.key, "id": "501"}
+                with monkeypatch.context() as patch:
+                    patch.setenv("VIAPOL_MCP_REQUIRED", "1")
+                    assert client.post("/internal/telegram/public/updates", json=event).is_success
+                with store.connect() as db:
+                    accepted = db.execute("SELECT state->'chosen' AS chosen,mode FROM cases WHERE id=%s",
+                                          (case,)).fetchone()
+                    assert accepted["mode"] == "waiting" and accepted["chosen"]["date"] == saturday
+                    assert (accepted["chosen"]["seats"], accepted["chosen"]["price"]) == ("2", "180 BYN")
+                    assert db.execute("SELECT event ? 'staff_handoff_receipt' AS recorded FROM inbox WHERE seq='501'"
+                                      ).fetchone()["recorded"]
+                    assert not db.execute("SELECT 1 FROM bookings").fetchone()
+
                 state.update(complete=False)
                 partial = asyncio.run(collect())
                 assert partial.complete_sources == []
@@ -164,7 +262,7 @@ def test_both_levels_keep_original_snapshot_after_site_and_transport_failures(cl
                 cli.check_mcp("source")
                 cli.refresh_catalog()
                 cli.refresh_catalog()
-    assert checked_urls == [url] * 6
+    assert checked_urls == [url] * 7
 
 
 def test_live_official_catalog_through_both_levels(client, monkeypatch):

@@ -381,10 +381,16 @@ def persist(db, case, cfg, pending, fragment, delayed, answer_message, turn_id):
     if pending is None or not turn_id:
         return None
     query, future, started = pending
+    ident = persist_observation(db, case, cfg, query, fragment, delayed, bool(not delayed and future.result()),
+                                answer_message, turn_id)
+    return watch_request(cfg, ident, future, started) if delayed else None
+
+
+def persist_observation(db, case, cfg, query, fragment, delayed, probe_ok, answer_message, turn_id):
     ident = uuid.uuid4()
     if delayed:
         incident(db, case, cfg)
-    elif future.result():
+    elif probe_ok:
         inc = db.execute('SELECT * FROM kb_incidents WHERE closed IS NULL FOR UPDATE').fetchone()
         if inc:
             record_probe(db, inc, True, cfg)
@@ -399,21 +405,22 @@ def persist(db, case, cfg, pending, fragment, delayed, answer_message, turn_id):
         from .routing import staff_text
         staff_text(db,case["owner"],case["id"],"Использованы дополнительные сведения.",
                    [[{"text":"Основание ответа","callback_data":f"/kbsource {ident}"}]])
-    if delayed:
-        def watch_request():
-            remaining = max(0,cfg['timeouts']['knowledge_base_deadline_seconds'] - (monotonic() - started))
-            deadline = Timer(remaining,mark_late,args=(ident,))
-            deadline.daemon = True
+    return ident
 
-            def finish(result):
-                deadline.cancel()
-                finish_late(ident,result)
 
-            deadline.start()
-            future.add_done_callback(finish)
+def watch_request(cfg, ident, future, started):
+    def watch():
+        remaining = max(0,cfg['timeouts']['knowledge_base_deadline_seconds'] - (monotonic() - started))
+        deadline = Timer(remaining,mark_late,args=(ident,))
+        deadline.daemon = True
 
-        return watch_request
-    return None
+        def finish(result):
+            deadline.cancel()
+            finish_late(ident,result)
+
+        deadline.start()
+        future.add_done_callback(finish)
+    return watch
 
 
 def staff_source(db, case, chat, raw):

@@ -21,13 +21,12 @@ STAFF_ICONS = {
     "/history": "💬", "/history-case": "💬", "/queue": "📥", "/all": "📋", "/urgent": "⚠️", "/open": "↗️",
     "/note": "📝", "/internal": "📝", "/add": "✉️", "/ask": "❓", "/answer": "💬",
     "/translate": "🌐", "/translate-summary": "🌐", "/translate-reply": "🌐",
-    "/transfer": "🔁", "/return_staff": "🔁", "/invite": "🤝", "/withdraw": "↩️",
-    "/accept": "✅", "/decline": "✖️", "/phone": "☎️", "/finish": "🏁", "/ai": "🤖",
-    "/book": "📅", "/move": "📅", "/number": "🔢", "/cancel-menu": "✖️",
-    "/cancel-reason": "✖️", "/refuse": "✖️", "/retry": "🔄",
+    "/transfer": "🔁", "/phone": "☎️", "/ai": "🤖", "/book": "📅", "/book-confirm": "✅", "/retry": "🔄",
+    "/waiting": "📥", "/mine": "👤", "/working": "👥", "/hot": "🔥",
     "/kbcheck": "🔎", "/kbedit": "📝", "/kbpublish": "📤", "/kbsource": "📄",
     "/draft": "📝", "/send-draft": "✉️", "/reply": "✉️", "/confirm": "✅",
 }
+STAFF_MENU_ICONS = {"Старт": "▶️", "▶️ Старт": "▶️", "Ожидающие": "📥", "Мои": "👤", "В работе": "👥", "Горячие": "🔥"}
 
 
 @dataclass
@@ -54,7 +53,7 @@ def staff_button_icons(args):
         buttons = []
         for button in row:
             command = button.get("callback_data", "").partition(" ")[0]
-            icon = ("▶️" if button["text"] == "Старт" else "↗️" if button.get("url")
+            icon = (STAFF_MENU_ICONS.get(button["text"], "▪️") if keyboard == "keyboard" else "↗️" if button.get("url")
                     else STAFF_ICONS.get(command, "▪️"))
             buttons.append(button if button["text"].startswith(icon + " ")
                            else button | {"text": icon + " " + button["text"]})
@@ -155,6 +154,7 @@ def staff_text(db,chat,case,text,buttons=None,transfer=None,admin_summary=False,
             "text": "Перевести резюме", "callback_data": f"/translate-summary {command}",
         }]]}
         db.execute("UPDATE outbox SET args=%s WHERE id=%s", (Jsonb(args), command))
+    return command
 
 
 def card_text(card,lang):
@@ -162,7 +162,9 @@ def card_text(card,lang):
     from .pricing import explanation, visible_price
     availability = (("Places at the last check: " if en else "Мест при последней проверке: ") if card.get('cached')
                     else ("Published availability: " if en else "На сайте мест: "))
-    lines=[card['title'],card['route'],card['date']+' · '+visible_price(card, lang),availability+card['seats']]
+    price = visible_price(card, lang) if card.get("price") else ("Fare to be confirmed" if en else "Тариф уточняется")
+    lines = [card['title'], card.get('route', card['title']), card['date'] + ' · ' + price,
+             availability + (card.get('seats') or ('unconfirmed' if en else 'не подтверждено'))]
     groups = card.get("party_availability", [])
     estimate = explanation(card.get("cost_estimate"), lang).strip() if not groups else ""
     if estimate:
@@ -182,8 +184,6 @@ def card_text(card,lang):
 def handoff_request_text(c, p, request):
     en = c["lang"] == "en"
     if request.startswith('pick:'):
-        if p.get('move_requested'):
-            return 'Move the booking to this departure' if en else 'Перенести бронь на выбранный выезд'
         return 'Reserve this departure' if en else 'Зарезервировать выезд'
     return request
 
@@ -195,7 +195,8 @@ def summary(c, p, request):
         ('Request: ' if en else 'Просьба: ') + handoff_request_text(c, p, request),
         f"№{c['id']} · " + (card['title'] if card else p.get('route', 'Виаполь')),
         ('Group: ' if en else 'Участники: ') + str(p.get('people', '?')),
-        ('Contact: ' if en else 'Контакт: ') + p.get('phone', '—'),
+        (('Contact: ' if en else 'Контакт: ') + p['phone']) if p.get('phone') else (
+            'No phone number provided' if en else 'Номер для звонка не указан'),
         card_text(card, c['lang']) if card else p.get('start', '—'),
     ]
     if sizes := p.get("party_sizes"):
@@ -245,11 +246,6 @@ def summary(c, p, request):
         source = card.get("source") or card.get("url", "")
         lines.append(("Source and time checked: " if en else "Источник и время проверки: ") +
                      " · ".join(filter(None, (source, card["checked"]))))
-    original = p.get("original_booking")
-    if p.get("move_requested") and original:
-        departure = original["departure"]
-        label = "Current booking" if en else "Исходная бронь"
-        lines.append(f"{label} · {original['number'] or '—'} · {departure['title']} · {departure['date']}")
     unconfirmed = p.get('unconfirmed_departure')
     if unconfirmed:
         label = 'Requested departure to verify' if en else 'Желаемый выезд для проверки'
@@ -273,19 +269,37 @@ def deliver_summary(db,c,transfer,chat,*,admin_summary=False):
     ensure_topic(db,c,chat)
     buttons=[[{'text':'Переписка','callback_data':'/history'},{'text':'Взять диалог','callback_data':f"/take {c['assignment_version']}"}]]
     cfg = config(db)
-    text = summary(c, c["state"], transfer["requested"])
     due = transfer['due_at']
     urgent = due is not None and due <= datetime.now(due.tzinfo)
-    if due is not None:
-        if urgent:
-            label = 'Urgent · original deadline' if c['lang']=='en' else 'Срочно · срок ответа'
-        else:
-            label = 'Expected reply by' if c['lang']=='en' else 'Ориентир ответа'
-        zone = ZoneInfo(cfg['work_calendar']['timezone'])
-        text += '\n' + label + ' · ' + due.astimezone(zone).strftime('%d.%m.%Y %H:%M %Z')
+    text = transfer_summary(db, c, transfer["requested"], due, cfg)
     staff_text(db,chat,c['id'],text,buttons,transfer=transfer['id'],admin_summary=admin_summary,translatable_summary=True)
     db.execute("INSERT INTO tasks(case_id,staff_id,kind,urgent) VALUES(%s,%s,'reply',%s) ON CONFLICT DO NOTHING",
                (c['id'],chat,urgent))
+
+
+def transfer_summary(db, case, request, due, cfg):
+    text = summary(case, case["state"], request)
+    latest = db.execute("""
+        SELECT body FROM messages WHERE case_id=%s AND author='tourist' ORDER BY id DESC LIMIT 1
+    """, (case["id"],)).fetchone()
+    if latest:
+        label = 'Latest tourist message' if case['lang'] == 'en' else 'Последнее сообщение туриста'
+        text += '\n' + label + ' · ' + tourist_turn_text(latest['body'], case['lang'])
+    if due is not None:
+        if due <= datetime.now(due.tzinfo):
+            label = 'Urgent · original deadline' if case['lang']=='en' else 'Срочно · срок ответа'
+        else:
+            label = 'Expected reply by' if case['lang']=='en' else 'Ориентир ответа'
+        zone = ZoneInfo(cfg['work_calendar']['timezone'])
+        text += '\n' + label + ' · ' + due.astimezone(zone).strftime('%d.%m.%Y %H:%M %Z')
+    return text
+
+
+def waiting_terms_changed(before, after):
+    return any(before.get(key) != after.get(key) for key in (
+        'people', 'party_sizes', 'party_decision_date', 'route', 'start', 'end', 'date_options', 'chosen', 'phone',
+        'unconfirmed_departure', 'budget', 'duration_days', 'interests', 'priority', 'accommodation', 'special_conditions',
+    ))
 
 
 def deliver_to_recipients(db, case, transfer, cfg, day):
@@ -302,11 +316,6 @@ def deliver_to_recipients(db, case, transfer, cfg, day):
 def handoff(db,c,p,request,cfg,*,reopening=None):
     from .calendar import deadlines
     today=datetime.now(ZoneInfo(cfg['work_calendar']['timezone']))
-    if p.get("move_requested"):
-        booking = db.execute("SELECT number, departure FROM bookings WHERE case_id=%s AND status!='cancelled'",
-                             (c["id"],)).fetchone()
-        if booking:
-            p = p | {"original_booking": booking}
     c=db.execute("UPDATE cases SET mode='waiting',owner=NULL,state=%s,assignment_version=assignment_version+1 WHERE id=%s RETURNING *",(Jsonb(p),c['id'])).fetchone()
     alert,due,remaining=deadlines(cfg,today)
     if reopening:
@@ -331,6 +340,7 @@ def handoff(db,c,p,request,cfg,*,reopening=None):
         body = ('I’m sending your clarification to staff. The original response window has passed.' if c['lang']=='en'
                 else 'Передаю уточнение сотруднику. Первоначальный срок ответа уже прошёл.')
         public(db,c,'system',body)
+    return transfer['id']
 
 
 def tourist(db,c,text,cfg):
@@ -357,6 +367,11 @@ def forward_to_owner(db,c,text,*,message_id=None):
             public(db,c,'system',
                    ('A member of staff will reply here by ' if c['lang']=='en' else 'Сотрудник ответит здесь до ')
                    + label.strftime('%d.%m.%Y %H:%M %Z') + '.')
+    db.execute("""
+        UPDATE transfers SET answered=NULL,outcome=NULL WHERE id=(
+            SELECT id FROM transfers WHERE case_id=%s ORDER BY opened DESC,id DESC LIMIT 1)
+            AND outcome IN ('booked','text','administrator')
+    """, (c['id'],))
     buttons = tourist_translation_buttons(c, text, message_id)
     staff_text(db,c['owner'],c['id'],text,buttons)
     db.execute("INSERT INTO tasks(case_id,staff_id,kind) VALUES(%s,%s,'reply') ON CONFLICT DO NOTHING",(c['id'],c['owner']))
@@ -393,8 +408,6 @@ def publish_turn(db,c,text,cfg,turn,*,message_id=None):
             UPDATE cases c SET inactivity_due_at=m.created_at+%s*interval '1 minute'
             FROM messages m WHERE c.id=%s AND m.id=%s
         """, (cfg['handoff']['tourist_inactivity_minutes'], c['id'], reply_id))
-    if turn.get('answer_basis'):
-        book_answer_audit(db,c,p,text,reply,turn['answer_basis'])
     for card in turn.get('cards',[]):
         body=card_text(card,lang)
         label=departure_button_text(c['lang'])
@@ -416,8 +429,7 @@ def publish_turn(db,c,text,cfg,turn,*,message_id=None):
             (c['id'],),
         ).fetchone()
     if transfer:
-        changed = any(c['state'].get(key) != p.get(key) for key in
-                      ('people', 'party_sizes', 'route', 'start', 'end', 'date_options', 'chosen', 'phone', 'unconfirmed_departure'))
+        changed = waiting_terms_changed(c['state'], p)
         if changed or turn.get('handoff'):
             request = turn.get('handoff_request',text) if turn.get('handoff') else transfer['requested']
             if turn.get('handoff'):
@@ -442,30 +454,6 @@ def publish_turn(db,c,text,cfg,turn,*,message_id=None):
         return reply_id
     db.execute('UPDATE cases SET state=%s WHERE id=%s',(Jsonb(p),c['id']))
     return reply_id
-
-
-def book_answer_audit(db, case, profile, question, reply, basis):
-    last = db.execute("""
-        SELECT e.actor FROM booking_events e JOIN bookings b ON b.case_id=e.case_id
-        WHERE e.case_id=%s AND b.status!='cancelled' AND e.kind IN ('book','move')
-        ORDER BY e.id DESC LIMIT 1
-    """, (case['id'],)).fetchone()
-    if not last:
-        return
-    chat = last['actor']
-    confirmed_by = basis.get('staff_confirmation')
-    if confirmed_by:
-        record = db.execute('SELECT actor FROM messages WHERE id=%s AND case_id=%s',
-                            (confirmed_by,case['id'])).fetchone()
-        if record and record['actor']:
-            chat = record['actor']
-    cfg = config(db)
-    if chat not in set(cfg['staff']['telegram_ids']) | set(administrator_chats(db,cfg)):
-        return
-    ensure_topic(db,case,chat)
-    reference = basis.get('program') or basis['text']
-    staff_text(db,chat,case['id'],f"Вопрос туриста\n{question}\n\nОтвет помощника\n{reply}\n\nОснование\n{reference}")
-    profile['booking_answer_recipient'] = chat
 
 
 def public_menu_text(text):
@@ -664,8 +652,8 @@ def handle(db,bot,update):
         result = handle_staff(db, chat_id, thread, text, cfg, True)
         if not feedback.sent:
             args = {"text": feedback.fallback}
-            if thread is not None:
-                args["message_thread_id"] = thread
+            if feedback.thread is not None:
+                args["message_thread_id"] = feedback.thread
             queue(db, "staff", chat_id, "sendMessage", args)
         return result
     finally:
@@ -699,6 +687,9 @@ def handle_staff(db,chat_id,thread,text,cfg,callback):
         if thread is not None and not callback:
             # Recovery may resolve the association after a delayed creation receipt.
             raise ValueError('Unmapped staff message thread')
+        if feedback and thread is not None:
+            feedback.thread = None
+            feedback.fallback = "Эта тема больше не привязана к обращению. Откройте актуальную тему через служебный список."
         return
     if not c["history_available"]:
         return

@@ -245,7 +245,28 @@ def test_full_stack_up_and_repeat_use_the_same_installation(tmp_path):
                 state.push("public", 102, "Help me choose a tour")
                 state.wait_for("public", 101, lambda message: "человек" in message["text"])
                 state.wait_for("public", 102, lambda message: "people" in message["text"])
+                state.push("staff", 700, "/start")
+                welcome = state.wait_for("staff", 700, lambda msg: "Добро пожаловать" in msg["text"])[0]
+                ready = welcome["reply_markup"]["inline_keyboard"][0][0]["callback_data"]
+                state.push("staff", 700, callback=ready)
+                state.wait_for("staff", 700, lambda msg: msg["text"] == "Вы на работе и можете принимать обращения")
+                state.push("public", 101, "/staff")
+                summary = state.wait_for("staff", 700, lambda msg: msg["text"].startswith("Просьба:"))[0]
+                thread = summary["message_thread_id"]
+                take = next(button["callback_data"] for row in summary["reply_markup"]["inline_keyboard"]
+                            for button in row if button["callback_data"].startswith("/take "))
+                state.push("staff", 700, topic=thread, callback=take)
+                state.wait_for("staff", 700, lambda msg: msg.get("message_thread_id") == thread
+                               and msg["text"].startswith("Вы ведёте этот диалог."))
+                state.push("staff", 700, "/phone", topic=thread)
+                state.wait_for("public", 101, lambda msg: msg["text"] == "Переведено в звонок.")
                 with psycopg.connect(dsn) as db:
+                    assert db.execute("""
+                        SELECT c.owner,t.outcome,i.event ? 'staff_handoff_receipt',
+                            EXISTS (SELECT 1 FROM deliveries d WHERE d.transfer=t.id)
+                        FROM transfers t JOIN cases c ON c.id=t.case_id JOIN inbox i ON i.case_id=c.id
+                        WHERE i.work_text='/staff'
+                    """).fetchall() == [(700, "phone", True, True)]
                     password_before = db.execute("SELECT password FROM accounts WHERE login='demo-owner'").fetchone()
                 up()
                 with psycopg.connect(dsn) as db:

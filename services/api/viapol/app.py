@@ -188,8 +188,10 @@ def claim_command(bot):
               AND (NOT (p.args ? 'catalog_progress') OR (o.method='editMessageText'
                    AND p.args->'catalog_progress'->>'origin'=o.args->'catalog_progress'->>'origin'))
               AND (p.method!='sendMessageDraft' OR (p.send_started AND p.deadline>now()))
-              AND o.method!='createForumTopic' AND p.id<o.id AND p.status='ready' AND p.method!='answerCallbackQuery')
-            ORDER BY o.id LIMIT 1 FOR UPDATE OF o SKIP LOCKED""", (bot,)).fetchone():
+              AND o.method!='createForumTopic' AND p.status='ready' AND p.method!='answerCallbackQuery'
+              AND ((p.id<o.id AND NOT (o.args ? 'topic_recovery'))
+                OR (p.args ? 'topic_recovery' AND (p.id<o.id OR NOT (o.args ? 'topic_recovery')))))
+            ORDER BY (o.args ? 'topic_recovery') DESC,o.id LIMIT 1 FOR UPDATE OF o SKIP LOCKED""", (bot,)).fetchone():
             if not cmd['send_started']:
                 break
             if cmd['method'] == 'answerCallbackQuery':
@@ -201,19 +203,22 @@ def claim_command(bot):
         args=cmd['args'].copy()
         args.pop("catalog_progress", None)
         args.pop("navigation_scope", None)
+        args.pop("topic_recovery", None)
         if cmd['method'] == reply_stream.METHOD:
             args.pop(reply_stream.FIELD)
+        thread = None
         if cmd['in_topic']:
             topic=db.execute('SELECT thread FROM topics WHERE staff_id=%s AND case_id=%s',(cmd['target'],cmd['case_id'])).fetchone()
             if not topic or not topic['thread']:raise HTTPException(409,'Topic not available')
+            thread = topic['thread']
             if cmd['method'] not in ('editMessageText','pinChatMessage'):
                 args['message_thread_id']=topic['thread']
         if cmd['method']!='answerCallbackQuery':args['chat_id']=cmd['target']
         if bot == "staff":
             args = routing.staff_button_icons(args)
         lease=uuid.uuid4()
-        db.execute("UPDATE outbox SET lease=%s,send_started=false,deadline=now()+%s*interval '1 second' WHERE id=%s",
-                   (lease,cfg['transport']['lease_seconds'],cmd['id']))
+        db.execute("""UPDATE outbox SET lease=%s,send_started=false,dispatched_thread=%s,
+            deadline=now()+%s*interval '1 second' WHERE id=%s""", (lease,thread,cfg['transport']['lease_seconds'],cmd['id']))
         return {'id':cmd['id'],'lease':str(lease),'method':cmd['method'],'args':args}
 
 
@@ -231,6 +236,11 @@ def begin(bot:Bot,command:int,body:Ack):
         if not cmd or cmd['lease']!=body.lease:
             raise HTTPException(409)
         if cmd['status']!='ready' or cmd['send_started'] or cmd['reported_lease'] == body.lease:
+            return {'send':False}
+        if cmd['in_topic'] and not db.execute("""
+            SELECT 1 FROM topics WHERE staff_id=%s AND case_id=%s AND thread=%s
+        """, (cmd['target'], cmd['case_id'], cmd['dispatched_thread'])).fetchone():
+            db.execute("UPDATE outbox SET lease=NULL,deadline=NULL WHERE id=%s", (command,))
             return {'send':False}
         if catalog_progress.is_command(cmd) and not catalog_progress.may_deliver(db, cmd):
             db.execute("UPDATE outbox SET status='superseded' WHERE id=%s", (command,))
@@ -294,6 +304,9 @@ def defer_delivery(db, cmd, policy, outcome, *, keep_receipt=False):
 @app.post('/internal/telegram/{bot}/{command}/fail',dependencies=[Depends(service)])
 def send_failed(bot:Bot,command:int,body:SendFailure):
     with store.connect() as db:
+        if bot == 'staff' and body.outcome in {'topic_gone', 'message_gone'}:
+            db.execute("SELECT c.id FROM cases c JOIN outbox o ON o.case_id=c.id WHERE o.id=%s FOR NO KEY UPDATE OF c",
+                       (command,))
         cmd=db.execute("SELECT * FROM outbox WHERE id=%s AND bot=%s FOR UPDATE",(command,bot)).fetchone()
         if cmd and cmd['reported_lease']==body.lease:
             return {'recorded':True}
@@ -320,16 +333,19 @@ def send_failed(bot:Bot,command:int,body:SendFailure):
             db.execute("SELECT pg_notify('viapol_delivery','')")
             return {'recorded':True}
         if bot == 'staff' and body.outcome == 'topic_gone' and cmd['in_topic']:
-            case = db.execute("SELECT * FROM cases WHERE id=%s", (cmd['case_id'],)).fetchone()
             cleared = db.execute(
                 """UPDATE topics SET thread=NULL,card_message=NULL,
                        card_payload=CASE WHEN card_outbox IS NOT NULL THEN card_payload END
-                   WHERE case_id=%s AND staff_id=%s AND thread IS NOT NULL RETURNING staff_id""",
-                (cmd['case_id'],cmd['target']),
+                   WHERE case_id=%s AND staff_id=%s AND thread=%s RETURNING staff_id""",
+                (cmd['case_id'],cmd['target'],cmd['dispatched_thread']),
             ).fetchone()
-            if case and cleared:
-                name = f"№{case['id']} · " + case['state'].get('route','Виаполь')
-                routing.queue(db,'staff',cmd['target'],'createForumTopic',{'name':name[:128]},case['id'])
+            if cleared:
+                from .staff_navigation import recover_topic
+
+                recover_topic(db, cmd)
+            if cmd['method'] in ('editMessageText', 'pinChatMessage'):
+                db.execute("UPDATE outbox SET status='superseded',reported_lease=lease WHERE id=%s", (command,))
+                return {'recorded':True}
         defer_delivery(db, cmd, store.config(db)['telegram_delivery'], body.outcome)
         return {'recorded':True}
 
@@ -338,10 +354,10 @@ def send_failed(bot:Bot,command:int,body:SendFailure):
 def ack(bot:Bot,command:int,body:Ack):
     with store.connect() as db:
         progress_case = db.execute("""
-            SELECT case_id FROM outbox WHERE id=%s AND bot=%s AND args ? 'catalog_progress'
+            SELECT case_id FROM outbox WHERE id=%s AND bot=%s AND (bot='staff' OR args ? 'catalog_progress')
         """, (command, bot)).fetchone()
         if progress_case:
-            db.execute("SELECT id FROM cases WHERE id=%s FOR KEY SHARE", (progress_case["case_id"],))
+            db.execute("SELECT id FROM cases WHERE id=%s FOR NO KEY UPDATE", (progress_case["case_id"],))
         cmd=db.execute('SELECT * FROM outbox WHERE id=%s AND bot=%s AND lease=%s FOR UPDATE',(command,bot,body.lease)).fetchone()
         if not cmd:raise HTTPException(409)
         if cmd['status']=='sent':return {'sent':True}
@@ -360,8 +376,11 @@ def ack(bot:Bot,command:int,body:Ack):
                 routing.public(db,c,'system','Viapol staff received your request.' if c['lang']=='en' else 'Сотрудник Виаполя получил ваше обращение.')
         if cmd['method']=='createForumTopic':
             if not body.thread:raise HTTPException(422)
-            db.execute('UPDATE topics SET thread=%s WHERE staff_id=%s AND case_id=%s',(body.thread,cmd['target'],cmd['case_id']))
-        if bot == 'staff' and body.message_id is not None and (cmd['transfer'] or cmd['admin_summary']):
+            db.execute('UPDATE topics SET thread=%s WHERE staff_id=%s AND case_id=%s AND thread IS NULL',
+                       (body.thread,cmd['target'],cmd['case_id']))
+        if bot == 'staff' and body.message_id is not None and (
+            cmd['transfer'] or cmd['admin_summary'] or cmd['args'].get('topic_recovery')
+        ):
             from .staff_navigation import case_card
             case = db.execute('SELECT * FROM cases WHERE id=%s',(cmd['case_id'],)).fetchone()
             if case:
@@ -380,7 +399,7 @@ def ack(bot:Bot,command:int,body:Ack):
 
 JobName = Literal[
     "catalog", "programs", "health-check", "retention", "inactivity", "escalations",
-    "recover-events", "knowledge-recovery", "backup-application", "invitation-reminders",
+    "recover-events", "knowledge-recovery", "backup-application",
 ]
 
 

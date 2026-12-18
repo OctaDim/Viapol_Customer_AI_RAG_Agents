@@ -17,5 +17,3 @@ after_hours_extra_wait_minutes = 60
 tourist_inactivity_minutes = 60
 # Максимум сообщений в одном фрагменте истории для ведущего сотрудника в Telegram.
 staff_history_page_size = 10
-# Через сколько минут после создания ожидающего приглашения напомнить ведущему.
-invitation_reminder_minutes = 10

@@ -69,19 +69,6 @@ def prepare(db, record, verified, staff_chats):
     db.execute("DELETE FROM memberships WHERE kind='web'")
     db.execute("DELETE FROM channels WHERE kind='web'")
     expire_cases(db, cfg)
-    db.execute("""
-        WITH invalid AS (
-            DELETE FROM invitations i USING cases c
-            WHERE i.case_id=c.id AND i.state='pending' AND (
-                NOT %s OR i.version<>c.assignment_version OR NOT EXISTS (
-                    SELECT FROM staff s WHERE s.chat=i.recipient AND s.available
-                )
-            )
-            RETURNING i.case_id,i.recipient
-        )
-        UPDATE tasks t SET closed=now() FROM invalid WHERE t.case_id=invalid.case_id
-            AND t.staff_id=invalid.recipient AND t.closed IS NULL AND t.kind='accept'
-    """, (record["planned"],))
     db.execute("UPDATE outbox SET status='revoked' WHERE bot='staff' AND status='ready' AND NOT(target=ANY(%s::bigint[]))",
                (permitted,))
     db.execute("UPDATE outbox SET status='superseded' WHERE method='sendMessageDraft' AND status='ready'")

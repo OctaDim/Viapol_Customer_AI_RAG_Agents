@@ -53,7 +53,6 @@ staff_bot_username = ""
 
 [team]
 administrator_telegram_ids = []
-rejection_reasons = ["Изменились планы","Не подходит дата","Не подходит стоимость"]
 escalation_reasons = ["Вне рабочего времени","Пропустили обращение"]
 
 [scheduler]

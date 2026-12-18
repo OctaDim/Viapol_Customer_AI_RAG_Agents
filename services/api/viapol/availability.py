@@ -99,13 +99,15 @@ def health_check(db, cfg, now=None):
     for case in unattended:
         previous=db.execute("""SELECT * FROM transfers WHERE case_id=%s
                             ORDER BY opened DESC,id DESC LIMIT 1""",(case["id"],)).fetchone()
-        if not previous or previous["outcome"] == "phone":
+        if not previous or previous["outcome"] in {"phone", "booked"} or (
+            previous["answered"] and db.execute("SELECT 1 FROM bookings WHERE case_id=%s AND status!='cancelled'",
+                                                (case["id"],)).fetchone()
+        ):
             continue
         case=db.execute("""UPDATE cases SET mode='waiting',owner=NULL,
                          assignment_version=assignment_version+1 WHERE id=%s RETURNING *""",
                         (case["id"],)).fetchone()
-        db.execute("UPDATE tasks SET closed=now() WHERE case_id=%s AND closed IS NULL AND kind IN ('reply','accept')",(case["id"],))
-        db.execute("UPDATE invitations SET state='expired' WHERE case_id=%s AND state='pending'",(case["id"],))
+        db.execute("UPDATE tasks SET closed=now() WHERE case_id=%s AND closed IS NULL AND kind='reply'",(case["id"],))
         # The prior round and this one can share a transaction's now().
         transfer = db.execute("""
             INSERT INTO transfers(id,case_id,opened,requested,alert_at,due_at,revision)
@@ -138,8 +140,11 @@ def change_availability(db, cfg, chat, text, is_button, *, thread=None):
     authorized = chat in cfg["staff"]["telegram_ids"]
     opening = check_opening(calendar, now)
     if action == "/start":
+        from .staff_navigation import filters
+
         reply("Служебное меню",
-              {"keyboard": [[{"text": "Старт"}]], "resize_keyboard": True, "is_persistent": True})
+              {"keyboard": [[{"text": "▶️ Старт"}, *({"text": label} for label, _ in filters(db, chat, cfg))]],
+               "resize_keyboard": True, "is_persistent": True})
         reply("Добро пожаловать в служебный бот",
               readiness_markup(daily_check(db, chat, today) if authorized and opening else None))
         return True

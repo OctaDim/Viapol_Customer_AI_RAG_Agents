@@ -53,6 +53,32 @@ def staff_update(client, seq, chat, text, *, callback=False, thread=None):
     assert client.post("/internal/telegram/staff/updates", json=event).json() == {"stored": True}
 
 
+def test_direct_transfer_updates_one_leader_and_preserves_the_original_deadline(client):
+    with store.connect() as db:
+        case_id, _ = arrange(db)
+        db.execute("UPDATE staff SET available=false WHERE chat=702")
+        due = db.execute("""
+            INSERT INTO transfers(id,case_id,requested,due_at,revision)
+            VALUES (%s,%s,'Уточнить место посадки',now()+interval '10 minutes',1) RETURNING due_at
+        """, (uuid4(), case_id)).fetchone()["due_at"]
+    staff_update(client, 501, 700, "/transfer", callback=True, thread=30)
+    with store.connect() as db:
+        menu = db.execute("""
+            SELECT args FROM outbox WHERE target=700 AND method='sendMessage' AND in_topic ORDER BY id DESC LIMIT 1
+        """).fetchone()["args"]
+        [choice] = [button['callback_data'] for row in menu['reply_markup']['inline_keyboard'] for button in row]
+    staff_update(client, 502, 700, choice, callback=True, thread=30)
+    staff_update(client, 502, 700, choice, callback=True, thread=30)
+    staff_update(client, 503, 700, choice, callback=True, thread=30)
+    with store.connect() as db:
+        assert db.execute("SELECT owner,assignment_version FROM cases").fetchone() == {"owner": 701, "assignment_version": 1}
+        assert db.execute("SELECT due_at FROM transfers").fetchall() == [{"due_at": due}]
+        notices = db.execute("SELECT args FROM outbox WHERE target=701 AND in_topic AND method='sendMessage'").fetchall()
+        assert sum("Уточнить место посадки" in notice["args"]["text"] and "Ориентир ответа" in notice["args"]["text"]
+                   for notice in notices) == 1
+        assert not any('/accept' in str(notice) for notice in notices)
+
+
 @pytest.mark.parametrize("start", ["/start", "Старт"])
 def test_personal_and_scheduled_prompts_open_the_same_shift(client, monkeypatch, start):
     class WorkClock(datetime):
@@ -183,107 +209,211 @@ def test_ready_keeps_working_when_a_handoff_locks_a_case(client, monkeypatch):
         }
 
 
-def test_two_invitees_can_be_pending_and_withdraw_only_one(client):
+def test_transfer_rechecks_recipient_status_and_assignment_version(client):
     with store.connect() as db:
         case_id, cfg = arrange(db)
-        assert command(db, case_id, 700, "/transfer 701", cfg)
-        assert command(db, case_id, 700, "/transfer 702", cfg)
-        invites = db.execute("SELECT id,recipient,state FROM invitations ORDER BY recipient").fetchall()
-        assert [row["state"] for row in invites] == ["pending", "pending"]
-        assert command(db, case_id, 700, f"/withdraw {invites[0]['id']}", cfg)
-        assert command(db, case_id, 701, f"/accept {invites[0]['id']}", cfg)
-        assert db.execute("SELECT owner FROM cases").fetchone()["owner"] == 700
-        assert command(db, case_id, 702, f"/accept {invites[1]['id']}", cfg)
-        assert db.execute("SELECT owner FROM cases").fetchone()["owner"] == 702
-        assert db.execute("SELECT count(*) AS n FROM tasks WHERE closed IS NULL AND kind='accept'").fetchone()["n"] == 0
+        assert command(db, case_id, 700, "/transfer", cfg)
+        db.execute("UPDATE staff SET available=false WHERE chat IN (701,702)")
+        assert command(db, case_id, 700, "/transfer 701 0", cfg)
+        assert command(db, case_id, 700, "/transfer 702 9", cfg)
+        case = db.execute("SELECT owner,assignment_version FROM cases").fetchone()
+        assert case == {"owner": 700, "assignment_version": 0}
+        rows = db.execute("SELECT args->>'text' AS text FROM outbox WHERE target=700 ORDER BY id").fetchall()
+        assert any(row["text"] == "Нет доступных сотрудников." for row in rows)
+        assert any("Назначение уже изменилось" in row["text"] for row in rows)
 
 
-def test_booking_move_emits_two_public_messages_and_never_cancels(client):
+def test_booking_is_recorded_only_after_separate_confirmation_by_current_owner(client):
+    chosen = {"key": "a", "title": "Nesvizh", "date": "2030-06-01"}
     with store.connect() as db:
-        case_id, cfg = arrange(db, "en")
-        old = {"key": "a", "title": "Nesvizh", "date": "2030-06-01"}
-        replacement = {"key": "b", "title": "Mir", "date": "2030-06-08"}
-        db.execute("UPDATE cases SET state=%s", (Jsonb({"chosen": old}),))
-        assert command(db, case_id, 700, "/book A-17", cfg)
-        db.execute("UPDATE cases SET state=%s", (Jsonb({"chosen": replacement}),))
-        assert command(db, case_id, 701, "/move same", cfg)
-        assert command(db, case_id, 700, "/move same", cfg)
-        assert command(db, case_id, 700, "/move same", cfg)
+        arrange(db, "en")
+        db.execute("UPDATE cases SET state=%s", (Jsonb({"chosen": chosen}),))
+    staff_update(client, 601, 700, "/book", callback=True, thread=30)
+    with store.connect() as db:
+        assert not db.execute("SELECT 1 FROM bookings").fetchone()
+        confirm = db.execute("""
+            SELECT args #>> '{reply_markup,inline_keyboard,0,0,callback_data}' AS action FROM outbox
+            WHERE target=700 AND method='sendMessage' AND in_topic ORDER BY id DESC LIMIT 1
+        """).fetchone()["action"]
+    staff_update(client, 602, 700, "/transfer 701 0", callback=True, thread=30)
+    staff_update(client, 603, 700, confirm, callback=True, thread=30)
+    staff_update(client, 604, 702, confirm, callback=True, thread=32)
+    staff_update(client, 605, 701, confirm, callback=True, thread=31)
+    with store.connect() as db:
+        assert not db.execute("SELECT 1 FROM bookings").fetchone()
+    staff_update(client, 606, 701, "/book-confirm 1 0", callback=True, thread=31)
+    staff_update(client, 607, 701, "/book-confirm 1 0", callback=True, thread=31)
+    for seq, operation in enumerate(("/book Z-105", "/move same", "/cancel", "/number X"), 608):
+        staff_update(client, seq, 701, operation, thread=31)
+    with store.connect() as db:
         booking = db.execute("SELECT status,number,departure FROM bookings").fetchone()
-        assert booking == {"status": "moved", "number": "A-17", "departure": replacement}
-        events = db.execute("SELECT kind FROM booking_events ORDER BY id").fetchall()
-        assert [event["kind"] for event in events] == ["book", "move"]
-        bodies = [row["body"] for row in db.execute("SELECT body FROM messages WHERE public ORDER BY id")]
-        assert len(bodies) == 3
-        assert "Nesvizh" in bodies[1] and "Mir" in bodies[2]
-        assert "A-17" in bodies[2]
+        assert booking == {"status": "booked", "number": "", "departure": chosen}
+        assert db.execute("SELECT kind,actor FROM booking_events").fetchall() == [{"kind": "book", "actor": 701}]
+        assert db.execute("SELECT owner,mode FROM cases").fetchone() == {"owner": 701, "mode": "human"}
+        assert not db.execute("SELECT 1 FROM messages WHERE public AND body LIKE '%Booking confirmed%'").fetchone()
 
 
-def test_booked_ai_answer_audit_and_staff_correction(client, monkeypatch):
-    monkeypatch.setattr(privacy, "entity_spans", lambda *args: [])
+def test_phone_transition_closes_waiting_once_without_confirming_booking(client):
+    with store.connect() as db:
+        case_id, _ = arrange(db)
+        db.execute("INSERT INTO transfers(id,case_id,requested,revision) VALUES(%s,%s,'Уточнить посадку',1)",
+                   (uuid4(),case_id))
+        db.execute("INSERT INTO tasks(case_id,staff_id,kind) VALUES(%s,700,'reply')", (case_id,))
+    staff_update(client, 7010, 701, "/phone", callback=True, thread=31)
+    staff_update(client, 7011, 700, "/phone", callback=True, thread=30)
+    staff_update(client, 7012, 700, "/phone", callback=True, thread=30)
+    with store.connect() as db:
+        assert db.execute("SELECT outcome,answered IS NOT NULL AS answered FROM transfers").fetchone() == {
+            "outcome": "phone", "answered": True,
+        }
+        assert not db.execute("SELECT 1 FROM tasks WHERE closed IS NULL").fetchone()
+        assert not db.execute("SELECT 1 FROM bookings").fetchone()
+        assert db.execute("SELECT body FROM messages WHERE public").fetchall() == [{"body": "Переведено в звонок."}]
+
+
+def test_private_notes_preserve_owner_and_tourist_history(client):
     with store.connect() as db:
         case_id, cfg = arrange(db)
-        cfg["models"] = turn()["cfg"]["models"]
-        db.execute("UPDATE settings SET value=%s", (Jsonb(cfg),))
-        departure = {"key":"b", "title":"Несвиж", "route":"Несвиж", "date":"2030-06-08"}
-        db.execute("UPDATE cases SET state=%s", (Jsonb({"chosen":departure}),))
-        assert command(db, case_id, 700, "/book A-17", cfg)
-        case = db.execute('SELECT * FROM cases WHERE id=%s', (case_id,)).fetchone()
-        team.public_reply(db, case, 700, "Подтверждаю, место сбора у гостиницы в 08:30.", cfg)
-        assert command(db, case_id, 700, "/ai", cfg)
+        before = db.execute("SELECT owner,assignment_version FROM cases").fetchone()
+        assert command(db, case_id, 700, "/note Посадка у гостиницы", cfg)
+        assert command(db, case_id, 800, "/note Уточнила по телефону", cfg)
+        for command_text in ("/ask 701 Уточните остановку", "/add Турист не должен это видеть"):
+            assert command(db, case_id, 800, command_text, cfg)
+        assert db.execute("SELECT owner,assignment_version FROM cases").fetchone() == before
+        assert db.execute("SELECT author,public,actor FROM messages ORDER BY id").fetchall() == [
+            {"author": "staff_note", "public": False, "actor": 700},
+            {"author": "staff_note", "public": False, "actor": 800},
+        ]
+        assert not db.execute("SELECT 1 FROM outbox WHERE bot='public'").fetchone()
 
-    def tourist_asks(seq):
-        with provider(monkeypatch, answer='{"intent": "program"}'):
-            assert client.post('/internal/telegram/public/updates', json=update(
-                seq, 101, 'Какое место сбора у нашей группы?')).status_code == 200
 
-    tourist_asks(1)
+def test_role_filters_use_open_response_and_leave_assignment_untouched(client):
     with store.connect() as db:
-        audit = db.execute("""SELECT args->>'text' AS body FROM outbox WHERE target=700 AND case_id=%s
-                              AND args->>'text' LIKE 'Вопрос туриста%%'""", (case_id,)).fetchone()
-        assert '08:30' in audit['body'] and 'Основание' in audit['body']
-        case = db.execute('SELECT * FROM cases WHERE id=%s FOR UPDATE', (case_id,)).fetchone()
-        team.public_reply(db, case, 700, "Подтверждаю, место сбора у гостиницы теперь в 08:45.", cfg)
-        assert db.execute('SELECT mode FROM cases WHERE id=%s', (case_id,)).fetchone()['mode'] == 'human'
-        assert command(db, case_id, 700, '/ai', cfg)
-    tourist_asks(2)
+        own, cfg = arrange(db)
+        other, waiting = [row["id"] for row in db.execute(
+            "INSERT INTO cases(lang,owner,mode) VALUES ('ru',701,'human'),('ru',NULL,'waiting') RETURNING id"
+        )]
+        for ident in (own, other, waiting):
+            db.execute("""
+                INSERT INTO transfers(id,case_id,requested,revision,due_at)
+                VALUES(%s,%s,'Ожидание',1,now()-interval '1 minute')
+            """, (uuid4(), ident))
+        db.execute("INSERT INTO tasks(case_id,staff_id,kind) VALUES (%s,700,'reply'),(%s,701,'reply')", (own, other))
+        before = db.execute("SELECT id,owner,assignment_version FROM cases ORDER BY id").fetchall()
+        for chat, action, visible in ((700,"/mine",{own}), (700,"/waiting",{waiting}), (700,"/hot",{own,waiting}),
+                                      (800,"/working",{own,other}), (800,"/hot",{own,other,waiting})):
+            staff_navigation.list_cases(db, chat, action, "", cfg)
+            result = db.execute("SELECT args->>'text' AS text FROM outbox ORDER BY id DESC LIMIT 1").fetchone()["text"]
+            assert {ident for ident in (own, other, waiting) if f"№{ident} ·" in result} == visible
+        assert db.execute("SELECT id,owner,assignment_version FROM cases ORDER BY id").fetchall() == before
+
+
+def test_topic_replacement_starts_with_summary_and_fences_the_old_thread(client):
+    base = "/internal/telegram/staff"
     with store.connect() as db:
-        reply = db.execute("SELECT body FROM messages WHERE author='ai' AND case_id=%s ORDER BY id DESC LIMIT 1",
-                           (case_id,)).fetchone()['body']
-        assert '08:45' in reply
-        assert db.execute("SELECT count(*) AS n FROM booking_events WHERE kind='book'").fetchone()['n'] == 1
-        assert db.execute('SELECT thread FROM topics WHERE staff_id=700 AND case_id=%s',
-                          (case_id,)).fetchone()['thread'] == 30
+        case_id, _ = arrange(db)
+        other = store.channel_case(db, "telegram", "102", "ru")["id"]
+        db.execute("INSERT INTO topics(staff_id,case_id,thread) VALUES(700,%s,44)", (other,))
+        due = db.execute("""
+            INSERT INTO transfers(id,case_id,requested,due_at,revision)
+            VALUES(%s,%s,'Проверить остановку',now()+interval '1 hour',1) RETURNING due_at
+        """, (uuid4(), case_id)).fetchone()["due_at"]
+        first = routing.staff_text(db, 700, case_id, "Уже записанное уточнение")
+        other_message = routing.staff_text(db, 700, other, "Независимый диалог")
 
+    def claim(ident=None):
+        result = client.post(base + "/next").json()
+        if ident is not None:
+            assert result["id"] == ident
+        assert client.post(f"{base}/{result['id']}/begin", json={"lease": result["lease"]}).json() == {"send": True}
+        return result
 
-def test_private_answers_close_only_selected_colleague_question(client):
+    sent = claim(first)
+    assert sent["args"]["message_thread_id"] == 30
+    assert client.post(f"{base}/{first}/fail", json={"lease": sent["lease"], "outcome": "retry"}).is_success
+    neighbor = claim(other_message)
+    assert neighbor["args"]["message_thread_id"] == 44
+    assert client.post(f"{base}/{other_message}/ack", json={"lease": neighbor["lease"], "message_id": 440}).is_success
     with store.connect() as db:
-        case_id, cfg = arrange(db)
-        assert command(db, case_id, 700, "/ask 701 Посадка у гостиницы?", cfg)
-        assert command(db, case_id, 700, "/ask 701 Есть детское кресло?", cfg)
-        tasks = db.execute("SELECT id FROM tasks WHERE staff_id=701 ORDER BY id").fetchall()
-        assert len(tasks) == 2
-        ident = tasks[1]["id"]
-        assert command(db, case_id, 702, f"/answer {ident} Чужой ответ", cfg)
-        assert command(db, case_id, 701, f"/answer {ident} Кресло будет", cfg)
-        assert command(db, case_id, 701, f"/answer {ident} Дубликат", cfg)
-        assert db.execute("SELECT id FROM tasks WHERE closed IS NULL").fetchall() == tasks[:1]
-        assert db.execute("SELECT owner FROM cases WHERE id=%s", (case_id,)).fetchone()["owner"] == 700
-        rows = db.execute("SELECT author,body,public,actor FROM messages ORDER BY id").fetchall()
-        assert rows[-1] == {"author": "staff_note", "body": "Кресло будет", "public": False, "actor": 701}
-        assert len(rows) == 3 and all(not entry["public"] for entry in rows)
-
-
-def test_invitation_reminder_is_once_and_preserves_owner(client):
+        assert db.execute("SELECT thread FROM topics WHERE case_id=%s AND staff_id=700", (case_id,)).fetchone()["thread"] == 30
+        db.execute("UPDATE outbox SET deadline=now()-interval '1 second' WHERE id=%s", (first,))
+    sent = claim(first)
+    failure = {"lease": sent["lease"], "outcome": "topic_gone"}
+    assert client.post(f"{base}/{first}/fail", json=failure).json() == {"recorded": True}
+    staff_update(client, 801, 700, "/phone 0", callback=True, thread=30)
+    create = claim()
+    assert create["method"] == "createForumTopic"
+    receipt = {"lease": create["lease"], "thread": 93}
+    for _ in range(2):
+        assert client.post(f"{base}/{create['id']}/ack", json=receipt).json() == {"sent": True}
+    summary = claim()
+    assert summary["args"]["message_thread_id"] == 93
+    assert summary["args"]["text"].startswith("Просьба: Проверить остановку")
+    assert "topic_recovery" not in summary["args"]
+    assert client.post(f"{base}/{summary['id']}/ack", json={"lease": summary["lease"], "message_id": 450}).is_success
+    staff_update(client, 802, 700, "Посадка у вокзала", thread=93)
     with store.connect() as db:
-        case_id, cfg = arrange(db)
-        assert command(db, case_id, 700, "/transfer 701", cfg)
-        assert team.remind_invitations(db) == 0
-        db.execute("UPDATE invitations SET reminder_due_at=now()-interval '1 second'")
-        assert team.remind_invitations(db) == 1
-        assert team.remind_invitations(db) == 0
-        assert db.execute("SELECT owner FROM cases").fetchone()["owner"] == 700
-        assert db.execute("SELECT state FROM invitations").fetchone()["state"] == "pending"
+        card = db.execute("""
+            SELECT o.args FROM topics t JOIN outbox o ON t.card_outbox=o.id
+            WHERE t.case_id=%s AND t.staff_id=700 AND t.thread=93
+        """, (case_id,)).fetchone()["args"]
+        assert any(button["callback_data"] == "/phone 0" for row in card["reply_markup"]["inline_keyboard"]
+                   for button in row)
+        feedback = db.execute("""
+            SELECT args FROM outbox WHERE args->>'text' LIKE 'Эта тема больше не привязана%'
+        """).fetchone()["args"]
+        assert "message_thread_id" not in feedback
+        assert db.execute("SELECT owner,assignment_version FROM cases WHERE id=%s", (case_id,)).fetchone() == {
+            "owner": 700, "assignment_version": 0,
+        }
+        assert db.execute("SELECT due_at,outcome FROM transfers WHERE case_id=%s", (case_id,)).fetchone() == {
+            "due_at": due, "outcome": None,
+        }
+        assert db.execute("SELECT count(*) AS n FROM messages WHERE author='staff' AND case_id=%s", (case_id,)).fetchone()["n"] == 1
+        assert db.execute("SELECT count(*) AS n FROM outbox WHERE method='createForumTopic' AND case_id=%s",
+                          (case_id,)).fetchone()["n"] == 1
+
+
+def test_admin_can_take_reply_and_pass_to_the_next_leader(client):
+    with store.connect() as db:
+        case_id, _ = arrange(db)
+    staff_update(client, 901, 800, "/take 0", callback=True, thread=40)
+    staff_update(client, 902, 701, "/take 0", callback=True, thread=31)
+    staff_update(client, 903, 800, "Публичный ответ администратора", thread=40)
+    staff_update(client, 904, 800, "/transfer 701 1", callback=True, thread=40)
+    staff_update(client, 905, 800, "Запоздалый ответ", thread=40)
+    assert client.post("/internal/telegram/public/updates", json=update(901, 101, "Следующая просьба")).is_success
+    with store.connect() as db:
+        assert db.execute("SELECT owner,assignment_version FROM cases WHERE id=%s", (case_id,)).fetchone() == {
+            "owner": 701, "assignment_version": 2,
+        }
+        assert db.execute("SELECT author,actor,public FROM messages WHERE author IN ('admin','draft') ORDER BY id").fetchall() == [
+            {"author": "admin", "actor": 800, "public": True}, {"author": "draft", "actor": 800, "public": False},
+        ]
+        assert db.execute("SELECT target FROM outbox WHERE args->>'text'='Следующая просьба'").fetchall() == [{"target":701}]
+
+
+def test_concurrent_admin_take_and_direct_transfer_change_the_owner_once(client):
+    from threading import Barrier
+
+    with store.connect() as db:
+        case_id, _ = arrange(db)
+    start = Barrier(2)
+
+    def act(seq, chat, text, thread):
+        start.wait(timeout=5)
+        staff_update(client, seq, chat, text, callback=True, thread=thread)
+
+    with ThreadPoolExecutor(max_workers=2) as tasks:
+        staff = tasks.submit(act, 991, 700, "/transfer 701 0", 30)
+        admin = tasks.submit(act, 992, 800, "/take 0", 40)
+        staff.result(timeout=10)
+        admin.result(timeout=10)
+    with store.connect() as db:
+        case = db.execute("SELECT owner,assignment_version FROM cases WHERE id=%s", (case_id,)).fetchone()
+        assert case["owner"] in {701, 800} and case["assignment_version"] == 1
+        notices = db.execute("SELECT body FROM messages WHERE case_id=%s AND public", (case_id,)).fetchall()
+        assert len(notices) == 1 and notices[0]["body"].startswith("Разговор продолжает")
 
 
 def test_reply_draft_requires_selection_and_confirmation(client):
@@ -515,6 +645,7 @@ def test_topic_summary_precedes_card_which_is_pinned_once_and_edited_in_place(cl
 def test_take_dialog_version_fences_concurrent_actions(client):
     with store.connect() as db:
         case_id, cfg = arrange(db)
+        db.execute("UPDATE cases SET owner=NULL,mode='waiting' WHERE id=%s", (case_id,))
         version = db.execute("SELECT assignment_version FROM cases").fetchone()["assignment_version"]
         assert command(db, case_id, 701, f"/take {version}", cfg)
         assert command(db, case_id, 702, f"/take {version}", cfg)

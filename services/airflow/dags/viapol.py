@@ -14,5 +14,5 @@ def workflow(job):
     return run()
 
 
-for job in ('catalog','programs','health-check','retention','inactivity','escalations','knowledge-recovery','recover-events','invitation-reminders'):
+for job in ('catalog','programs','health-check','retention','inactivity','escalations','knowledge-recovery','recover-events'):
     globals()['viapol_'+job.replace('-','_')]=workflow(job)

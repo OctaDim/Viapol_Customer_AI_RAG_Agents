@@ -14,11 +14,11 @@ def row(day, seats="5", cached=False):
             "cached":cached, "checked":"2030-01-01T08:00:00+03:00"}
 
 
-def graph_turn(monkeypatch, catalog, profile, text):
+def graph_turn(monkeypatch, catalog, profile, text, *, booking_confirmed=False):
     monkeypatch.setattr(dialogue.catalog, "refresh", lambda db, cfg: catalog)
     return dialogue.build_graph(None).invoke({"text":text,"lang":"ru","cfg":{"itinerary":{
         "recommended_options":3, "allow_same_day":False}},
-                                              "profile":profile,"case_id":1042})
+                                              "profile":profile,"case_id":1042,"booking_confirmed":booking_confirmed})
 
 
 @pytest.fixture
@@ -304,13 +304,12 @@ def test_obsolete_conflict_button_does_not_change_the_selected_departure(monkeyp
     assert "больше недоступно" in result["reply"]
 
 
-def test_moving_a_booking_asks_for_a_date_and_offers_nearest_available(monkeypatch):
+@pytest.mark.parametrize("text", ["Нужно перенести бронирование", "Нужно отменить бронь"])
+def test_existing_booking_change_is_passed_to_staff_without_replacement_search(monkeypatch, text):
     original = row('2031-01-01')
     profile = {'people':4,'route':'Несвиж','start':original['date'],'chosen':original,'manual':True}
-    request = graph_turn(monkeypatch, [], profile, 'Нужно перенести бронирование')
-    assert not request.get('handoff') and 'даты' in request['reply']
-    offered = graph_turn(monkeypatch, [row(START,'2'),row(NEXT)], request['profile'], START)
-    assert [card['date'] for card in offered['cards']] == [NEXT]
-    assert offered['profile']['chosen'] == original
-    picked = graph_turn(monkeypatch, [row(START,'2'),row(NEXT)], offered['profile'], 'pick:' + offered['cards'][0]['key'])
-    assert picked['handoff'] and 'Исходная бронь сохраняется' in picked['reply']
+    request = graph_turn(monkeypatch, [row(NEXT)], profile, text, booking_confirmed=True)
+    assert request['handoff'] and 'сотруднику' in request['reply'] and 'cards' not in request
+    assert request['profile']['chosen'] == original and request['profile']['start'] == original['date']
+    picked = graph_turn(monkeypatch, [row(NEXT)], profile, f"pick:{original['key']}", booking_confirmed=True)
+    assert not picked.get('handoff') and picked['profile']['chosen'] == original

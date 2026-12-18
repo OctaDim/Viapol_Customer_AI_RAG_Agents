@@ -22,7 +22,7 @@ from viapol_mcp.protocol import (
     session,
 )
 
-from . import catalog, programs, store
+from . import catalog, handoff_mcp, programs, store
 
 
 class CatalogQuery(MCPModel):
@@ -140,6 +140,12 @@ def build_app():
         """Refresh the official timetable and resolve exactly the selected program, day and start time."""
         return await asyncio.to_thread(rechecked_departure, DepartureReference(url=url, date=date, start_time=start_time))
 
+    @server.tool()
+    async def handoff_case(case: int, bot: str, sequence: str, ticket: str) -> handoff_mcp.HandoffReceipt:
+        """Commit a handoff already authorized by the API for the current tourist operation."""
+        command = handoff_mcp.HandoffKey.model_validate({"case": case, "bot": bot, "sequence": sequence, "ticket": ticket})
+        return await asyncio.to_thread(handoff_mcp.execute, command)
+
     return protected_app(server, "DOMAIN"), server.settings
 
 
@@ -147,6 +153,7 @@ TOOLS: dict[str, tuple[type[MCPModel], type[MCPModel]]] = {
     "read_catalog": (CatalogQuery, CatalogResult),
     "read_program": (ProgramQuery, ProgramObservation),
     "recheck_departure": (DepartureReference, RecheckResult),
+    "handoff_case": (handoff_mcp.HandoffKey, handoff_mcp.HandoffReceipt),
 }
 
 

@@ -64,6 +64,8 @@ def remove_retired_settings(settings):
     if isinstance(conversation, dict) and "draft_ttl_hours" in conversation and isinstance(handoff, dict):
         filtered["handoff"] = {"staff_draft_ttl_hours": conversation["draft_ttl_hours"], **handoff}
     retired = {
+        "handoff": {"invitation_reminder_minutes"},
+        "team": {"rejection_reasons"},
         "conversation": {"manual_group_sizes", "allow_mode_switch", "draft_ttl_hours", "link_ttl_minutes"},
         "itinerary": {"allow_same_day", "minimum_connection_minutes", "allow_change_of_location"},
         "timeouts": {"exchange_rates_seconds"},

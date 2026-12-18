@@ -119,6 +119,7 @@ def test_unavailable_assistant_can_transfer_original_question(client, monkeypatc
 
     configure_telegram_models()
     monkeypatch.setenv("VIAPOL_MCP_REQUIRED", "1")
+    monkeypatch.setenv("VIAPOL_MCP_DOMAIN_TOKEN", "fixture-domain")
     monkeypatch.setattr(dialogue.privacy, "entity_spans", lambda *args: [])
 
     async def tools(allowed, timeout):
@@ -164,8 +165,10 @@ def test_unavailable_assistant_can_transfer_original_question(client, monkeypatc
     action, = profile["actions"]
     assert action["text"] == label
     assert profile["people"] == 2 and not profile.get("manual")
-    assert send(12, action["action"], callback=True).is_success
-    assert send(13, action["action"], callback=True).is_success
+    with serve(domain_mcp.build_app()[0]) as endpoint:
+        monkeypatch.setenv("VIAPOL_MCP_DOMAIN_URL", endpoint + "/mcp")
+        assert send(12, action["action"], callback=True).is_success
+        assert send(13, action["action"], callback=True).is_success
     with store.connect() as db:
         assert db.execute("SELECT requested FROM transfers WHERE case_id=%s", (case,)).fetchall() == [
             {"requested": question},

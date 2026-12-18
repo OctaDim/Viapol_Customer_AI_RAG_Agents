@@ -6,11 +6,13 @@ from psycopg.types.json import Jsonb
 
 from .delivery import CASE_NOT_EXPIRED, retention_parameters
 from .routing import (
+    STAFF_MENU_ICONS,
     ensure_topic,
     handoff_request_text,
     queue,
+    staff_text,
     tourist_turn_text,
-    visible_message,
+    transfer_summary,
 )
 from .staff_access import administrator_chats
 from .store import config
@@ -32,11 +34,6 @@ def route(case):
 
 
 def status(db, case, viewer):
-    pending = db.execute("""
-        SELECT 1 FROM tasks WHERE case_id=%s AND staff_id=%s AND closed IS NULL LIMIT 1
-    """, (case["id"], viewer)).fetchone()
-    if pending:
-        return "Нужен ваш ответ"
     if case["mode"] == "ai":
         return "Отвечает помощник"
     if case["mode"] == "waiting":
@@ -73,51 +70,38 @@ def case_card(db, case, chat, cfg, *, existing_only=False):
     latest_text = tourist_turn_text(message["body"], case["lang"]) if message else None
     if latest_text:
         lines.append("Последнее сообщение туриста: " + latest_text)
-    waits = db.execute("""
-        SELECT t.staff_id,t.kind,m.author,m.body FROM tasks t LEFT JOIN messages m ON m.id=t.question
-        WHERE t.case_id=%s AND t.closed IS NULL ORDER BY t.opened,t.id
-    """, (case["id"],)).fetchall()
-    if waits:
-        values = [f"{staff_name(db, task['staff_id'])} — {task_label(task['kind'])}" for task in waits]
-        lines.append("Ожидается: " + ", ".join(values))
-        question = next((visible_message(task, case["lang"])["body"] for task in waits if task["body"]), None)
-        if not question and any(task["kind"] == "reply" for task in waits):
-            question = latest_text
-        if not question and case["mode"] == "waiting":
-            handoff = db.execute("SELECT requested FROM transfers WHERE case_id=%s ORDER BY opened DESC,id DESC LIMIT 1",
-                                 (case["id"],)).fetchone()
-            if handoff:
-                question = handoff_request_text(case, case["state"], handoff["requested"])
-        if question:
-            lines.append("Открытый вопрос: " + question)
-    pending = db.execute("""
-        SELECT recipient FROM invitations WHERE case_id=%s AND state='pending' ORDER BY created_at,id
-    """, (case["id"],)).fetchall()
-    if pending:
-        lines.append("Ожидается принятие: " + ", ".join(staff_name(db, row["recipient"]) for row in pending))
+    transfer = db.execute("""
+        SELECT requested,answered,outcome FROM transfers WHERE case_id=%s ORDER BY opened DESC,id DESC LIMIT 1
+    """, (case["id"],)).fetchone()
+    awaiting_reply = case["owner"] is None or db.execute("""
+        SELECT 1 FROM tasks WHERE case_id=%s AND staff_id=%s AND kind='reply' AND closed IS NULL
+    """, (case["id"], case["owner"])).fetchone()
+    if transfer and transfer["answered"] is None and awaiting_reply:
+        question = (latest_text if case["owner"] is not None else None) or handoff_request_text(
+            case, case["state"], transfer["requested"])
+        lines.append("Открытый вопрос: " + question)
+    booked = db.execute("SELECT 1 FROM bookings WHERE case_id=%s AND status!='cancelled'", (case["id"],)).fetchone()
+    if booked:
+        lines.append("Результат · Бронь оформлена")
+    if transfer and transfer["outcome"] == "phone":
+        lines.append("Способ обработки · Переведено в звонок")
     buttons = [[{"text": "Переписка", "callback_data": "/history"},
-                {"text": "Внутренняя заметка", "callback_data": "/note"}],
+                {"text": "Служебное сообщение", "callback_data": "/note"}],
                [{"text": "Перевести резюме", "callback_data": "/translate-summary"}]]
     if latest_text:
         buttons.append([message_translation_button(message["id"], latest_text, case["lang"])])
-    if case["owner"] != chat:
+    admin = chat in administrator_chats(db, cfg)
+    if case["mode"] == "waiting" or (admin and case["mode"] == "human" and case["owner"] != chat):
         buttons.append([{"text": "Взять диалог", "callback_data": f"/take {case['assignment_version']}"}])
-    else:
+    elif case["mode"] == "human" and case["owner"] == chat:
         buttons.extend([
-            [{"text": "Передать другому сотруднику", "callback_data": "/transfer"}],
-            [{"text": "Переведено в звонок", "callback_data": "/phone"},
-             {"text": "Завершить обращение", "callback_data": "/finish"}],
+            [{"text": "Передать сотруднику", "callback_data": "/transfer"}],
+            [{"text": "Переведено в звонок", "callback_data": f"/phone {case['assignment_version']}"}],
             [{"text": "Вернуть помощнику", "callback_data": "/ai"},
              {"text": "Перевести ответ", "callback_data": "/translate-reply"}],
         ])
-        booking = db.execute("SELECT status FROM bookings WHERE case_id=%s", (case["id"],)).fetchone()
-        if booking and booking["status"] != "cancelled":
-            buttons.append([{"text": "Перенос оформлен", "callback_data": "/move"},
-                            {"text": "Бронь отменена", "callback_data": "/cancel-menu"}])
-    if chat in administrator_chats(db, cfg):
-        buttons.append([{"text": "Добавить сообщение туристу", "callback_data": "/add"}])
-        if case["owner"] == chat:
-            buttons.append([{"text": "Передать сотрудникам для бронирования", "callback_data": "/return_staff"}])
+        if selected and not booked:
+            buttons.append([{"text": "Бронь оформлена", "callback_data": "/book"}])
     payload = {"text": "\n\n".join(lines)[:cfg["transport"]["message_characters"]],
                "reply_markup": {"inline_keyboard": buttons}}
     if topic["card_payload"] == payload:
@@ -170,10 +154,22 @@ def refresh_cards(db, case_id, chats, cfg):
             case_card(db, case, chat, cfg, existing_only=True)
 
 
-def task_label(kind):
-    return "Ответить коллеге" if kind.startswith("colleague:") else (
-        "Принять передачу" if kind == "accept" else "Ответить туристу"
-    )
+def recover_topic(db, command):
+    case = db.execute("SELECT * FROM cases WHERE id=%s", (command["case_id"],)).fetchone()
+    latest = db.execute("SELECT requested,due_at FROM transfers WHERE case_id=%s ORDER BY opened DESC,id DESC LIMIT 1",
+                        (case['id'],)).fetchone()
+    chat = command["target"]
+    queue(db, "staff", chat, "createForumTopic", {"name": f"№{case['id']} · {route(case)}"[:128]}, case["id"])
+    # The replacement starts with the summary even when older jobs are waiting for retry.
+    request = latest["requested"] if latest else "Продолжить диалог"
+    text = transfer_summary(db, case, request, latest["due_at"] if latest else None, config(db))
+    if command["transfer"]:
+        ident = command["id"]
+        db.execute("UPDATE outbox SET args=jsonb_set(args,'{text}',to_jsonb(%s::text)) WHERE id=%s", (text, ident))
+    else:
+        ident = staff_text(db, chat, case["id"], text, [[{"text": "Переписка", "callback_data": "/history"}]],
+                           translatable_summary=True)
+    db.execute("UPDATE outbox SET args=args || '{\"topic_recovery\":true}' WHERE id=%s", (ident,))
 
 
 def case_button(db, case, chat, label, cfg):
@@ -186,52 +182,50 @@ def case_button(db, case, chat, label, cfg):
     return {"text": label[:64], "callback_data": f"/open {case['id']}"}
 
 
-def list_cases(db, chat, name, arg, cfg):
+def filters(db, chat, cfg):
+    middle = ("В работе", "/working") if chat in administrator_chats(db, cfg) else ("Мои", "/mine")
+    return (("Ожидающие", "/waiting"), middle, ("Горячие", "/hot"))
+
+
+def list_cases(db, chat, name, arg, cfg, *, thread=None):
+    allowed = {command: label for label, command in filters(db, chat, cfg)}
+    if name not in allowed:
+        private_message(db, chat, "Этот фильтр недоступен. Выберите фильтр для вашей роли.",
+                        [[{"text": label, "callback_data": command} for command, label in allowed.items()]], thread=thread)
+        return
     limit = max(1, cfg["handoff"]["staff_history_page_size"])
-    offset = int(arg) if arg.isdecimal() and len(arg) < 10 else 0
+    offset = int(arg) if arg.isascii() and arg.isdecimal() and len(arg) < 8 else 0
+    admin = "/working" in allowed
+    predicates = {
+        "/waiting": "c.mode='waiting' AND c.owner IS NULL AND t.id IS NOT NULL",
+        "/working": "c.mode='human' AND c.owner IS NOT NULL",
+        "/mine": "c.mode='human' AND c.owner=%s",
+        "/hot": "c.mode IN ('waiting','human') AND t.answered IS NULL AND t.due_at<=now()"
+                " AND (c.owner IS NULL OR EXISTS (SELECT FROM tasks WHERE case_id=c.id AND staff_id=c.owner"
+                " AND kind='reply' AND closed IS NULL))"
+                + ("" if admin else " AND (c.owner=%s OR (c.owner IS NULL AND c.mode='waiting'))"),
+    }
+    params = (chat,) if name == "/mine" or (name == "/hot" and not admin) else ()
+    records = db.execute(f"""
+        SELECT c.* FROM cases c LEFT JOIN LATERAL (
+            SELECT id,answered,due_at FROM transfers WHERE case_id=c.id ORDER BY opened DESC,id DESC LIMIT 1
+        ) t ON true
+        WHERE ({CASE_NOT_EXPIRED}) AND ({predicates[name]})
+        ORDER BY t.due_at NULLS LAST,c.last_tourist DESC,c.id DESC LIMIT %s OFFSET %s
+    """, (*retention_parameters(cfg), *params, limit + 1, offset)).fetchall()
+    lines = [allowed[name]]
     buttons = []
-    lines = []
-    if name == "/all":
-        records = db.execute(f"""
-            SELECT c.* FROM cases c WHERE ({CASE_NOT_EXPIRED}) ORDER BY last_tourist DESC,id DESC LIMIT %s OFFSET %s
-        """, (*retention_parameters(cfg), limit + 1, offset)).fetchall()
-        heading = "Все диалоги"
-        for case in records[:limit]:
-            label = f"№{case['id']} · {route(case)}"
-            lines.append(f"{label} · {staff_name(db, case['owner'])} · {status(db, case, chat)}")
-            buttons.append([case_button(db, case, chat, label, cfg)])
-    else:
-        urgent = name == "/urgent"
-        records = db.execute(f"""
-            SELECT t.id AS task_id,t.kind,t.urgent,m.actor AS waiting_actor,c.*
-            FROM tasks t JOIN cases c ON c.id=t.case_id
-            LEFT JOIN messages m ON m.id=t.question
-            WHERE t.staff_id=%s AND t.closed IS NULL AND (%s=false OR t.urgent) AND ({CASE_NOT_EXPIRED})
-            ORDER BY t.opened,t.id LIMIT %s OFFSET %s
-        """, (chat, urgent, *retention_parameters(cfg), limit + 1, offset)).fetchall()
-        heading = "Нужен мой ответ · только срочные" if urgent else "Нужен мой ответ"
-        for case in records[:limit]:
-            label = f"№{case['id']} · {route(case)}"
-            task = task_label(case["kind"])
-            waiting = case["waiting_actor"]
-            if waiting is not None:
-                task += f" · ждёт {staff_name(db, waiting)}"
-            elif case["kind"] == "accept":
-                task += f" · ждёт {staff_name(db, case['owner'])}"
-            else:
-                task += " · ждёт турист"
-            lines.append(f"{label} · " + ("Срочно · " if case["urgent"] else "") + task)
-            buttons.append([case_button(db, case, chat, label, cfg)])
-        buttons.append([{"text": "Все задачи" if urgent else "Только срочные",
-                         "callback_data": "/queue" if urgent else "/urgent"}])
+    for case in records[:limit]:
+        label = f"№{case['id']} · {route(case)}"
+        lines.append(f"{label} · {status(db, case, chat)}")
+        buttons.append([case_button(db, case, chat, label, cfg)])
     if offset:
         buttons.append([{"text": "Предыдущие", "callback_data": f"{name} {max(0, offset - limit)}"}])
     if len(records) > limit:
         buttons.append([{"text": "Следующие", "callback_data": f"{name} {offset + limit}"}])
-    buttons.append([{"text": "Нужен мой ответ", "callback_data": "/queue"},
-                    {"text": "Все диалоги", "callback_data": "/all"}])
-    private_message(db, chat, ("\n".join([heading, *lines]) if lines else heading + "\nПока пусто.")
-                    [:cfg["transport"]["message_characters"]], buttons)
+    buttons.append([{"text": label, "callback_data": command} for command, label in allowed.items()])
+    text = "\n".join(lines) if records else lines[0] + "\nПока пусто."
+    private_message(db, chat, text[:cfg["transport"]["message_characters"]], buttons, thread=thread)
 
 
 def save_draft(db, chat, text, cfg):
@@ -244,7 +238,7 @@ def save_draft(db, chat, text, cfg):
     """, (chat, chat, *retention_parameters(cfg), cfg["handoff"]["staff_history_page_size"])).fetchall()
     buttons = [[{"text": f"№{case['id']} · {route(case)}"[:64],
                  "callback_data": f"/draft {ident} {case['id']}"}] for case in cases]
-    buttons.append([{"text": "Все диалоги", "callback_data": "/all"}])
+    buttons.append([{"text": label, "callback_data": command} for label, command in filters(db, chat, cfg)])
     private_message(db, chat, "Черновик сохранён. Выберите тему, затем подтвердите отправку.", buttons)
 
 
@@ -313,15 +307,30 @@ def draft_action(db, chat, name, arg, cfg, *, thread=None):
 
 
 def navigate(db, chat, text, thread, cfg):
+    for label, command in filters(db, chat, cfg):
+        if text in (label, f"{STAFF_MENU_ICONS[label]} {label}"):
+            text = command
+            break
     name, _, arg = text.partition(" ")
-    if name in ("/queue", "/urgent", "/all"):
-        list_cases(db, chat, name, arg, cfg)
+    if name in ("/waiting", "/mine", "/working", "/hot", "/queue", "/urgent", "/all"):
+        list_cases(db, chat, name, arg, cfg, thread=thread)
     elif name == "/open":
-        if arg.isdecimal() and len(arg) < 19:
-            case = db.execute(f"SELECT c.* FROM cases c WHERE c.id=%s AND ({CASE_NOT_EXPIRED})",
-                              (int(arg), *retention_parameters(cfg))).fetchone()
-            if case:
-                case_card(db, case, chat, cfg)
+        case = None
+        if arg.isascii() and arg.isdecimal() and len(arg) < 19:
+            case = db.execute(f"""
+                SELECT c.* FROM cases c WHERE c.id=%s AND ({CASE_NOT_EXPIRED}) AND (
+                    c.owner=%s OR c.mode='waiting'
+                    OR (%s AND c.mode='human')
+                    OR EXISTS (SELECT FROM topics t WHERE t.case_id=c.id AND t.staff_id=%s))
+                FOR UPDATE OF c
+            """, (int(arg), *retention_parameters(cfg), chat, chat in administrator_chats(db, cfg), chat)).fetchone()
+        if not case:
+            private_message(db, chat, "Обращение недоступно.", thread=thread)
+            return True
+        case_card(db, case, chat, cfg)
+        label = f"№{case['id']} · {route(case)}"
+        link = case_button(db, case, chat, label, cfg)
+        private_message(db, chat, f"Тема обращения {label}.", [[link]] if "url" in link else None, thread=thread)
     elif name in ("/draft", "/send-draft", "/edit-draft"):
         draft_action(db, chat, name, arg, cfg, thread=thread)
     elif thread is None and not text.startswith("/"):

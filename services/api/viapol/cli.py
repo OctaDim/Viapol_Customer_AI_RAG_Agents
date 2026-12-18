@@ -102,7 +102,7 @@ def check():
 def check_airflow():
     expected = {"viapol_" + name for name in (
         "catalog", "programs", "health_check", "retention", "inactivity", "escalations",
-        "knowledge_recovery", "recover_events", "invitation_reminders",
+        "knowledge_recovery", "recover_events",
         "backup_application", "backup_metadata",
     )}
     try:

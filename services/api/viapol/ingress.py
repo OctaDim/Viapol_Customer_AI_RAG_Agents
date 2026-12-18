@@ -12,6 +12,7 @@ from . import (
     catalog_progress,
     dialogue,
     failure_cycles,
+    handoff_mcp,
     knowledge,
     reply_stream,
     routing,
@@ -352,6 +353,7 @@ def calculate(case, cfg, item, *, published_profile=None, on_interpretation=None
         text = "/manual"
     with store.connect() as io:
         io.autocommit=True
+        booked = io.execute("SELECT 1 FROM bookings WHERE case_id=%s AND status!='cancelled'", (case["id"],)).fetchone()
         def progress(phase):
             catalog_progress.report(io, case, item, phase)
         on_reply = None
@@ -363,7 +365,7 @@ def calculate(case, cfg, item, *, published_profile=None, on_interpretation=None
                 "text":text, "posted_at":posted_at, "lang":case["lang"], "profile":profile,"cfg":cfg,
                 "case_id":case["id"], "case_mode":case["mode"], "message_id":message_id,
                 "program_context":item["event"].get("program_context"),
-                "telegram":item["bot"] == "public", "model_messages":model_messages,
+                "telegram":item["bot"] == "public", "model_messages":model_messages, "booking_confirmed":bool(booked),
                 "provisional_search":published_profile is not None, "published_profile":published_profile,
                 "provisional_reply":on_reply is not None,
             })
@@ -411,7 +413,7 @@ def execute(item):
         if case["mode"]=="human":
             forward_deferred(db, case, deferred)
             for text, _, message_id in turn_parts(item):
-                if not text.startswith(("staff-question:", "keep:", "/fare ")):
+                if not text.startswith(("staff-question:", "keep:", "/fare ", "pick:", "/move", "/cancel", "/number")):
                     routing.forward_to_owner(db,case,text,message_id=message_id)
             complete(db,item)
             return True
@@ -436,6 +438,7 @@ def execute(item):
                        on_interpretation=on_interpretation, origin=case)
         fragment, delayed = knowledge.read_initial(cfg, pending)
     after_publish = None
+    handoff_key = None
     with store.connect() as db:
         current = db.execute("SELECT * FROM cases WHERE id=%s FOR UPDATE", (case_id,)).fetchone()
         saved = held(db,item) if current else None
@@ -444,7 +447,7 @@ def execute(item):
         if current["mode"]=="human":
             forward_deferred(db, current, deferred)
             for text, _, message_id in turn_parts(item):
-                if not text.startswith(("staff-question:", "keep:", "/fare ")):
+                if not text.startswith(("staff-question:", "keep:", "/fare ", "pick:", "/move", "/cancel", "/number")):
                     routing.forward_to_owner(db,current,text,message_id=message_id)
         elif (current["assignment_version"],current["selection_version"],current["mode"],current["state"]) != (
               case["assignment_version"],case["selection_version"],case["mode"],case["state"]):
@@ -476,9 +479,8 @@ def execute(item):
             if model_turn and defer_search(db, current, item, turn):
                 complete(db,item)
                 return True
-            if (item["bot"] == "public" and not saved["event"].get("preference_acknowledged")
-                    and preferences_changed(current["state"], turn["profile"])):
-                increase_selection_version(db, current)
+            bump_selection = (item["bot"] == "public" and not saved["event"].get("preference_acknowledged")
+                              and preferences_changed(current["state"], turn["profile"]))
             if pending and not knowledge.current_source(store.config(db), pending[0]):
                 fragment, delayed, pending = None, False, None
             if turn.get("answer_basis", {}).get("staff_confirmation"):
@@ -492,11 +494,20 @@ def execute(item):
                     turn['handoff'] = False
                 elif excerpt and excerpt not in turn["reply"]:
                     turn["reply"] += "\n" + excerpt
-            answer = routing.publish_turn(db, current, item["work_text"], cfg, turn,
-                                          message_id=item["event"].get("public_input_id"))
-            after_publish = knowledge.persist(db,current,cfg,pending,fragment,delayed,answer,
-                                              item["event"].get("public_input_id"))
-        complete(db,item)
+            revisions_for_staff = current["mode"] == "waiting" and routing.waiting_terms_changed(current["state"], turn["profile"])
+            if source_mcp.enabled() and (turn.get("handoff") or revisions_for_staff):
+                handoff_key = handoff_mcp.stage(db, current, item, turn, bump_selection, pending, fragment, delayed)
+            else:
+                if bump_selection:
+                    increase_selection_version(db, current)
+                answer = routing.publish_turn(db, current, item["work_text"], cfg, turn,
+                                              message_id=item["event"].get("public_input_id"))
+                after_publish = knowledge.persist(db,current,cfg,pending,fragment,delayed,answer,
+                                                  item["event"].get("public_input_id"))
+        if handoff_key is None:
+            complete(db,item)
+    if handoff_key is not None:
+        return handoff_mcp.invoke(cfg, item, handoff_key, pending, delayed)
     if after_publish:
         after_publish()
     return True
