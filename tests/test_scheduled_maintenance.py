@@ -243,9 +243,12 @@ def test_delivery_attention_waits_for_failure_and_does_not_warn_about_late_repli
 
 
 def test_scheduled_control_probe_uses_mcp_and_resets_on_missing_document(client, monkeypatch):
+    from services.mcp_sources.server import build_app
+
     monkeypatch.setenv("VIAPOL_AIRFLOW_SERVICE_TOKEN", "test-airflow")
     monkeypatch.setenv("VIAPOL_MCP_REQUIRED", "1")
     monkeypatch.setenv("VIAPOL_MCP_DOMAIN_TOKEN", "test-domain")
+    monkeypatch.setenv("VIAPOL_MCP_SOURCE_TOKEN", "test-source")
     document = "control"
     requests = []
 
@@ -266,8 +269,9 @@ def test_scheduled_control_probe_uses_mcp_and_resets_on_missing_document(client,
             cfg["knowledge_base"]["contract"].update(results="results", document_id="document_id")
             db.execute("UPDATE settings SET value=%s", (Jsonb(cfg),))
             db.execute("INSERT INTO kb_incidents DEFAULT VALUES")
-        with serve(domain_mcp.build_app()[0]) as domain:
+        with serve(domain_mcp.build_app()[0]) as domain, serve(build_app()[0]) as reader:
             monkeypatch.setenv("VIAPOL_MCP_DOMAIN_URL", domain + "/mcp")
+            monkeypatch.setenv("VIAPOL_MCP_SOURCE_URL", reader + "/mcp")
             assert run("probe-first") == run("probe-first") == "checking"
             document = "different"
             assert run("probe-missing") == "checking"

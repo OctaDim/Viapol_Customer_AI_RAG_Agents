@@ -6,7 +6,10 @@ from urllib.parse import urlsplit
 
 import httpx
 import uvicorn
+from mcp.server.fastmcp import Context
 from mcp.server.fastmcp.exceptions import ToolError
+from viapol_mcp.comparison import ComparisonPage, read_page
+from viapol_mcp.knowledge import Fields, Lookup, SearchResult, SourceLookup, search
 from viapol_mcp.models import ProgramResult, ReadTimeout, ScheduleResult
 from viapol_mcp.protocol import LOOPBACK, create_server, protected_app
 from viapol_mcp.site import program_url
@@ -30,7 +33,7 @@ def allowed_page(url: str, local_origin: str, *, program: bool) -> str:
 
 
 def build_app():
-    server = create_server("Viapol official sources", "SOURCE", 8111)
+    server = create_server("Viapol sources", "SOURCE", 8111, progress=True)
     local_origin = os.environ.get("VIAPOL_MCP_CATALOG_LOOPBACK_ORIGIN", "")
     if local_origin:
         parts = urlsplit(local_origin)
@@ -55,6 +58,27 @@ def build_app():
             return await asyncio.to_thread(read_program_page, target, timeout_seconds)
         except (httpx.HTTPError, ValueError):
             raise ToolError("Official program is unavailable") from None
+
+    @server.tool()
+    async def read_comparison(url: str, timeout_seconds: ReadTimeout, redirects: int, limit: int) -> ComparisonPage:
+        """Read a bounded public tour page."""
+        page = await asyncio.to_thread(read_page, url, timeout_seconds, redirects, limit)
+        if page is None:
+            raise ToolError("Public comparison page unavailable")
+        return page
+
+    @server.tool()
+    async def search_knowledge(url: str, fields: Fields, query: Lookup, timeout_seconds: ReadTimeout,
+                               ctx: Context) -> SearchResult:
+        """Read supplemental fragments from the configured knowledge endpoint."""
+        async def notify(start):
+            await ctx.report_progress(1, 2, start.model_dump_json())
+
+        try:
+            command = SourceLookup(url=url, fields=fields, query=query, timeout_seconds=timeout_seconds)
+            return await search(command, notify=notify)
+        except ValueError:
+            raise ToolError("Knowledge source configuration unavailable") from None
 
     return protected_app(server, "SOURCE"), server.settings
 

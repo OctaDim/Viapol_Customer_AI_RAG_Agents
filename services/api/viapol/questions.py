@@ -1,19 +1,21 @@
 """Resolve follow-up questions against the published card or confirmed program."""
 import re
 from concurrent.futures import ThreadPoolExecutor
+from datetime import date
 from urllib.parse import urlsplit
 
-from . import competitors, pricing, programs, source_mcp
+from . import company_facts, competitors, pricing, programs, source_mcp
 
 CONDITIONS = {
-    "pickup": re.compile(r"трансфер|забер\w*|посадк\w*|pickup|pick (?:me|us|you) up|hotel transfer", re.I),
-    "meeting": re.compile(r"место сбора|время сбора|meeting point|meeting time", re.I),
+    "pickup": re.compile(r"трансфер|забер\w*|посадк\w*|pickup|pick (?:me|us|you) up|hotel transfer", re.IGNORECASE),
+    "meeting": re.compile(r"место сбора|время сбора|meeting point|meeting time", re.IGNORECASE),
 }
-MEAL = re.compile(r'\b(?:обед\w*|питани\w*|lunch|meal)\b', re.I)
-ORDINAL = re.compile(r'\b(?:во? втором|в третьем|в первом|first|second|third|option\s+[123])\b', re.I)
+MEAL = re.compile(r'\b(?:обед\w*|питани\w*|lunch|meal)\b', re.IGNORECASE)
+ORDINAL = re.compile(r'\b(?:во? втором|в третьем|в первом|first|second|third|option\s+[123])\b', re.IGNORECASE)
 URL = re.compile(r'https?://[^\s<>"\]\)]+')
-AFFIRMATIVE = re.compile(r'^(?:да|верно|именно|yes|correct|that one)[.! ]*$', re.I)
-NEGATIVE = re.compile(r'^(?:нет|no|другой|another)[.! ]*$', re.I)
+SIMILAR = re.compile(r"\b(?:похож\w*|аналог\w*|similar|equivalent)\b", re.IGNORECASE)
+AFFIRMATIVE = re.compile(r'^(?:да|верно|именно|yes|correct|that one)[.! ]*$', re.IGNORECASE)
+NEGATIVE = re.compile(r'^(?:нет|no|другой|another)[.! ]*$', re.IGNORECASE)
 
 
 def translated(turn, ru, en):
@@ -23,14 +25,14 @@ def translated(turn, ru, en):
 def classify(text, profile):
     if text.startswith("inspect:"):
         return "program"
-    if URL.search(text):
+    if URL.search(text) or SIMILAR.search(text):
         return "program"
-    if profile.get("program_question") and (AFFIRMATIVE.fullmatch(text) or NEGATIVE.fullmatch(text)
-        or MEAL.search(text) or not any(char.isdigit() for char in text)):
+    if (profile.get("program_question") or profile.get("comparison_question")) and (AFFIRMATIVE.fullmatch(text) or NEGATIVE.fullmatch(text)
+        or MEAL.search(text) or re.fullmatch(r"\d{4}-\d{2}-\d{2}", text) or not any(char.isdigit() for char in text)):
         return "program"
     if MEAL.search(text) or condition_kind(text):
         return "program"
-    if re.search(r'почему виаполь|о компании|about viapol|why viapol', text, re.I):
+    if re.search(r'почему виаполь|о компании|about viapol|why viapol', text, re.IGNORECASE):
         return "company"
     return None
 
@@ -42,50 +44,135 @@ def record_list(profile, options):
     profile["options"] = options
 
 
-def compare(db, turn):
-    options = turn["profile"]["options"]
-    urls = list(dict.fromkeys(card["url"] for card in options if programs.program_url(card.get("url"))))
+def published_details(db, turn, options, *, scheduled_cards=False):
+    urls = list(dict.fromkeys(url for card in options if (url := programs.program_url(card.get("url")))))
 
     def read(url):
+        if scheduled_cards and not source_mcp.enabled():
+            saved = programs.observation(db, url, turn["cfg"], allow_fetch=False)
+            return saved["data"] if saved else None
         return programs.read(db, url, turn["cfg"])
 
     if source_mcp.enabled() and urls:
-        with ThreadPoolExecutor(max_workers=len(urls)) as pool:
-            evidence = dict(zip(urls, pool.map(read, urls), strict=True))
-    else:
-        evidence = {url: read(url) for url in urls}
+        with ThreadPoolExecutor(max_workers=min(len(urls), turn["cfg"]["programs"]["parallel_requests"])) as pool:
+            return dict(zip(urls, pool.map(read, urls), strict=True))
+    return {url: read(url) for url in urls}
+
+
+def comparison_lines(turn, card, details):
+    unknown = translated(turn, "не указано", "not stated")
+    duration = card.get("duration_days")
+    services = details.get("included") or []
+    description = details.get("description") or []
+    heading = card_name(card, turn["lang"])
+    route = card.get("route") or unknown
+    meal = official_meal(details)
+    lines = [
+        heading, translated(turn, "Маршрут: ", "Route: ") + route,
+        translated(turn, "Длительность: ", "Duration: ") + (str(duration) + translated(turn, " дн.", " days") if duration else unknown),
+        translated(turn, "Цена: ", "Price: ") + (pricing.visible_price(card, turn["lang"]) if card.get("price") else unknown),
+        translated(turn, "Включено: ", "Included: ") + (" · ".join(services)[:360] or unknown),
+    ]
+    if meal == "extra":
+        lines.append(translated(turn, "Обед оплачивается отдельно.", "Lunch is paid separately."))
+    if description:
+        lines.append(description[0][:220])
+    if details.get("cached") and details.get("checked_at"):
+        lines.append(translated(turn, "Последняя проверка программы: ", "Program last checked: ") + details["checked_at"])
+    return "\n".join(lines)
+
+
+def comparison_reference(turn, offer):
+    unknown = translated(turn, "не указано", "not stated")
+    duration = offer.get("duration_days")
+    meal = {"extra": translated(turn, "оплачивается отдельно", "paid separately"),
+            "included": translated(turn, "включён", "included")}.get(offer.get("meal"), unknown)
+    price = offer.get("reference")
+    basis = (translated(turn, " за группу", " per group") if price and price["basis"] == "group"
+             else translated(turn, " с человека", " per person"))
+    price_text = f"{price['amount']} {price['currency']}" + basis if price else unknown
+    return "\n".join([
+        offer.get("title") or translated(turn, "Предложение по ссылке", "Linked offer"), offer["source"],
+        translated(turn, "Маршрут: ", "Route: ") + (", ".join(offer_routes(offer)) or unknown),
+        translated(turn, "Длительность: ", "Duration: ") + (str(duration) + translated(turn, " дн.", " days") if duration else unknown),
+        translated(turn, "Включённые услуги: ", "Included services: ") + (offer.get("included") or unknown),
+        translated(turn, "Обед: ", "Lunch: ") + meal,
+        translated(turn, "Цена: ", "Price: ") + price_text,
+    ])
+
+
+def compare(db, turn, offer=None):
+    options = turn["profile"].get("options") or []
+    selected = turn["profile"].get("chosen")
+    named = [card for card in options if card["title"].casefold() in turn["text"].casefold()
+             or card.get("date") and card["date"] in turn["text"]]
+    cards = ([selected] if selected else options[:1]) if offer else (named if len(named) > 1 else options)[:2]
+    evidence = published_details(db, turn, cards)
     parts = [translated(turn, "Сравнение опубликованных программ", "Comparison of published programs")]
-    for card in options:
-        details = evidence.get(card.get("url")) or {}
-        description = next(iter(details.get("description", [])), "")
-        included = next(iter(details.get("included", [])), "")
-        facts = "\n".join(item[:250] for item in (description, included) if item)
-        heading = f"{card_name(card)} · {pricing.visible_price(card, turn['lang'])}"
-        if card.get("duration_days"):
-            heading += f" · {card['duration_days']} " + translated(turn, "дн.", "days")
-        parts.append(heading + "\n" + (facts or translated(turn, "Условия программы уточняются.",
-                                                                       "Program conditions are yet to be verified.")))
-    return {"cards": options, "reply": "\n\n".join(parts)}
+    rows = [evidence.get(programs.program_url(card.get("url"))) or {} for card in cards]
+    parts.extend(comparison_lines(turn, card, details) for card, details in zip(cards, rows, strict=True))
+    if offer:
+        parts.append(comparison_reference(turn, offer))
+        if rows and official_meal(rows[0]) == "included" and offer.get("meal") == "extra":
+            parts.append(translated(turn, "У Виаполя обед входит в опубликованную стоимость.",
+                                    "Viapol’s published fare includes lunch."))
+    return {"reply": "\n\n".join(parts), "fact_candidates": company_facts.read(turn)}
 
 
-def card_name(card):
-    return (card["title"] + " · " + card.get("date", "")).strip(" ·")
+DAYS_RU = ("понедельник", "вторник", "среда", "четверг", "пятница", "суббота", "воскресенье")
+DAYS_EN = ("Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday")
+
+
+def card_name(card, lang=None):
+    day = card.get("date", "")
+    if day and lang:
+        days = DAYS_EN if lang == "en" else DAYS_RU
+        day += " · " + days[date.fromisoformat(day).weekday()]
+    return (card["title"] + " · " + day).strip(" ·")
+
+
+def offer_routes(offer):
+    from .dialogue import ROUTES
+    return list(dict.fromkeys(route for token, route in ROUTES.items()
+                              if re.search(r"\b" + token + r"\b", offer["text"], re.IGNORECASE)))
+
+
+def official_meal(program):
+    text = ". ".join(program.get("included", []) + program.get("description", []))
+    match = competitors.meal_condition(text)
+    return match or ("included" if programs.meal_included(program) else None)
 
 
 def question(db, turn):
     profile = dict(turn["profile"])
     pending = profile.get("program_question", {})
     text = turn["text"]
-    match = URL.search(text)
-    if match:
-        return follow_link(db, turn, profile, match.group().rstrip(".,;"))
+    links = list(dict.fromkeys(url.rstrip(".,;") for url in URL.findall(text)))
+    if len(links) == 2 and re.search(r"сравн|compare|разниц|difference", text, re.IGNORECASE):
+        return compare_links(db, turn, profile, links)
+    if links:
+        return follow_link(db, turn, profile, links[0])
+    if comparison := profile.pop("comparison_question", None):
+        match = re.search(r"замк|дворц|castle|palace|\b(?:оба|both)\b", text, re.IGNORECASE)
+        routes = offer_routes({"text": text})
+        if routes or (match and comparison.get("routes")):
+            profile.setdefault("route", (routes or comparison["routes"])[0])
+        if re.search(r"один день|одноднев|one day|single day", text, re.IGNORECASE):
+            profile["duration_days"] = 1
+        if profile.get("route") or profile.get("interests"):
+            return {"profile": profile, "continue_search": True}
+        return {"profile": profile, "reply": translated(
+            turn, "Не нахожу такой тур. Подберу поездку Виаполя по вашим пожеланиям. Какой маршрут вам интересен?",
+            "I could not find that tour. I can suggest a Viapol trip. Which route would you like?")}
+    if direct := turn.get("program_card"):
+        return answer(db, turn, profile, direct, text)
     if pending:
         selected = selected_card(text, pending.get("cards", []))
         if selected:
             profile.pop("program_question", None)
             return answer(db, turn, profile, selected, pending["text"])
         if NEGATIVE.fullmatch(text):
-            profile.pop("program_question", None)
+            profile["program_question"] = {"unknown": True, "cards": [], "text": pending["text"]}
             return {"profile": profile, "reply": translated(
                 turn, "Как называется нужная программа или какие места хотите посетить?",
                 "What is the name of the program, or which places would you like to visit?")}
@@ -93,17 +180,30 @@ def question(db, turn):
             rows = stored_cards(db, None)
             wanted = text.casefold().strip()
             matches = [card for card in rows if wanted and wanted in (card["title"] + " " + card["route"]).casefold()]
-            if len(matches) == 1:
+            if matches:
                 return confirm(turn, profile, matches, pending["text"])
             profile.pop("program_question", None)
             return handoff(turn, profile, pending["text"] + "\n" + text)
         return confirm(turn, profile, pending["cards"], pending["text"])
+    if SIMILAR.search(text):
+        routes = offer_routes({"text": text})
+        if len(routes) > 1 and not profile.get("duration_days") and not profile.get("interests"):
+            profile["comparison_question"] = {"routes": routes}
+            return {"profile": profile, "reply": translated(
+                turn, "Что важнее: посетить все названные места или уложиться в один день?",
+                "Is visiting all the named places or fitting the trip into one day more important?")}
+        if profile.get("route") or profile.get("interests"):
+            return {"profile": profile, "continue_search": True}
+        profile["comparison_question"] = {"routes": routes}
+        return {"profile": profile, "reply": translated(
+            turn, "Как назывался тур или какие места и длительность вам понравились?",
+            "What was the tour called, or which places and duration appealed to you?")}
     options = profile.get("options", [])
     ordinal = ORDINAL.search(text)
     if ordinal:
         index = ordinal_index(ordinal.group())
-        latest = options[index:index+1]
-        previous = profile.get("previous_options", [])[index:index+1]
+        latest = shown_cards(db, turn, options)[index:index+1]
+        previous = shown_cards(db, turn, profile.get("previous_options", []))[index:index+1]
         candidates = distinct_cards([*latest, *previous])
         if len(candidates) == 1 and latest:
             return answer(db, turn, profile, candidates[0], text)
@@ -138,11 +238,22 @@ def selected_card(text, cards):
         return next((card for card in cards if choice_key(card) == key), None)
     if len(cards) == 1 and AFFIRMATIVE.fullmatch(text):
         return cards[0]
-    lower = text.casefold().strip()
+    lower = re.sub(r"^(?:про|about|поездку в)\s+", "", text.casefold().strip()).strip(" .!?")
     matches = [card for card in cards if lower and
                (lower in card["title"].casefold() or card["title"].casefold() in lower
-                or card.get("date") == lower)]
+                or card.get("route", "").casefold() == lower or card.get("date") == lower)]
     return matches[0] if len(matches) == 1 else None
+
+
+def shown_cards(db, turn, cards):
+    if not turn.get("telegram") or not turn.get("case_id"):
+        return cards
+    return [card for card in cards if "_telegram_version" not in card or db.execute("""
+        SELECT 1 FROM outbox WHERE bot='public' AND case_id=%s AND selection_version=%s
+            AND args->'published_card'->>'key'=%s
+            AND (status='sent' OR failure_outcome='unknown' OR send_started)
+        LIMIT 1
+    """, (turn["case_id"], card["_telegram_version"], card["key"])).fetchone()]
 
 
 def ordinal_index(word):
@@ -166,8 +277,8 @@ def distinct_cards(cards):
 def confirm(turn, profile, candidates, original):
     profile["program_question"] = {"cards": candidates, "text": original}
     question = translated(turn, "Вы имеете в виду ", "Did you mean ")
-    names = translated(turn, " или ", " or ").join(card_name(card) for card in candidates)
-    buttons = [{"text": card_name(card), "action": "inspect:" + choice_key(card)} for card in candidates]
+    names = translated(turn, " или ", " or ").join(card_name(card, turn["lang"]) for card in candidates)
+    buttons = [{"text": card_name(card, turn["lang"])[:64], "action": "inspect:" + choice_key(card)} for card in candidates]
     return {"reply": question + names + "?", "profile": profile, "actions": buttons}
 
 
@@ -188,33 +299,73 @@ def stored_cards(db, url, exact=False):
     return [row["card"] | {"date": ""} for row in rows]
 
 
+def compare_links(db, turn, profile, links):
+    if not any(programs.program_url(url) for url in links):
+        return follow_link(db, turn, profile, links[0])
+    cards = []
+    offer = None
+    for url in links:
+        canonical = programs.program_url(url)
+        if not canonical:
+            offer = competitors.read(url, turn["cfg"])
+            if not offer:
+                return follow_link(db, turn, profile, url)
+            continue
+        known = [profile.get("chosen") or {}, *profile.get("options", [])]
+        identified = next((card for card in known if card.get("url") == url and card.get("date")), None)
+        if not identified:
+            observations = stored_cards(db, url, exact=True) if urlsplit(url).query else []
+            if observations:
+                identified = observations[0]
+            else:
+                observations = stored_cards(db, canonical)
+                if observations:
+                    identified = {k: v for k, v in observations[0].items() if k not in {"price", "price_basis"}}
+        if identified is None:
+            data = programs.read(db, canonical, turn["cfg"])
+            if not data:
+                return follow_link(db, turn, profile, url)
+            identified = {"url": canonical, "title": data["title"]}
+        cards.append(identified)
+    if cards:
+        return compare(db, turn | {"profile": {"options": cards}}, offer)
+    return follow_link(db, turn, profile, links[0])
+
+
 def follow_link(db, turn, profile, raw):
     canonical = programs.program_url(raw)
+    original = profile.get("program_question", {}).get("text") or turn["text"]
     if not canonical:
-        comparison = competitors.read(raw, turn["cfg"])
-        if comparison:
-            from .dialogue import ROUTES
-            words = comparison["text"].casefold()
-            found = list(dict.fromkeys(route for token, route in ROUTES.items()
-                                        if re.search(r"\b" + token + r"\b", words)))
-            if len(found) == 1 and not profile.get("route"):
-                profile["route"] = found[0]
-            if comparison["reference"] and not profile.get("budget"):
-                profile["reference_price"] = comparison["reference"]
-        if profile.get("route"):
+        offer = competitors.read(raw, turn["cfg"])
+        compare_requested = re.search(r"сравн|compare|разниц|difference", turn["text"], re.IGNORECASE)
+        if offer and compare_requested and (profile.get("options") or profile.get("chosen")):
+            return compare(db, turn | {"profile": profile}, offer)
+        routes = offer_routes(offer) if offer else []
+        if offer and offer["reference"]:
+            profile["reference_price"] = offer["reference"]
+        if len(routes) == 1 and not profile.get("route"):
+            profile["route"] = routes[0]
+        if profile.get("route") or profile.get("interests"):
             return {"profile": profile, "continue_search": True}
-        return {"reply": translated(
-            turn, "Что вам важнее в этой поездке: места, длительность или цена? Подберу похожие варианты Виаполя.",
-            "What matters most about that trip: the places, the duration or the price? I can find similar Viapol tours."),
-                "profile":profile}
+        profile["comparison_question"] = {"routes": routes}
+        if len(routes) > 1:
+            return {"profile": profile, "reply": translated(
+                turn, "Вам важно посетить оба замка или уложиться в один день?",
+                "Is visiting both castles or fitting the trip into one day more important?")}
+        return {"profile": profile, "reply": translated(
+            turn, "Что понравилось в этой поездке: места, длительность или цена?",
+            "What appealed to you about the trip: the places, the duration or the price?")}
     rows = stored_cards(db, raw, exact=True) if urlsplit(raw).query else []
+    chosen = profile.get("chosen")
+    if not rows and chosen and chosen.get("date") and programs.program_url(chosen.get("url")) == canonical:
+        rows = [chosen]
     matches = rows or stored_cards(db, canonical)
     if matches:
-        return confirm(turn, profile, matches, turn["text"])
+        return confirm(turn, profile, matches, original)
     if published := programs.read(db, canonical, turn["cfg"]):
         card = {"url": canonical, "date": "", "title": published["title"], "schedule_unknown": True}
-        return confirm(turn, profile, [card], turn["text"])
-    profile["program_question"] = {"unknown": True, "cards": [], "text": turn["text"]}
+        return confirm(turn, profile, [card], original)
+    profile["program_question"] = {"unknown": True, "cards": [], "text": original + "\n" + raw if raw not in original else original}
     return {"profile": profile, "reply": translated(
         turn, "Не нашёл программу по ссылке. Как назывался тур или какие места входили в маршрут?",
         "I could not match that link. What was the tour called, or which places were on the route?")}
@@ -231,7 +382,7 @@ def condition_kind(text):
 
 
 def remember_confirmation(db, case, text, message):
-    if "?" in text or not re.search(r'подтверждаю|confirm(?:ed)?|сбор в|we will', text, re.I):
+    if "?" in text or not re.search(r'подтверждаю|confirm(?:ed)?|сбор в|we will', text, re.IGNORECASE):
         return
     kind = condition_kind(text)
     if not kind:
@@ -260,8 +411,13 @@ def answer(db, turn, profile, card, text):
                     "answer_basis": {"staff_confirmation": evidence["message"], "text": evidence["text"]}}
         return handoff(turn, profile, card_name(card) + "\n" + text)
     data = programs.read(db, card["url"], turn["cfg"])
-    name = card_name(card)
-    if data and MEAL.search(text) and programs.meal_included(data):
+    name = card_name(card, turn["lang"])
+    meal = official_meal(data) if data else None
+    if meal == "extra" and MEAL.search(text):
+        return {"profile": profile, "answer_basis": {"program": card["url"], "published_meal": meal},
+                "reply": name + translated(turn, ": обед оплачивается отдельно по опубликованной программе.",
+                                            ": lunch is paid separately according to the published program.")}
+    if meal == "included" and MEAL.search(text):
         reply = translated(turn, ": обед включён по опубликованной программе.",
                            ": lunch is included in the published program.")
         if any(term in text.casefold() for term in (
@@ -270,7 +426,7 @@ def answer(db, turn, profile, card, text):
             return dict(handoff(turn, profile, name + "\n" + text), reply=name + reply + translated(
                 turn, " Состав меню для вашего запроса уточнит сотрудник Виаполя.",
                 " A Viapol staff member will check whether the menu meets your request."))
-        return {"profile": profile, "reply": name + reply, "answer_basis": {"program": card["url"]}}
+        return {"profile": profile, "reply": name + reply, "answer_basis": {"program": card["url"], "published_meal": meal}}
     if data and not MEAL.search(text):
         excerpt = next(iter(data["description"]), "") or next(iter(data["included"]), "")
         if excerpt:
@@ -284,14 +440,6 @@ def answer(db, turn, profile, card, text):
 
 
 def company(db, turn):
-    from .store import config
-
-    facts = config(db)["company_facts"]
-    paragraphs = [
-        fact["text_" + turn["lang"]] for fact in facts.values()
-        if fact.get("approved_for_tourists") and fact.get("scope") == "company"
-    ]
-    if paragraphs:
-        return {"reply": "\n".join(paragraphs[:1])}
     return {"reply": translated(turn, "Могу сравнить опубликованные программы и даты поездок.",
-                                "I can compare published programs and departure dates.")}
+                                "I can compare published programs and departure dates."),
+            "fact_candidates": company_facts.read(turn), "company_reply": True}

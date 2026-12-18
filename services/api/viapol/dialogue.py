@@ -15,6 +15,7 @@ from langsmith import tracing_context
 from . import (
     catalog,
     catalog_workflow,
+    company_facts,
     pricing,
     privacy,
     questions,
@@ -54,6 +55,10 @@ class Turn(TypedDict, total=False):
     case_mode: str
     message_id: int | None
     program_context: dict | None
+    program_card: dict | None
+    card_evidence: dict
+    fact_candidates: list
+    company_reply: bool
     text: str
     posted_at: datetime
     lang: str
@@ -566,12 +571,14 @@ def reference_order(cards, reference, limit):
     unknown = []
     for card in cards:
         fare = pricing.published_fare(card)
-        if fare is None or fare.currency != reference["currency"] or fare.basis != "person":
+        if fare is None or fare.currency != reference["currency"] or fare.basis != reference.get("basis", "person"):
             unknown.append(card)
             continue
         price = fare.amount
         order = -1 if price < amount else 1 if price > amount else 0
-        groups[order].append(card | {"reference_price_group": order})
+        groups[order].append(card | {"reference_price_group": order,
+                                     "reference_difference": format(abs(price - amount), "f"),
+                                     "reference_currency": fare.currency, "reference_basis": fare.basis})
     leading = [items[0] for items in groups.values() if items]
     extra = [card for items in groups.values() for card in items[1:]]
     return [*leading, *extra, *unknown][:limit]
@@ -579,6 +586,18 @@ def reference_order(cards, reference, limit):
 
 def build_graph(db, *, on_interpretation=None, on_reply=None):
     def interpret(t):
+        if t.get("program_card"):
+            return {"intent": "program"}
+        if questions.URL.search(t["text"]) or questions.SIMILAR.search(t["text"]):
+            request = questions.URL.sub("", t["text"]).strip()
+            if request:
+                return {"intent": "program", "profile": understand(t | {"text": request})["profile"]}
+            return {"intent": "program"}
+        if (
+            (t["profile"].get("program_question") or t["profile"].get("comparison_question"))
+            and questions.classify(t["text"], t["profile"]) == "program"
+        ):
+            return {"intent": "program"}
         if t["text"].startswith("staff-question:"):
             return {"intent": "staff_question"}
         if t.get("booking_confirmed"):
@@ -591,7 +610,10 @@ def build_graph(db, *, on_interpretation=None, on_reply=None):
             )):
                 return {"intent": "staff"}
         if not t.get("model_messages"):
-            return understand(t)
+            result = understand(t)
+            if on_interpretation:
+                on_interpretation(result)
+            return result
         result = interpret_telegram(t)
         if on_interpretation:
             on_interpretation(result)
@@ -642,6 +664,14 @@ def build_graph(db, *, on_interpretation=None, on_reply=None):
             cards.sort(key=rank)
         elif p.get("reference_price"):
             cards = reference_order(cards, p["reference_price"], limit)
+        if p.get("reference_price") and not p.get("budget") and interests:
+            buckets = {}
+            for card in cards:
+                key = sum(item in (card["title"] + " " + card["route"]).casefold() for item in interests)
+                buckets.setdefault(key, []).append(card)
+            cards = [card for group in buckets.values() for card in reference_order(group, p["reference_price"], limit)]
+        if p.get("budget") and p.get("reference_price"):
+            cards = [card for card in cards if (card.get("cost_estimate") or {}).get("status") != "above_budget"]
         cards = cards[:limit]
         questions.record_list(p, cards)
         if cards:
@@ -671,7 +701,24 @@ def build_graph(db, *, on_interpretation=None, on_reply=None):
             reply += tr(t, " По сохранённым данным на ", " The last check on ") + cached_short["checked"]
             reply += tr(t, " мест на выбранную дату не хватало. Сотрудник может уточнить наличие.",
                         " showed too few places on the requested date. Staff can check availability.")
-        return {"profile": p, "cards": cards, "reply": reply}
+        previous = t["profile"]
+        originals = previous.get("options", [])
+        if cards and p.get("people") and originals and (day := originals[0].get("date")):
+            candidates = [row for row in rows if row["date"] == day and
+                          p.get("route", "").casefold() in (row["title"] + " " + row["route"]).casefold()]
+            shortage = next((row for row in candidates if _exact_seats(row["seats"]) is not None
+                             and _exact_seats(row["seats"]) < p["people"]), None)
+            if shortage and cards[0]["date"] != day:
+                label = tr(t, " По опубликованным данным", " The published schedule shows")
+                if shortage.get("cached"):
+                    label = tr(t, " По данным на ", " The last check on ") + shortage["checked"]
+                reply += label + tr(t, f" на {day} мест: {shortage['seats']}. Подходящий выезд — {cards[0]['date']}.",
+                                    f" {shortage['seats']} places on {day}. A matching departure is on {cards[0]['date']}.")
+        result = {"profile": p, "cards": cards, "reply": reply}
+        if cards and db is not None and "company_facts" in t["cfg"]:
+            result["card_evidence"] = questions.published_details(db, t, cards, scheduled_cards=True)
+            result["fact_candidates"] = company_facts.read(t)
+        return result
 
     def choose(t, previous=None):
         p = dict(t["profile"])

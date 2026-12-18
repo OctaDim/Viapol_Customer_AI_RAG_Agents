@@ -78,6 +78,18 @@ def bind_tourist_turn(db, seq, update, stream):
     posted_at = datetime.fromtimestamp(timestamp, timezone.utc) if timestamp else None
     bind_turn(db, case, "public", seq, text, posted_at=posted_at)
 
+    reference = (message.get("reply_to_message") or {}).get("message_id")
+    if type(reference) is int and 0 < reference < 2**63:
+        published = db.execute("""
+            SELECT args->'published_card' AS card FROM outbox
+            WHERE bot='public' AND target=%s AND case_id=%s AND telegram_message_id=%s
+                AND status='sent' AND args ? 'published_card'
+        """, (chat["id"], case["id"], reference)).fetchone()
+        if published:
+            db.execute("""
+                UPDATE inbox SET event=jsonb_set(event,'{program_card}',%s) WHERE bot='public' AND seq=%s
+            """, (Jsonb(published["card"]), seq))
+
 
 def accept_web(db, case, text, lang, program_context, mode=None, *, operation=None, identity=None):
     seq = str(db.execute("SELECT nextval('web_event_sequence') AS id").fetchone()["id"])
@@ -253,7 +265,7 @@ def assistant_free_form(case, item):
     text = item["work_text"]
     if text is None or text.startswith(("/", "pick:", "keep:", "inspect:", "staff-question:")):
         return False
-    if item["event"].get("callback_query"):
+    if item["event"].get("callback_query") or item["event"].get("program_card"):
         return False
     if source_mcp.enabled():
         return item["event"].get("mode") != "manual"
@@ -334,7 +346,7 @@ def defer_search(db, case, item, turn):
     """, (case["id"], item["bot"], item["seq"])).fetchone()
     if not next_item or not assistant_free_form(case | {"state": turn["profile"]}, next_item):
         return False
-    result = {key: turn[key] for key in ("intent", "profile", "reply", "cards", "actions") if key in turn}
+    result = {key: turn[key] for key in ("intent", "profile", "reply", "cards", "actions", "card_evidence", "fact_candidates") if key in turn}
     db.execute("""
         UPDATE inbox SET event=event || jsonb_build_object('deferred_search', %s::jsonb) WHERE bot=%s AND seq=%s
     """, (Jsonb(result), item["bot"], item["seq"]))
@@ -372,6 +384,7 @@ def calculate(case, cfg, item, *, published_profile=None, on_interpretation=None
                 "text":text, "posted_at":posted_at, "lang":case["lang"], "profile":profile,"cfg":cfg,
                 "case_id":case["id"], "case_mode":case["mode"], "message_id":message_id,
                 "program_context":item["event"].get("program_context"),
+                "program_card":item["event"].get("program_card"),
                 "telegram":item["bot"] == "public", "model_messages":model_messages, "booking_confirmed":bool(booked),
                 "provisional_search":published_profile is not None, "published_profile":published_profile,
                 "provisional_reply":on_reply is not None,
@@ -438,9 +451,9 @@ def execute(item):
     with heartbeat(item):
         def on_interpretation(result):
             nonlocal pending
-            if result["intent"] in {"program", "company"}:
+            if pending is None and result["intent"] in {"program", "company"}:
                 pending = knowledge.begin(cfg, context, item["work_text"])
-            if earlier or not source_mcp.enabled():
+            if result["intent"] == "plan":
                 acknowledge_preferences(case, context, item, earlier, result)
 
         turn=calculate(context,cfg,item,published_profile=case["state"] if earlier else None,
@@ -492,11 +505,22 @@ def execute(item):
                               and preferences_changed(current["state"], turn["profile"]))
             if pending and not knowledge.current_source(store.config(db), pending[0]):
                 fragment, delayed, pending = None, False, None
-            if turn.get("answer_basis", {}).get("staff_confirmation"):
-                fragment, delayed, pending = None, False, None
+            basis = turn.get("answer_basis", {})
+            if pending and basis.get("published_meal"):
+                pending[0]["_published_meal"] = basis["published_meal"]
+                if fragment and not knowledge.compatible(fragment, pending[0]):
+                    fragment = None
+            if basis.get("staff_confirmation"):
+                if pending and (fragment or delayed):
+                    turn["handoff"] = True
+                    turn["handoff_request"] = item["work_text"] + "\n" + basis["text"]
+                    pending[0]["_staff_only"] = True
+                fragment = None
             if fragment:
-                excerpt = knowledge.public_excerpt(fragment)
-                if (excerpt and turn.get('handoff') and turn.get('intent') == 'program'
+                excerpt = knowledge.supplemental_excerpt(fragment, pending[0])
+                if not excerpt:
+                    fragment = None
+                elif (turn.get('handoff') and turn.get('intent') == 'program'
                         and knowledge.completes_question(item['work_text'], fragment)
                         and knowledge.subject(item['work_text']) != 'meeting'):
                     turn['reply'] = excerpt

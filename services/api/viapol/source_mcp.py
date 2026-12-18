@@ -6,6 +6,9 @@ from typing import Literal
 
 import httpx
 from mcp.shared.exceptions import McpError
+from pydantic import Field
+from viapol_mcp.comparison import ComparisonPage
+from viapol_mcp.knowledge import SearchResult, SourceLookup
 from viapol_mcp.models import MCPModel, ProgramResult, ReadTimeout, ScheduleResult
 from viapol_mcp.protocol import decode, discover, peer, session
 
@@ -19,6 +22,21 @@ class ReadArguments(MCPModel):
     timeout_seconds: ReadTimeout
 
 
+class ComparisonArguments(ReadArguments):
+    redirects: int = Field(ge=0)
+    limit: int = Field(gt=0)
+
+
+async def comparison(url, cfg) -> ComparisonPage:
+    command = ComparisonArguments(url=url, timeout_seconds=cfg["timeouts"]["viapol_website_seconds"],
+                                  redirects=cfg["comparison"]["redirect_limit"], limit=cfg["comparison"]["page_limit_bytes"])
+    return await _read("read_comparison", command, ComparisonPage)
+
+
+async def lookup(command: SourceLookup, progress=None) -> SearchResult:
+    return await _read("search_knowledge", command, SearchResult, progress)
+
+
 def enabled() -> bool:
     return bool(
         os.environ.get("VIAPOL_MCP_REQUIRED") == "1"
@@ -28,12 +46,12 @@ def enabled() -> bool:
 
 
 async def _read[T: MCPModel](
-    tool: Literal["read_schedule", "read_program"], arguments: ReadArguments, model: type[T],
+    tool: str, arguments, model: type[T], progress=None,
 ) -> T:
     async with session(peer("SOURCE", 8111), arguments.timeout_seconds) as client:
         if tool not in {entry.name for entry in await discover(client)}:
             raise SourceUnavailable("Expected tool is unavailable")
-        response = await client.call_tool(tool, arguments.model_dump())
+        response = await client.call_tool(tool, arguments.model_dump(exclude_none=True), progress_callback=progress)
         return decode(response, model).structured_content
 
 

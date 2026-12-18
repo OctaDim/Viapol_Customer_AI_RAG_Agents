@@ -1,16 +1,18 @@
 """The API owns search requests; the transport returns fragments, never public documents."""
+import asyncio
 import json
 import os
 import re
 import uuid
 from concurrent.futures import Future, TimeoutError
 from datetime import UTC, datetime
-from threading import Lock, Thread, Timer
+from threading import Event, Lock, Thread, Timer
 from time import monotonic
 from zoneinfo import ZoneInfo
 
 import httpx
 from psycopg.types.json import Jsonb
+from viapol_mcp.knowledge import SearchStarted
 
 from . import store
 from .delivery import CASE_NOT_EXPIRED, retention_parameters
@@ -130,7 +132,34 @@ def public_excerpt(fragment):
     return '\n'.join(line.strip() for line in text.splitlines() if line.strip(' \t:-[]()·')).strip()
 
 
+def supplemental_excerpt(fragment, query):
+    from .competitors import meal_condition
+
+    excerpt = public_excerpt(fragment)
+    official = query.get("_published_meal")
+    if not official:
+        return excerpt
+    return " ".join(sentence for sentence in re.split(r"(?<=[.!?])\s+", excerpt)
+                    if meal_condition(sentence) != official)
+
+
+def observe(cfg, query, progress=None):
+    from . import domain_mcp
+
+    fields = {key: query[key] for key in ("question", "route", "departure", "lang")}
+    timeout = cfg["timeouts"]["knowledge_base_request_timeout_seconds"] + cfg["transport"]["request_timeout_seconds"]
+    return asyncio.run(domain_mcp.call_tool("search_knowledge", fields, {"search_knowledge"}, timeout,
+                                           progress=progress))
+
+
 def search(cfg,query,*,allow_late=False):
+    from . import source_mcp
+
+    if source_mcp.enabled():
+        result = observe(cfg, query)
+        if not result.available:
+            raise ValueError("Knowledge lookup unavailable")
+        return [fragment.model_dump() for fragment in result.fragments]
     kb=cfg['knowledge_base']
     headers={}
     if os.environ.get('VIAPOL_KB_TOKEN'):headers['Authorization']='Bearer '+os.environ['VIAPOL_KB_TOKEN']
@@ -155,12 +184,13 @@ def relevant(items,q):
     return None
 
 
-def incident(db,c,cfg):
+def incident(db,c,cfg,*,break_streak=True):
     from .routing import staff_text
     db.execute('SELECT pg_advisory_xact_lock(909152)')
     current=db.execute('SELECT id FROM kb_incidents WHERE closed IS NULL FOR UPDATE').fetchone()
     if not current:current=db.execute('INSERT INTO kb_incidents DEFAULT VALUES RETURNING id').fetchone()
-    db.execute('UPDATE kb_incidents SET good_count=0 WHERE id=%s',(current['id'],))
+    if break_streak:
+        db.execute('UPDATE kb_incidents SET good_count=0 WHERE id=%s',(current['id'],))
     new=db.execute('INSERT INTO kb_affected VALUES(%s,%s) ON CONFLICT DO NOTHING RETURNING case_id',(current['id'],c['id'])).fetchone()
     if new:
         if c['owner']:staff_text(db,c['owner'],c['id'],'Источник дополнительных сведений отвечает с задержкой.')
@@ -175,13 +205,20 @@ def incident_card(db, incident_id, chat):
         SELECT i.closed,EXISTS(
             SELECT 1 FROM kb_queries q JOIN kb_affected a ON a.case_id=q.case_id
             WHERE a.incident=i.id AND q.state='late' AND q.started>=i.opened
-        ) AS exceeded FROM kb_incidents i WHERE i.id=%s
+                AND q.query->>'_transport_delay' IS DISTINCT FROM 'true'
+        ) AS exceeded, EXISTS (
+            SELECT 1 FROM kb_queries q JOIN kb_affected a ON a.case_id=q.case_id
+            WHERE a.incident=i.id AND q.state='late' AND q.started>=i.opened
+                AND q.query->>'_transport_delay'='true'
+        ) AS transport FROM kb_incidents i WHERE i.id=%s
     """, (incident_id,)).fetchone()
     affected = db.execute("SELECT case_id FROM kb_affected WHERE incident=%s ORDER BY case_id",
                           (incident_id,)).fetchall()
     label = "Работа восстановлена" if state['closed'] else "Задержка или ошибка запроса"
     if not state['closed'] and state['exceeded']:
         label += " · истёк срок ожидания в текущем ответе"
+    if not state['closed'] and state['transport']:
+        label += " · нет подтверждения начала поиска через MCP"
     references = ", ".join(f"№{row['case_id']}" for row in affected)
     limit = store.config(db)['transport']['message_characters']
     text = (f"Внешняя база знаний · {label}\nЗатронуто обращений: {len(affected)}\n" + references)[:limit]
@@ -279,10 +316,12 @@ def recover(db, cfg):
     return record_probe(db, inc, result["successful"], current)
 
 
-def mark_late(query_id):
+def mark_late(query_id, *, transport=False):
     with store.connect() as db:
-        query = db.execute("UPDATE kb_queries SET state='late' WHERE id=%s AND state='pending' RETURNING case_id",
-                           (query_id,)).fetchone()
+        query = db.execute("""
+            UPDATE kb_queries SET state='late',query=query || jsonb_build_object('_transport_delay',%s::boolean)
+            WHERE id=%s AND state='pending' RETURNING case_id
+        """, (transport, query_id)).fetchone()
         if not query:
             return
         incident = db.execute("""
@@ -295,9 +334,13 @@ def mark_late(query_id):
 
 
 def finish_late(query_id,future):
-    from .routing import public,staff_text
-    try:items=future.result()
-    except Exception:items=[]
+    from .routing import public, staff_text
+    failed = False
+    try:
+        items = future.result()
+    except Exception:
+        items = []
+        failed = True
     with store.connect() as db:
         initial = db.execute('SELECT case_id FROM kb_queries WHERE id=%s',(query_id,)).fetchone()
         if not initial:
@@ -310,26 +353,48 @@ def finish_late(query_id,future):
         row=db.execute("SELECT * FROM kb_queries WHERE id=%s AND state IN ('pending','late') FOR UPDATE",(query_id,)).fetchone()
         if not row:
             return
-        fragment = relevant(items, row["query"]) if current_source(cfg, row["query"]) else None
+        query = row["query"]
+        current = current_source(cfg, query)
+        fragment = relevant(items, query) if current else None
+        if fragment and not compatible(fragment, query):
+            fragment = None
+        elapsed = getattr(future, "elapsed", None)
+        if current and (failed or elapsed is not None):
+            inc = db.execute("SELECT * FROM kb_incidents WHERE closed IS NULL FOR UPDATE").fetchone()
+            slow = elapsed is not None and elapsed > cfg["timeouts"]["knowledge_base_initial_seconds"]
+            if inc and (failed or slow or items):
+                record_probe(db, inc, not (failed or slow), cfg)
         selected=False
+        publication = None
         last=db.execute("SELECT id,body FROM messages WHERE case_id=%s AND author='tourist' ORDER BY id DESC LIMIT 1",(c['id'],)).fetchone()
         if fragment and c['mode']!='closed' and last and (
             last['id']==row['turn_id'] or still_relevant(last['body'], fragment, row['query'])
         ):
             active = c["state"].get("chosen") or {}
-            excerpt = public_excerpt(fragment)
+            excerpt = supplemental_excerpt(fragment, query)
             duplicate = excerpt and db.execute("""
                 SELECT 1 FROM messages WHERE case_id=%s AND id>%s AND public
                     AND author IN ('ai','staff','admin') AND position(%s IN body)>0 LIMIT 1
             """, (c['id'], row['turn_id'], excerpt)).fetchone()
             if (excerpt and not duplicate and active.get("date") == row["query"]["departure"]
-                    and active.get("route") == row["query"]["route"]):
+                    and active.get("route") == row["query"]["route"] and same_departure(active, row["query"])):
                 if c["owner"] and c["owner"] in set(cfg["staff"]["telegram_ids"]) | set(administrator_chats(db, cfg)):
                     staff_text(db,c['owner'],c['id'],excerpt,
                                [[{"text":"Основание ответа","callback_data":f"/kbsource {query_id}"}]])
                     selected=True
+                elif not c["owner"] and query.get("_staff_only"):
+                    recipients = db.execute("""
+                        SELECT r.chat FROM transfer_recipients r JOIN transfers t ON t.id=r.transfer
+                        WHERE t.id=(SELECT id FROM transfers WHERE case_id=%s ORDER BY opened DESC,id DESC LIMIT 1)
+                    """, (c["id"],))
+                    allowed = set(cfg["staff"]["telegram_ids"]) | set(administrator_chats(db, cfg))
+                    for recipient in recipients:
+                        if recipient["chat"] in allowed:
+                            staff_text(db, recipient["chat"], c["id"], excerpt,
+                                       [[{"text": "Основание ответа", "callback_data": f"/kbsource {query_id}"}]])
+                            selected = True
                 elif not c["owner"]:
-                    public(db,c,'ai',excerpt)
+                    publication = public(db,c,'ai',excerpt)
                     if c['mode'] == 'ai':
                         db.execute("""
                             UPDATE cases SET state=jsonb_set(state,'{handoff_addendum}',to_jsonb(%s::text))
@@ -337,7 +402,29 @@ def finish_late(query_id,future):
                         """, (excerpt, c['id']))
                     resolve_waiting_question(db,c,query_id,row['turn_id'],fragment,excerpt)
                     selected=True
-        db.execute("UPDATE kb_queries SET state='done',completed=now(),selected=%s WHERE id=%s",(Jsonb(fragment) if selected else None,query_id))
+        db.execute("""
+            UPDATE kb_queries SET state='done',completed=now(),selected=%s,answer_message=COALESCE(%s,answer_message)
+            WHERE id=%s
+        """, (Jsonb(fragment) if selected else None, publication, query_id))
+
+
+def same_departure(card, query):
+    from .questions import choice_key
+
+    return not query.get("_departure_key") or bool(card.get("url") and choice_key(card) == query["_departure_key"])
+
+
+def compatible(fragment, query):
+    from .competitors import meal_condition
+
+    official = query.get("_published_meal")
+    external = meal_condition(fragment["text"])
+    if official and external:
+        if official != external:
+            return False
+        # Skip fragments that only repeat the official meal condition.
+        return len(re.findall(r"[.!?]\s+\w", fragment["text"])) > 0
+    return True
 
 
 def still_relevant(text, fragment, query):
@@ -365,53 +452,97 @@ def current_source(cfg, query):
     return active is not None and query.get("_source_policy", active) == active
 
 
+class KnowledgeFuture(Future):
+    def __init__(self):
+        super().__init__()
+        self.ready = Event()
+        self.external_started = None
+        self.elapsed = None
+        self.finished_at = None
+
+    async def confirmed_start(self, progress, total, message):
+        if progress != 1 or not message:
+            return
+        try:
+            start = SearchStarted.model_validate_json(message)
+        except ValueError:
+            return
+        elapsed = (datetime.now(UTC) - datetime.fromisoformat(start.started_at)).total_seconds()
+        self.external_started = monotonic() - max(elapsed, 0)
+        self.ready.set()
+
+
 def begin(cfg, case, text):
     global _active_searches
+    from . import source_mcp
+    from .questions import ORDINAL, URL, choice_key
+
     kb = cfg["knowledge_base"]
     policy = source_policy(cfg)
     if not policy:
         return None
     chosen = case["state"].get("chosen") or {}
     topic = topic_for(text)
-    if not topic or not chosen.get("route") or not chosen.get("date"):
+    if not topic or not chosen.get("route") or not chosen.get("date") or ORDINAL.search(text) or URL.search(text):
         return None
     query = {"question": topic, "route": chosen["route"], "departure": chosen["date"],
              "lang": case["lang"], "_source_policy": policy}
-    started = monotonic()
-    future = Future()
+    if chosen.get("url"):
+        query["_departure_key"] = choice_key(chosen)
+    dispatched = monotonic()
+    future = KnowledgeFuture()
     with _search_lock:
-        if _active_searches >= kb['max_concurrent_searches']:
-            future.set_exception(httpx.PoolTimeout('Knowledge lookup capacity unavailable'))
-            return query, future, started
+        if _active_searches >= kb["max_concurrent_searches"]:
+            future.set_exception(httpx.PoolTimeout("Knowledge lookup capacity unavailable"))
+            return query, future, dispatched
         _active_searches += 1
 
     def run_search():
         global _active_searches
         try:
-            items = search(cfg,query,allow_late=True)
+            if source_mcp.enabled():
+                result = observe(cfg, query, future.confirmed_start)
+                future.elapsed = result.elapsed_seconds
+                if not result.available:
+                    raise ValueError("Knowledge lookup unavailable")
+                items = [fragment.model_dump() for fragment in result.fragments]
+            else:
+                future.external_started = monotonic()
+                future.ready.set()
+                items = search(cfg, query, allow_late=True)
+                future.elapsed = monotonic() - future.external_started
             future.finished_at = monotonic()
             future.set_result(items)
         except Exception as error:
             future.set_exception(error)
         finally:
+            future.ready.set()
             with _search_lock:
                 _active_searches -= 1
 
-    Thread(target=run_search, name='viapol-knowledge-request', daemon=True).start()
-    return query, future, started
+    Thread(target=run_search, name="viapol-knowledge-request", daemon=True).start()
+    return query, future, dispatched
 
 
 def read_initial(cfg, pending):
     if pending is None:
         return None, False
-    query, future, started = pending
-    remaining = max(0, cfg["timeouts"]["knowledge_base_initial_seconds"] - (monotonic() - started))
+    query, future, dispatched = pending
+    short = cfg["timeouts"]["knowledge_base_initial_seconds"]
+    if isinstance(future, KnowledgeFuture) and future.external_started is None and not future.done():
+        future.ready.wait(max(0, dispatched + short - monotonic()))
+    actual = getattr(future, "external_started", None)
+    start = max(dispatched, actual) if actual is not None else dispatched
+    deadline = start + short
     try:
-        items = future.result(timeout=remaining)
-        if getattr(future,'finished_at',started) - started > cfg['timeouts']['knowledge_base_initial_seconds']:
+        items = future.result(timeout=max(0, deadline - monotonic()))
+        finished = getattr(future, "finished_at", None) or start
+        if finished > deadline:
             return None, True
         return relevant(items, query), False
-    except (TimeoutError, httpx.HTTPError, ValueError, KeyError, TypeError):
+    except (TimeoutError, httpx.HTTPError, ValueError, KeyError, TypeError, ExceptionGroup):
+        if future.done() and future.exception():
+            query["_failed"] = True
         return None, True
 
 
@@ -427,7 +558,7 @@ def persist(db, case, cfg, pending, fragment, delayed, answer_message, turn_id):
 def persist_observation(db, case, cfg, query, fragment, delayed, probe_ok, answer_message, turn_id):
     ident = uuid.uuid4()
     if delayed:
-        incident(db, case, cfg)
+        incident(db, case, cfg, break_streak=query.get("_failed", False))
     elif probe_ok:
         inc = db.execute('SELECT * FROM kb_incidents WHERE closed IS NULL FOR UPDATE').fetchone()
         if inc:
@@ -448,15 +579,28 @@ def persist_observation(db, case, cfg, query, fragment, delayed, probe_ok, answe
 
 def watch_request(cfg, ident, future, started):
     def watch():
-        remaining = max(0,cfg['timeouts']['knowledge_base_deadline_seconds'] - (monotonic() - started))
-        deadline = Timer(remaining,mark_late,args=(ident,))
-        deadline.daemon = True
+        deadline = None
+
+        def check():
+            nonlocal deadline
+            if future.done():
+                return
+            actual = getattr(future, "external_started", None)
+            origin = max(started, actual) if actual is not None else started
+            remaining = cfg["timeouts"]["knowledge_base_deadline_seconds"] - (monotonic() - origin)
+            if remaining <= 0:
+                mark_late(ident, transport=isinstance(future, KnowledgeFuture) and actual is None)
+            else:
+                deadline = Timer(remaining, check)
+                deadline.daemon = True
+                deadline.start()
 
         def finish(result):
-            deadline.cancel()
+            if deadline:
+                deadline.cancel()
             finish_late(ident,result)
 
-        deadline.start()
+        check()
         future.add_done_callback(finish)
     return watch
 
@@ -552,15 +696,19 @@ def publish_draft(db, case, chat, raw):
     from .routing import public, staff_text
 
     is_admin = chat in administrator_chats(db,store.config(db))
-    if (case['owner'] != chat and not is_admin) or not raw.isdecimal() or len(raw)>18:
+    if case["owner"] != chat or case["mode"] != "human" or not raw.isdecimal() or len(raw) > 18:
         return
     chosen = case['state'].get('chosen') or {}
+    from .questions import choice_key
+
+    departure_key = choice_key(chosen) if chosen.get("url") else None
     draft = db.execute("""
         UPDATE messages m SET author='draft_sent' FROM kb_draft_sources d JOIN kb_queries q ON q.id=d.query
         WHERE d.message=m.id AND m.id=%s AND m.case_id=%s AND m.author='draft' AND m.actor=%s AND NOT m.public
             AND q.query->>'route'=%s AND q.query->>'departure'=%s
+            AND (q.query->>'_departure_key' IS NULL OR q.query->>'_departure_key'=%s)
         RETURNING m.body
-    """,(int(raw),case['id'],chat,chosen.get('route'),chosen.get('date'))).fetchone()
+    """,(int(raw),case['id'],chat,chosen.get('route'),chosen.get('date'), departure_key)).fetchone()
     if draft:
         name = ('Viapol administrator' if is_admin else 'Viapol staff') if case['lang']=='en' else (
             'Администратор Виаполя' if is_admin else 'Сотрудник Виаполя')

@@ -37,9 +37,10 @@ def test_source_mcp_discovers_reads_and_validates_catalog_pages(monkeypatch):
     async def read(endpoint, address):
         async with session(Peer(endpoint, "fixture-source"), 2) as client:
             tools = {tool.name: tool for tool in await discover(client)}
-            assert set(tools) == {"read_schedule", "read_program"}
-            assert all(tool.description and tool.inputSchema["required"] == ["url", "timeout_seconds"]
-                       and tool.outputSchema for tool in tools.values())
+            assert set(tools) == {"read_schedule", "read_program", "read_comparison", "search_knowledge"}
+            assert all(tool.description and tool.outputSchema for tool in tools.values())
+            assert all(tools[name].inputSchema["required"] == ["url", "timeout_seconds"]
+                       for name in ("read_schedule", "read_program"))
             call = await client.call_tool("read_schedule", {"url": address + "/schedule", "timeout_seconds": 2})
             assert call.structuredContent is not None
             observed = decode(call, ScheduleResult).structured_content

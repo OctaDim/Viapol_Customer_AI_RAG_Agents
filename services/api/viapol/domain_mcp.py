@@ -4,8 +4,10 @@ import asyncio
 from collections.abc import Collection
 
 import uvicorn
+from mcp.server.fastmcp import Context
 from mcp.server.fastmcp.exceptions import ToolError
-from pydantic import field_validator, model_validator
+from pydantic import Field, field_validator, model_validator
+from viapol_mcp.knowledge import Fields, Lookup, SearchResult, SourceLookup
 from viapol_mcp.models import (
     CheckedAt,
     Departure,
@@ -22,7 +24,15 @@ from viapol_mcp.protocol import (
     session,
 )
 
-from . import catalog, handoff_mcp, programs, store
+from . import (
+    catalog,
+    company_facts,
+    competitors,
+    handoff_mcp,
+    programs,
+    source_mcp,
+    store,
+)
 
 
 class CatalogQuery(MCPModel):
@@ -47,6 +57,28 @@ class ProgramQuery(MCPModel):
         return canonical
 
 
+class ComparisonQuery(MCPModel):
+    url: str = Field(min_length=1, max_length=2048)
+
+
+def installation_settings():
+    with store.connect() as db:
+        store.require_installation(db)
+        return store.config(db)
+
+
+async def knowledge_observation(cfg, query, progress=None):
+    settings = cfg["knowledge_base"]
+    if not settings["enabled"] or not settings["api_url"]:
+        raise ToolError("Knowledge is disabled")
+    command = SourceLookup(url=settings["api_url"], fields=Fields.model_validate(settings["contract"]),
+                           query=query, timeout_seconds=cfg["timeouts"]["knowledge_base_request_timeout_seconds"])
+    try:
+        return await source_mcp.lookup(command, progress)
+    except source_mcp.SourceUnavailable:
+        raise ToolError("Knowledge source unavailable") from None
+
+
 class NoArguments(MCPModel):
     pass
 
@@ -55,6 +87,7 @@ class KnowledgeProbe(MCPModel):
     source: str | None
     checked_at: CheckedAt
     successful: bool
+    matching_fragments: int = Field(ge=0)
 
 
 class PublishedDeparture(Departure):
@@ -133,7 +166,7 @@ def rechecked_departure(reference: DepartureReference) -> RecheckResult:
 
 
 def build_app():
-    server = create_server("Viapol catalog operations", "DOMAIN", 8110)
+    server = create_server("Viapol domain operations", "DOMAIN", 8110, progress=True)
 
     @server.tool()
     async def read_catalog(start: DepartureDate | None = None, end: DepartureDate | None = None) -> CatalogResult:
@@ -156,16 +189,44 @@ def build_app():
         return await asyncio.to_thread(refresh)
 
     @server.tool()
-    async def probe_knowledge() -> KnowledgeProbe:
-        """Check the configured control document without publishing any content."""
-        from .knowledge import probe_recovery_source
+    async def read_comparison(url: str) -> competitors.Offer:
+        """Observe published conditions on a public comparison page."""
+        cfg = await asyncio.to_thread(installation_settings)
+        try:
+            return competitors.normalize(await source_mcp.comparison(url, cfg))
+        except source_mcp.SourceUnavailable:
+            raise ToolError("Comparison page unavailable") from None
 
-        def probe():
-            with store.connect() as db:
-                store.require_installation(db)
-                cfg = store.config(db)
-            return KnowledgeProbe.model_validate(probe_recovery_source(cfg))
-        return await asyncio.to_thread(probe)
+    @server.tool()
+    async def read_facts() -> company_facts.Facts:
+        """Read editor facts currently authorized for public use."""
+        return company_facts.approved(await asyncio.to_thread(installation_settings))
+
+    @server.tool()
+    async def search_knowledge(question: str, route: str, departure: DepartureDate, lang: str, ctx: Context) -> SearchResult:
+        """Look up supplemental information for a verified departure."""
+        async def notify(progress, total, message):
+            await ctx.report_progress(progress, total, message)
+
+        query = Lookup.model_validate({"question": question, "route": route, "departure": departure, "lang": lang})
+        return await knowledge_observation(await asyncio.to_thread(installation_settings), query, notify)
+
+    @server.tool()
+    async def probe_knowledge() -> KnowledgeProbe:
+        """Check the configured control document with the same knowledge reader."""
+        from .knowledge import recovery_policy
+
+        cfg = await asyncio.to_thread(installation_settings)
+        kb = cfg["knowledge_base"]
+        result = await knowledge_observation(cfg, Lookup(question=kb["recovery_probe_query"]))
+        if not result.available:
+            raise ToolError("Knowledge control search unavailable")
+        matches = sum(fragment.document_id == kb["recovery_probe_document_id"] and bool(fragment.text and fragment.title)
+                      for fragment in result.fragments)
+        ok = (result.elapsed_seconds <= cfg["timeouts"]["knowledge_base_initial_seconds"]
+              and any(fragment.document_id == kb["recovery_probe_document_id"] for fragment in result.fragments))
+        return KnowledgeProbe(source=recovery_policy(cfg), checked_at=result.started_at,
+                              successful=ok, matching_fragments=matches)
 
     @server.tool()
     async def recheck_departure(url: str, date: DepartureDate, start_time: str = "") -> RecheckResult:
@@ -182,6 +243,9 @@ def build_app():
 
 
 TOOLS: dict[str, tuple[type[MCPModel], type[MCPModel]]] = {
+    "read_comparison": (ComparisonQuery, competitors.Offer),
+    "read_facts": (NoArguments, company_facts.Facts),
+    "search_knowledge": (Lookup, SearchResult),
     "read_catalog": (CatalogQuery, CatalogResult),
     "read_program": (ProgramQuery, ProgramObservation),
     "refresh_programs": (NoArguments, programs.ProgramRefresh),
@@ -197,7 +261,7 @@ async def list_tools(allowed: Collection[str], timeout: float):
         return [tool for tool in await discover(client) if tool.name in allowed and tool.name in TOOLS]
 
 
-async def call_tool(name: str, arguments: dict, allowed: Collection[str], timeout: float):
+async def call_tool(name: str, arguments: dict, allowed: Collection[str], timeout: float, *, progress=None):
     """Validate the proposed operation before sending any protocol call."""
     if name not in allowed or name not in TOOLS:
         raise ValueError("MCP operation is not allowed for this request")
@@ -206,7 +270,7 @@ async def call_tool(name: str, arguments: dict, allowed: Collection[str], timeou
     async with session(peer("DOMAIN", 8110), timeout) as client:
         if name not in {tool.name for tool in await discover(client)}:
             raise ValueError("MCP tool is unavailable")
-        response = await client.call_tool(name, command.model_dump(exclude_none=True))
+        response = await client.call_tool(name, command.model_dump(exclude_none=True), progress_callback=progress)
     try:
         return decode(response, output_model).structured_content
     except ValueError as error:

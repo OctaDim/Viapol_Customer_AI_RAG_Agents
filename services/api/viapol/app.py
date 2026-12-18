@@ -204,6 +204,7 @@ def claim_command(bot):
         args.pop("catalog_progress", None)
         args.pop("navigation_scope", None)
         args.pop("topic_recovery", None)
+        args.pop("published_card", None)
         if cmd['method'] == reply_stream.METHOD:
             args.pop(reply_stream.FIELD)
         thread = None
@@ -369,6 +370,8 @@ def ack(bot:Bot,command:int,body:Ack):
                 acknowledge_incident(db, command, body.message_id)
                 from .staff_navigation import acknowledge_card
                 acknowledge_card(db,cmd,body.message_id)
+        if bot == "public" and body.message_id is not None and "published_card" in cmd["args"]:
+            db.execute("UPDATE outbox SET telegram_message_id=%s WHERE id=%s", (body.message_id, command))
         if cmd['transfer']:
             first=db.execute('INSERT INTO deliveries(transfer,case_id) VALUES(%s,%s) ON CONFLICT DO NOTHING RETURNING transfer',(cmd['transfer'],cmd['case_id'])).fetchone()
             if first:

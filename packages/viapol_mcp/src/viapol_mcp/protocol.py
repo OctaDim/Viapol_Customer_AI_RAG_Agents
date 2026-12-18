@@ -46,12 +46,12 @@ def token_for(role: str) -> str:
     return key
 
 
-def create_server(label: str, role: str, port: int) -> FastMCP:
+def create_server(label: str, role: str, port: int, *, progress=False) -> FastMCP:
     public_host = os.environ.get(f"VIAPOL_MCP_{role}_HOST", "127.0.0.1")
     if not public_host or not all(c.isascii() and (c.isalnum() or c in ".-") for c in public_host):
         raise ValueError("Invalid MCP host")
     return FastMCP(
-        label, stateless_http=True, json_response=True,
+        label, stateless_http=True, json_response=not progress,
         host=os.environ.get(f"VIAPOL_MCP_{role}_BIND", "127.0.0.1"),
         port=int(os.environ.get(f"VIAPOL_MCP_{role}_PORT", str(port))),
         transport_security=TransportSecuritySettings(

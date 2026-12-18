@@ -133,6 +133,8 @@ export function showOptions(options, compare, settings, lang, t, pick) {
       link.rel = 'noopener noreferrer';
       card.append(' ', link);
     }
+    for (const advantage of option.advantages || []) card.append(tag('p', advantage));
     list.append(card);
+    for (const fact of option.after_cards || []) list.append(tag('p', fact));
   }
 }

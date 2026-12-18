@@ -139,7 +139,10 @@ def history(db, case, chat, cfg, cursor=""):
     before = int(cursor) if cursor.isdecimal() and len(cursor) < 19 else None
     limit = max(1, cfg["handoff"]["staff_history_page_size"])
     rows = db.execute("""
-        SELECT id,author,body,actor FROM messages
+        SELECT id,author,body,actor,editor_facts IS NOT NULL AS has_editor_facts,
+            (SELECT q.id FROM kb_queries q WHERE q.answer_message=messages.id AND q.selected IS NOT NULL
+             ORDER BY q.started DESC,q.id DESC LIMIT 1) AS knowledge_basis
+        FROM messages
         WHERE case_id=%s AND (%s::bigint IS NULL OR id<%s) AND (author!='draft' OR actor=%s)
         ORDER BY id DESC LIMIT %s
     """, (case["id"], before, before, chat, limit + 1)).fetchall()
@@ -156,6 +159,13 @@ def history(db, case, chat, cfg, cursor=""):
     buttons = [[{"text": "Показать предыдущие", "callback_data": f"/history {visible[-1]['id']}"}]] if len(rows) > limit else []
     buttons.extend([message_translation_button(row["id"], tourist_turn_text(row["body"], case["lang"]), case["lang"])]
                    for row in reversed(visible) if row["author"] == "tourist")
+    for row in reversed(visible):
+        if row["knowledge_basis"]:
+            buttons.append([{"text": f"Основание ответа №{row['id']}",
+                             "callback_data": f"/kbsource {row['knowledge_basis']}"}])
+        if row["has_editor_facts"]:
+            buttons.append([{"text": f"Факты редактора к ответу №{row['id']}",
+                             "callback_data": f"/editor-facts {row['id']}"}])
     # All messages are plain text, split only for the Telegram transport limit.
     maximum = max(1, cfg["transport"]["message_characters"])
     for offset in range(0, max(1, len(text)), maximum):

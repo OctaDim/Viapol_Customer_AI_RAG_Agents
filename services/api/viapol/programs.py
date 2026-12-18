@@ -66,12 +66,12 @@ def refresh(db, cfg):
     return ProgramRefresh(fresh=len(urls) - len(failed), cached=cached, unavailable=len(failed) - cached)
 
 
-def observation(db, url, cfg, *, prefer_saved=False):
+def observation(db, url, cfg, *, prefer_saved=False, allow_fetch=True):
     canonical = program_url(url)
     if not canonical:
         return None
     current = None
-    if not prefer_saved:
+    if allow_fetch and not prefer_saved:
         current = fetch(canonical, cfg["timeouts"]["viapol_website_seconds"])
         if current:
             save(db, current)
@@ -80,23 +80,24 @@ def observation(db, url, cfg, *, prefer_saved=False):
         checked = saved["checked"].isoformat()
         fresh = current is not None and saved["checked"] == datetime.fromisoformat(current.checked_at)
         return {"source": canonical, "checked_at": checked, "data": saved["data"], "cached": not fresh}
-    if prefer_saved:
+    if prefer_saved and allow_fetch:
         return observation(db, canonical, cfg)
     return None
 
 
 def read(db, url, cfg):
     if source_mcp.enabled():
-        from . import catalog_workflow, domain_mcp
+        from . import catalog_workflow
 
         if not (canonical := program_url(url)):
             return None
         try:
-            return catalog_workflow.read({"cfg": cfg}, "read_program", {"url": canonical}).data.model_dump()
-        except domain_mcp.ToolResultUnavailable:
+            result = catalog_workflow.read({"cfg": cfg}, "read_program", {"url": canonical})
+            return result.data.model_dump() | {"source": result.source, "checked_at": result.checked_at, "cached": result.cached}
+        except (ValueError, ExceptionGroup):
             return None
     result = observation(db, url, cfg, prefer_saved=True)
-    return result["data"] if result else None
+    return result["data"] | {key: result[key] for key in ("source", "checked_at", "cached")} if result else None
 
 
 def meal_included(data):

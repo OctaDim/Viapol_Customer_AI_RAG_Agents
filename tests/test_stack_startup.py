@@ -8,7 +8,7 @@ import shutil
 import signal
 import subprocess
 import time
-from datetime import datetime
+from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 
 import httpx
@@ -180,7 +180,7 @@ def test_full_stack_up_and_repeat_use_the_same_installation(tmp_path):
     # The application Compose project reaches the host-local fake providers.
     with test_providers(state) as provider:
         environments["mcp_sources"]["VIAPOL_MCP_CATALOG_LOOPBACK_ORIGIN"] = provider
-        today = datetime.now(ZoneInfo("Europe/Minsk")).date().isoformat()
+        today = datetime.now(ZoneInfo("Europe/Minsk")).date()
         local = root / "services/api/config/local"
         local.mkdir()
         settings = {
@@ -191,7 +191,10 @@ def test_full_stack_up_and_repeat_use_the_same_installation(tmp_path):
             "transport": {"telegram_url": provider, "delivery_concurrency": 2, "assignment_wait_seconds": 1},
             "web": {"origins": [addresses["pwa"], addresses["widget"]]},
             "airflow": {"url": addresses["airflow"]},
-            "work_calendar": {"exceptions": {today: {"hours": ["00:00-23:59"]}}},
+            "work_calendar": {"exceptions": {
+                (today + timedelta(days=offset)).isoformat(): {"hours": ["00:00-23:59"]}
+                for offset in (-1, 0, 1)
+            }},
             "backup": {
                 "application": {"endpoint": addresses["minio"]},
                 "metadata": {"endpoint": f"http://host.docker.internal:{ports['minio']}"},

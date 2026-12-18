@@ -7,7 +7,7 @@ from zoneinfo import ZoneInfo
 
 from psycopg.types.json import Jsonb
 
-from . import dialogue
+from . import company_facts, dialogue, programs, questions
 from .delivery import CASE_NOT_EXPIRED, retention_parameters
 from .staff_access import administrator_chats
 from .store import channel_case, config, message
@@ -95,7 +95,7 @@ def queue(db, bot, chat, method, args, case=None, topic=False, transfer=None, se
     return result['id']
 
 
-def public(db,c,author,body,buttons=None,selection_version=None,actor=None,*,primary_answer=False):
+def public(db,c,author,body,buttons=None,selection_version=None,actor=None,*,primary_answer=False,published_card=None):
     actor = actor if actor is not None else c.get("owner") if author == "staff" else None
     ident = message(db,c['id'],author,body,actor=actor,primary_answer=primary_answer)
     origin = db.execute("SELECT origin_channel FROM cases WHERE id=%s", (c["id"],)).fetchone()
@@ -107,6 +107,8 @@ def public(db,c,author,body,buttons=None,selection_version=None,actor=None,*,pri
         if not telegram_public_message_allowed(db, ident, channel["identity"]):
             continue
         args={'text':body}
+        if published_card is not None:
+            args['published_card'] = published_card
         if buttons:args['reply_markup']={'inline_keyboard':buttons}
         queue(db,'public',int(channel['identity']),'sendMessage',args,c['id'],
               selection_version=selection_version,public_message=ident)
@@ -371,7 +373,7 @@ def tourist(db,c,text,cfg):
 
 def forward_to_owner(db,c,text,*,message_id=None):
     text = tourist_turn_text(text, c["lang"])
-    if re.search(r'ответь\w* (?:здесь|в чате)|reply (?:here|in chat)|answer (?:here|in chat)', text, re.I):
+    if re.search(r'ответь\w* (?:здесь|в чате)|reply (?:here|in chat)|answer (?:here|in chat)', text, re.IGNORECASE):
         resumed = db.execute("""
             UPDATE transfers SET outcome=NULL,answered=NULL
             WHERE id=(SELECT id FROM transfers WHERE case_id=%s ORDER BY opened DESC,id DESC LIMIT 1)
@@ -404,6 +406,12 @@ def tourist_translation_buttons(case, text, message_id):
 def publish_turn(db,c,text,cfg,turn,*,message_id=None):
     lang=c['lang']; en=lang=='en'; p=turn['profile'];reply=turn['reply']
     selection_version = c['selection_version'] if turn.get('cards') else None
+    candidates = turn.get("fact_candidates", [])
+    company = list(company_facts.current_lines(db, candidates, lang, "company"))[:1] if candidates else []
+    applied = [fact for _, fact in company] if company else []
+    if company and (turn.get("company_reply") or not turn.get("cards")):
+        facts = "\n".join(value for value, _ in company)
+        reply = facts if turn.get("company_reply") else reply + "\n\n" + facts
     first_reply = not p.get('contact_offered') and turn.get("intent") != "model_unavailable"
     if first_reply:
         if not p.get('phone'):
@@ -423,8 +431,38 @@ def publish_turn(db,c,text,cfg,turn,*,message_id=None):
             UPDATE cases c SET inactivity_due_at=m.created_at+%s*interval '1 minute'
             FROM messages m WHERE c.id=%s AND m.id=%s
         """, (cfg['handoff']['tourist_inactivity_minutes'], c['id'], reply_id))
-    for card in turn.get('cards',[]):
+    cards = turn.get('cards', [])
+    for index, card in enumerate(cards):
+        official = turn.get("card_evidence", {}).get(programs.program_url(card.get("url"))) or {}
+        advantages = []
+        meal = questions.official_meal(official)
+        if meal == "included":
+            advantages.append("Обед включён по программе." if not en else "Lunch is included in the published program.")
+        if "reference_price_group" in card:
+            group = card["reference_price_group"]
+            difference = card["reference_difference"]
+            currency = card["reference_currency"]
+            if group == 0:
+                advantages.append("Та же цена за человека." if not en else "Same price per person.")
+            else:
+                change = ("дешевле" if group < 0 else "дороже") if not en else ("cheaper" if group < 0 else "more")
+                advantages.append(f"{difference} {currency} {change}" if en
+                                  else f"На {difference} {currency} {change} за человека.")
+        if candidates:
+            for line, fact in company_facts.current_lines(db, candidates, lang, "route", card):
+                advantages.append(line)
+                applied.append(fact)
+        if advantages:
+            card["advantages"] = advantages
+        if c["origin_channel"] == "telegram":
+            card["_telegram_version"] = selection_version
         body=card_text(card,lang)
+        if advantages:
+            body += "\n" + "\n".join(advantages)
+        if company and index + 1 == len(cards):
+            lines = [value for value, _ in company]
+            card["after_cards"] = lines
+            body += "\n\n" + "\n".join(lines)
         label=departure_button_text(c['lang'])
         card_buttons = [[{'text':label,'callback_data':'pick:'+card['key']}]]
         if cfg["catalog"]["show_website_link"] and card.get("url"):
@@ -433,10 +471,12 @@ def publish_turn(db,c,text,cfg,turn,*,message_id=None):
             ident = message(db,c['id'],'ai',body)
             for channel in db.execute("SELECT identity FROM channels WHERE kind='telegram' AND case_id=%s",(c['id'],)):
                 queue(db,'public',int(channel['identity']),'sendPhoto',
-                      {'photo':card['photo'],'caption':body,'reply_markup':{'inline_keyboard':card_buttons}},
+                      {'photo':card['photo'],'caption':body,'reply_markup':{'inline_keyboard':card_buttons},'published_card':card},
                       c['id'],selection_version=selection_version,public_message=ident)
         else:
-            public(db,c,'ai',body,card_buttons,selection_version=selection_version)
+            public(db,c,'ai',body,card_buttons,selection_version=selection_version,published_card=card)
+    if applied:
+        company_facts.remember(db, reply_id, applied)
     transfer = None
     if c['mode'] == 'waiting':
         transfer = db.execute(
@@ -727,6 +767,9 @@ def handle_staff(db,chat_id,thread,text,cfg,callback):
     if text.startswith('/kbsource '):
         from .knowledge import staff_source
         staff_source(db,c,chat_id,text.removeprefix('/kbsource '))
+        return
+    if text.startswith("/editor-facts "):
+        company_facts.show(db, c, chat_id, text.removeprefix("/editor-facts "))
         return
     if not text.startswith('/'):
         from .team import public_reply

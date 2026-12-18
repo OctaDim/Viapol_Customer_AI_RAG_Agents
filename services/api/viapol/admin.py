@@ -244,6 +244,7 @@ def telegram_status(account=Depends(admin)):
 
 @router.post("/knowledge/probe")
 def probe_knowledge(account=Depends(admin)):
+    from . import source_mcp
     from .knowledge import search
 
     with store.connect() as db:
@@ -255,13 +256,22 @@ def probe_knowledge(account=Depends(admin)):
     if not query or not reference:
         raise HTTPException(422, 'Укажите контрольный запрос и проверяемый документ')
     try:
-        fragments = search(cfg, {'question':query})
-    except (httpx.HTTPError, ValueError, KeyError, TypeError):
-        raise HTTPException(502, 'Контрольный запрос к базе знаний завершился ошибкой') from None
-    matches = [row for row in fragments if row['document_id'] == reference and row['title'] and row['text']]
+        if source_mcp.enabled():
+            import asyncio
+
+            from . import domain_mcp
+
+            timeout = cfg["timeouts"]["knowledge_base_request_timeout_seconds"] + cfg["transport"]["request_timeout_seconds"]
+            result = asyncio.run(domain_mcp.call_tool("probe_knowledge", {}, {"probe_knowledge"}, timeout))
+            matches = result.matching_fragments
+        else:
+            fragments = search(cfg, {"question": query})
+            matches = sum(row["document_id"] == reference and bool(row["title"] and row["text"]) for row in fragments)
+    except (httpx.HTTPError, ValueError, KeyError, TypeError, ExceptionGroup):
+        raise HTTPException(502, "Контрольный запрос к базе знаний завершился ошибкой") from None
     if not matches:
-        raise HTTPException(502, 'Источник не вернул проверяемый фрагмент')
-    return {'enabled':True,'matching_fragments':len(matches)}
+        raise HTTPException(502, "Источник не вернул проверяемый фрагмент")
+    return {"enabled": True, "matching_fragments": matches}
 
 
 @router.get("/export")
