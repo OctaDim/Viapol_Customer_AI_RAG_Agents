@@ -5,10 +5,8 @@ from . import routing
 
 
 MARKER = "catalog_progress"
-LABELS = {
-    "searching": {"ru": "Проверяю даты и свободные места.", "en": "Checking dates and availability."},
-    "saved_schedule": {"ru": "Сверяю сохранённое расписание.", "en": "Checking the saved schedule."},
-}
+SEARCH_PHASES = {"searching", "saved_schedule"}
+LABELS = {"ru": "Проверяю даты и свободные места.", "en": "Checking dates and availability."}
 
 
 def current(db, case_id):
@@ -37,7 +35,8 @@ def _active_phase(db, command, context):
     row = db.execute("""
         SELECT i.phase FROM inbox i JOIN cases c ON c.id=i.case_id
         JOIN channels h ON h.case_id=c.id AND h.kind='telegram' AND h.identity=%s
-        WHERE i.bot=%s AND i.seq=%s AND i.attempt_id=%s AND i.case_id=%s
+        WHERE c.origin_channel='telegram' AND c.origin_identity=h.identity
+            AND i.bot=%s AND i.seq=%s AND i.attempt_id=%s AND i.case_id=%s
             AND NOT i.done AND i.attempt_until>now() AND c.mode!='human'
     """, (str(command["target"]), context["bot"], context["seq"], context["attempt"],
           command["case_id"])).fetchone()
@@ -50,8 +49,8 @@ def may_deliver(db, command):
     context = command["args"][MARKER]
     phase = _active_phase(db, command, context)
     if command["method"] == "sendMessage":
-        return phase in LABELS
-    return phase == context["phase"]
+        return phase in SEARCH_PHASES
+    return False
 
 
 def _status_commands(db, case_id, attempt):
@@ -66,13 +65,7 @@ def _queue_change(db, command, context, phase):
     message_id = context.get("message_id")
     if message_id is None or phase == context["phase"]:
         return
-    if phase in LABELS:
-        routing.queue(db, "public", command["target"], "editMessageText", {
-            "message_id": message_id, "text": LABELS[phase][context["lang"]],
-            MARKER: {"bot": context["bot"], "seq": context["seq"], "attempt": context["attempt"],
-                     "phase": phase, "origin": command["id"]},
-        }, command["case_id"])
-    else:
+    if phase not in SEARCH_PHASES:
         db.execute("UPDATE outbox SET status='ready' WHERE id=%s AND status='held'", (context["cleanup"],))
         db.execute("SELECT pg_notify('viapol_delivery','')")
     db.execute(
@@ -82,7 +75,7 @@ def _queue_change(db, command, context, phase):
 
 
 def report(db, case, item, phase):
-    if phase not in LABELS:
+    if phase not in SEARCH_PHASES:
         return
     with db.transaction():
         db.execute("SELECT id FROM cases WHERE id=%s FOR KEY SHARE", (case["id"],))
@@ -94,7 +87,8 @@ def report(db, case, item, phase):
         if not active:
             return
         channels = db.execute("""
-            SELECT identity FROM channels WHERE kind='telegram' AND case_id=%s
+            SELECT h.identity FROM channels h JOIN cases c ON c.id=h.case_id
+            WHERE h.kind='telegram' AND c.id=%s AND c.origin_channel='telegram' AND c.origin_identity=h.identity
         """, (case["id"],)).fetchall()
         if not channels:
             return
@@ -108,7 +102,7 @@ def report(db, case, item, phase):
                 _queue_change(db, command, command["args"][MARKER], phase)
             else:
                 routing.queue(db, "public", target, "sendMessage", {
-                    "text": LABELS[phase][case["lang"]], MARKER: context,
+                    "text": LABELS[case["lang"]], MARKER: context,
                 }, case["id"])
 
 

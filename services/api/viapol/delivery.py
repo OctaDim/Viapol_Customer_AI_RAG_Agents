@@ -14,12 +14,13 @@ def retention_parameters(cfg):
     return limits["history_retention_days"], limits["admin_history_retention_days"]
 
 
-def record_public_delivery(db, ident, delivered_at):
+def record_public_delivery(db, ident, delivered_at=None):
     message = db.execute(
         "SELECT case_id,created_at,author FROM messages WHERE id=%s AND public", (ident,)
     ).fetchone()
     if not message or message["author"] not in {"staff", "admin"}:
         return
+    delivered_at = message["created_at"] if delivered_at is None else delivered_at
     role = "text" if message["author"] == "staff" else "administrator"
     db.execute("""
         UPDATE transfers SET answered=%s,outcome=%s

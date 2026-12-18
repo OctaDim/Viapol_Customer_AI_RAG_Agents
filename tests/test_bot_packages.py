@@ -158,10 +158,23 @@ async def check_unavailable_recipient(transport):
         api.post.assert_awaited_with("42/fail", {"lease": "test", "outcome": outcome})
 
 
+async def check_private_command_menu(transport):
+    bot = SimpleNamespace(set_my_commands=AsyncMock())
+    await transport.register_commands(bot, 2)
+    menus = bot.set_my_commands.await_args_list
+    expected = ["start", "cases"] if transport.ROLE == "public" else ["start"]
+    assert len(menus) == (2 if transport.ROLE == "public" else 1)
+    for menu in menus:
+        assert [entry.command for entry in menu.args[0]] == expected
+        assert menu.args[0][0].description.startswith("▶️ ")
+        assert menu.kwargs["scope"].type == "all_private_chats"
+
+
 CHECKS = {"prefix": check_poll_prefix, "ack_retry": check_ack_retry, "webhook_switch": check_webhook_switch,
           "webhook_lost_receipt": check_webhook_removal_survives_lost_receipt,
           "webhook_registration": check_webhook_registration_remains_in_polling_until_confirmed,
-          "stale": check_stale, "uncertain": check_uncertain, "unavailable_recipient": check_unavailable_recipient}
+          "stale": check_stale, "uncertain": check_uncertain, "unavailable_recipient": check_unavailable_recipient,
+          "private_commands": check_private_command_menu}
 
 if __name__ == "__main__":
     import runpy

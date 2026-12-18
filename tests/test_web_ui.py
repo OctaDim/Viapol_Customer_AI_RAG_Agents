@@ -7,18 +7,18 @@ import subprocess
 import sys
 import time
 from contextlib import ExitStack
-from datetime import datetime, timedelta
+from datetime import datetime
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 from uuid import uuid4
 from zoneinfo import ZoneInfo
 
 import httpx
-import pytest
 import psycopg
+import pytest
 from psycopg import sql
 
-from tests.test_telegram_processes import Providers, TOKENS, free_port, start_process
+from tests.test_telegram_processes import TOKENS, Providers, free_port, start_process
 from tests.test_telegram_processes import test_providers as provider_server
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -72,25 +72,19 @@ def browser():
 
 
 class ApiFixture:
-    settings = {
-        "allow_mode_switch": True,
-        "show_website_link": False,
-        "draft_ttl_hours": 24,
-        "pending_message_ttl_hours": 24,
-    }
-
-    def __init__(self, widget_url):
-        self.widget_url = widget_url
+    def __init__(self):
+        self.settings = {"show_website_link": False, "pending_message_ttl_hours": 24}
         self.sessions = {}
         self.active = {}
         self.messages = {}
         self.options = {}
         self.operations = {}
-        self.links = {}
         self.calls = []
+        self.attempts = []
         self.receipts = []
         self.next_message_id = 1
         self.drop_receipt_once = False
+        self.drop_request_once = False
 
     def message(self, case, author, body):
         record = {"id": self.next_message_id, "author": author, "body": body}
@@ -109,7 +103,7 @@ class ApiFixture:
         headers = {
             "Access-Control-Allow-Origin": "*",
             "Access-Control-Allow-Methods": "GET,POST,OPTIONS",
-            "Access-Control-Allow-Headers": "*",
+            "Access-Control-Allow-Headers": "Authorization, Content-Type, X-Viapol-Channel",
         }
 
         def reply(data, status=200):
@@ -157,6 +151,11 @@ class ApiFixture:
                 self.active[token] = requested
                 reply({"case": requested})
         elif path == "/v1/messages":
+            self.attempts.append(body["operation"])
+            if self.drop_request_once:
+                self.drop_request_once = False
+                route.abort()
+                return
             lookup = case, body["operation"]
             self.calls.append(dict(body))
             if lookup not in self.operations:
@@ -177,26 +176,6 @@ class ApiFixture:
             reply({"recorded": True})
         elif path.startswith("/v1/messages/"):
             reply({"accepted": (case, path.rsplit("/", 1)[1]) in self.operations})
-        elif path == "/v1/links":
-            assert body["target"] == "widget"
-            link = f"fixture-{len(self.links)}"
-            self.links[link] = {"source": token, "case": case, "confirmed": False}
-            reply({"url": self.widget_url + "/#continue=" + link})
-        elif path == "/v1/links/claim":
-            self.links[body["token"]]["claimant"] = token
-            reply({"code": "2018b007"})
-        elif path == "/v1/links/status":
-            link = self.links[body["token"]]
-            assert link["claimant"] == token
-            reply({"confirmed": True, "case": link["case"]} if link["confirmed"] else {"confirmed": False})
-        elif path == "/v1/links/confirm":
-            assert body["code"] == "2018b007"
-            link = next(link for link in self.links.values()
-                        if link["source"] == token and not link["confirmed"])
-            link["confirmed"] = True
-            self.sessions[link["claimant"]].add(link["case"])
-            self.active[link["claimant"]] = link["case"]
-            reply({"case": link["case"]})
         else:
             reply({}, 404)
 
@@ -213,113 +192,131 @@ class ApiFixture:
             route.abort()
 
 
-def test_pwa_english_comparison_idempotent_resume_and_link(browser, web_servers):
-    fixture = ApiFixture(web_servers["widget"])
+def test_pwa_english_comparison_and_lost_receipt(browser, web_servers):
+    fixture = ApiFixture()
     fixture.drop_receipt_once = True
-    with browser.new_context(viewport={"width": 1440, "height": 900}, service_workers="block") as context:
+    with browser.new_context(service_workers="block") as context:
         fixture.install(context)
         page = context.new_page()
-        page.add_init_script("""
-            if (!sessionStorage.getItem('testRuntimeReleased')) {
-                const fetchOriginal = window.fetch.bind(window);
-                const startup = new Promise(resolve => {
-                    window.resumeTestStartup = () => {
-                        sessionStorage.setItem('testRuntimeReleased', 'true');
-                        resolve();
-                    };
-                });
-                window.fetch = (resource, ...options) => resource === '/runtime.json'
-                    ? startup.then(() => fetchOriginal(resource, ...options))
-                    : fetchOriginal(resource, ...options);
-            }
-        """)
-        page.goto(web_servers["pwa"], wait_until="commit")
-        language = page.locator("#lang")
-        language.wait_for(state="attached")
-        assert language.is_disabled()
-        page.evaluate("window.resumeTestStartup()")
+        page.goto(web_servers["pwa"])
         page.get_by_label("Язык").select_option("en")
-        page.get_by_role("button", name="Search by preferences").click()
-        page.get_by_label("Travel date").fill("2027-04-01")
-        page.get_by_label("Travelers").fill("4")
-        page.get_by_label("Route or preferences").fill("Nesvizh")
-        page.get_by_role("button", name="Find trips").click()
+        assert page.locator("#manual, #params, #links").count() == 0
+        send_text(page, "Your message", "Send", "Four people in Nesvizh on April 1")
         page.get_by_role("heading", name="Trip options").wait_for()
         page.reload()
         page.get_by_role("button", name="Compare").click()
         assert page.get_by_role("table").get_by_text("125 BYN").is_visible()
+        assert len(fixture.calls) == 1
         assert fixture.calls[0]["lang"] == "en"
-        assert fixture.calls[0]["mode"] == "manual"
-        assert len(fixture.calls) == 1  # Server accepted, but the HTTP response was lost.
         assert page.get_by_text("Visit the Viapol website").count() == 0
-
-        page.get_by_role("button", name="Continue in…").click()
-        page.locator("#target").select_option("widget")
-        page.get_by_role("button", name="Create link").click()
-        with page.expect_popup() as popup:
-            page.get_by_role("link", name="Open link").click()
-        other = popup.value.frame_locator("iframe")
-        other.get_by_text("2018b007").wait_for()
-        assert other.get_by_text("Here are matching trips.").count() == 0
-        page.get_by_label("Code from the other interface").fill("2018b007")
-        page.get_by_role("button", name="Confirm", exact=True).click()
-        other.get_by_text("Here are matching trips.").wait_for(timeout=8000)
-        other.get_by_role("button", name="Хочу поехать").first.click()
-        other.get_by_text("Запрос передан.").wait_for()
-        assert fixture.calls[-1]["case"] == fixture.calls[0]["case"]
-
-        # Confirming the same case again should succeed even though its number does not change.
-        page.get_by_role("button", name="Create link").click()
-        with page.expect_popup() as repeated:
-            page.get_by_role("link", name="Open link").click()
-        same_case = repeated.value.frame_locator("iframe")
-        same_case.get_by_text("2018b007").wait_for()
-        page.get_by_label("Code from the other interface").fill("2018b007")
-        page.get_by_role("button", name="Confirm", exact=True).click()
-        same_case.locator("#claim-details").wait_for(state="hidden", timeout=6000)
-        same_case.get_by_text("Запрос передан.").wait_for()
+        assert page.locator("#history article.tourist").count() == 1
 
 
-def test_widget_mobile_offline_draft_context_and_first_show(browser, web_servers):
-    fixture = ApiFixture(web_servers["widget"])
+@pytest.mark.parametrize("channel", ["pwa", "widget"])
+def test_unsent_text_lives_only_in_open_chat_and_sent_text_recovers(browser, web_servers, channel):
+    from playwright.sync_api import expect
+
+    fixture = ApiFixture()
     with browser.new_context(viewport={"width": 390, "height": 700}, service_workers="block") as context:
         fixture.install(context)
-        page = context.new_page()
-        page.goto(web_servers["widget"])
-        opener = page.get_by_role("button", name="Подобрать поездку")
-        opener.focus()
-        page.keyboard.press("Enter")
-        iframe = page.locator("iframe")
-        bounds = iframe.bounding_box()
-        assert bounds and bounds["width"] == 390 and bounds["height"] == 700
-        chat = page.frame_locator("iframe")
-        composer = chat.get_by_role("textbox", name="Ваше сообщение")
-        chat.locator('body[data-ready]').wait_for()
+
+        def opened():
+            page = context.new_page()
+            page.goto(web_servers[channel])
+            view = page
+            if channel == "widget":
+                opener = page.get_by_role("button", name="Подобрать поездку")
+                opener.focus()
+                page.keyboard.press("Enter")
+                bounds = page.locator("iframe").bounding_box()
+                assert bounds and bounds["width"] == 390 and bounds["height"] == 700
+                view = page.frame_locator("iframe")
+            view.locator("body[data-ready]").wait_for()
+            return page, view
+
+        page, view = opened()
+        composer = view.get_by_role("textbox", name="Ваше сообщение")
         context.set_offline(True)
-        composer.fill("Несвиж, нас четверо")
-        chat.get_by_role("button", name="Отправить").click()
-        chat.get_by_text("Нет связи. Сообщение сохранено как черновик.").wait_for()
-        assert not fixture.calls
+        composer.fill("Неотправленный текст")
         context.set_offline(False)
-        chat.get_by_role("button", name="Отправить").click()
-        chat.get_by_text("Вот варианты.").wait_for()
-        assert fixture.calls[0]["context"] == "https://viapol.by/assembly/1.1.1.htm"
-        first_case = fixture.calls[0]["case"]
-        chat.get_by_role("button", name="Свернуть").click()
-        opener.wait_for()
-        assert opener.evaluate("(button) => button.getRootNode().activeElement === button")
-        fixture.message(first_case, "staff", "Встречаемся у вокзала.")
-        page.wait_for_timeout(1800)
+        expect(composer).to_have_value("Неотправленный текст")
+        assert not fixture.calls
+        if channel == "widget":
+            view.get_by_role("button", name="Свернуть").click()
+            opener = page.get_by_role("button", name="Подобрать поездку")
+            assert opener.evaluate("(button) => button.getRootNode().activeElement === button")
+            opener.click()
+            expect(composer).to_have_value("")
+        composer.fill("Черновик перед закрытием страницы")
+        page.close()
+        page, view = opened()
+        composer = view.get_by_role("textbox", name="Ваше сообщение")
+        expect(composer).to_have_value("")
+        assert view.locator("#manual, #links, #params").count() == 0
+        context.set_offline(True)
+        send_text(view, "Ваше сообщение", "Отправить", "Несвиж, нас четверо")
+        expect(view.locator("#pending")).to_contain_text("Ожидает отправки")
+        assert not fixture.calls
+        page.close()
+        context.set_offline(False)
+        fixture.drop_request_once = True
+        page, view = opened()
+        view.get_by_text("Вот варианты.").wait_for()
+        assert len(fixture.calls) == 1
+        assert fixture.attempts == [fixture.calls[0]["operation"]] * 2
+        case = fixture.calls[0]["case"]
+        if channel == "widget":
+            assert fixture.calls[0]["context"] == "https://viapol.by/assembly/1.1.1.htm"
+        fixture.message(case, "staff", "Встречаемся у вокзала.")
+        view.get_by_text("Встречаемся у вокзала.").wait_for()
         assert fixture.receipts == []
-        opener.click()
-        chat.get_by_text("Встречаемся у вокзала.").scroll_into_view_if_needed()
-        for _ in range(20):
-            if fixture.receipts:
-                break
-            page.wait_for_timeout(100)
-        assert len(fixture.receipts) == 1
-        assert fixture.receipts[0][1]["channel"] == "widget"
-        assert fixture.receipts[0][1]["case"] == first_case
+        assert view.locator("#pending article").count() == 0
+
+
+@pytest.mark.parametrize("channel", ["pwa", "widget"])
+@pytest.mark.parametrize("expired", [False, True])
+def test_pending_message_respects_expiry_and_preserves_legacy_send_queue(browser, web_servers, channel, expired):
+    from playwright.sync_api import expect
+
+    fixture = ApiFixture()
+    token, case, other, operation = "fixture-session", 102, 103, str(uuid4())
+    fixture.sessions[token] = {case, other}
+    fixture.active[token] = other
+    prefix = f"viapol:{channel}:"
+    age = 24 * 3_600_000 - (0 if expired else 60_000)
+    with browser.new_context(service_workers="block") as context:
+        fixture.install(context)
+        context.add_init_script(f"""
+            if (!localStorage.getItem('{prefix}token')) {{
+                localStorage.setItem('{prefix}token', JSON.stringify('{token}'));
+                localStorage.setItem('{prefix}activeCase', '{other}');
+                localStorage.setItem('{prefix}pending', JSON.stringify({{
+                    '{operation}': {{text: 'Нас будет четверо', lang: 'ru', case: {case}, createdAt: Date.now() - {age}}}
+                }}));
+                for (const key of ['drafts','seen','receipts']) localStorage.setItem('{prefix}' + key, '{{"old":true}}');
+            }}
+        """)
+        page = context.new_page()
+        page.goto(web_servers[channel])
+        view = page
+        if channel == "widget":
+            page.get_by_role("button", name="Подобрать поездку").click()
+            view = page.frame_locator("iframe")
+        switch = view.locator("#case-switch")
+        expect(switch).to_have_value(str(other))
+        assert fixture.calls == []
+        assert view.locator("#pending article").count() == 0
+        switch.select_option(str(case))
+        if expired:
+            expect(view.locator("#status")).to_contain_text("Введите его заново")
+            assert fixture.calls == []
+        else:
+            expect(view.locator("#history")).to_contain_text("Нас будет четверо")
+            assert [(call["case"], call["operation"]) for call in fixture.calls] == [(case, operation)]
+        storage = view.locator("body").evaluate(f"""() => ['drafts','seen','receipts'].every(
+            key => localStorage.getItem('{prefix}' + key) === null
+        ) && Object.keys(JSON.parse(localStorage.getItem('{prefix}pending'))).length === 0""")
+        assert storage
 
 
 def send_text(page, label, button, text):
@@ -369,6 +366,8 @@ hours = ["00:00-23:59"]
 excursions = "{provider_url}/schedule"
 tours = "{provider_url}/schedule"
 seasonal = "{provider_url}/schedule"
+[timeouts]
+viapol_website_seconds = 40
 [transport]
 assignment_wait_seconds = 1
 lease_seconds = 8
@@ -412,203 +411,101 @@ def check_in_employee(provider, api_url):
     provider.wait_for("staff", 700, lambda m: m["text"] == "Вы на работе и можете принимать обращения")
 
 
-def test_linked_real_api_and_staff_bot_in_ru_and_en(browser, dialogue_services):
+def open_website(context, servers, role, lang="ru"):
+    page = context.new_page()
+    page.goto(servers[role])
+    view = page
+    if role == "widget":
+        page.get_by_role("button", name="Подобрать поездку").click()
+        view = page.frame_locator("iframe")
+    view.locator("body[data-ready]").wait_for()
+    if lang == "en":
+        view.locator("#lang").select_option("en")
+    return page, view
+
+
+def test_replies_return_to_three_independent_original_channels(browser, dialogue_services):
+    from playwright.sync_api import expect
+
     provider, api_url, servers = dialogue_services
-    widget_url, pwa_url = servers["widget"], servers["pwa"]
     check_in_employee(provider, api_url)
-    with browser.new_context(viewport={"width": 768, "height": 800}, service_workers="block") as context:
+    with browser.new_context(service_workers="block") as context:
         context.route(re.compile(r"^https?://(?!127\.0\.0\.1(?=[:/]))"), lambda route: route.abort())
-        widget = context.new_page()
-        widget.goto(widget_url)
-        widget.get_by_role("button", name="Подобрать поездку").click()
-        chat = widget.frame_locator("iframe")
-        chat.locator('body[data-ready]').wait_for()
-        send_text(chat, "Ваше сообщение", "Отправить", f"Несвиж, нас 4 {provider.day}")
-        chat.get_by_role("button", name="Хочу поехать").first.wait_for()
+        _, widget = open_website(context, servers, "widget")
+        _, pwa = open_website(context, servers, "pwa", "en")
+        send_text(widget, "Ваше сообщение", "Отправить", f"Несвиж, нас 4 {provider.day}")
+        widget.get_by_role("button", name="Хочу поехать").first.click()
+        ru = provider.wait_for("staff", 700, lambda m: m["text"].startswith("Просьба:") and "Участники: 4" in m["text"])[0]
+        send_text(pwa, "Your message", "Send", f"Mir, 2 adults {provider.day}")
+        pwa.get_by_role("button", name="I want to go").first.click()
+        en = provider.wait_for("staff", 700, lambda m: m["text"].startswith("Request:"))[0]
+        provider.push("public", 101, f"Несвиж, нас 3 {provider.day}")
+        card = provider.wait_for("public", 101, lambda m: provider.day in m["text"] and "reply_markup" in m)[0]
+        provider.push("public", 101, callback=card["reply_markup"]["inline_keyboard"][0][0]["callback_data"])
+        tg = provider.wait_for("staff", 700, lambda m: m["text"].startswith("Просьба:") and "Участники: 3" in m["text"])[0]
+        assert len({record["message_thread_id"] for record in (ru, en, tg)}) == 3
 
-        en = context.new_page()
-        en.goto(pwa_url)
-        en.get_by_label("Язык").select_option("en")
-        send_text(en, "Your message", "Send", f"Mir, 2 adults {provider.day}")
-        en.get_by_role("button", name="I want to go").first.wait_for()
-        en.get_by_role("textbox", name="Your message").fill("My draft for Mir")
+        replies = ("Сбор в гостинице", "Meet at the station", "Сбор у касс")
+        for summary, reply in zip((ru, en, tg), replies, strict=True):
+            provider.push("staff", 700, reply, topic=summary["message_thread_id"])
+        expect(widget.locator("#history")).to_contain_text(replies[0])
+        expect(pwa.locator("#history")).to_contain_text(replies[1])
+        provider.wait_for("public", 101, lambda m: replies[2] in m["text"])
+        for view, foreign in ((widget, replies[1:]), (pwa, (replies[0], replies[2]))):
+            assert all(view.get_by_text(text, exact=False).count() == 0 for text in foreign)
+        assert not any(text in fields.get("text", "") for text in replies[:2]
+                       for role, _, fields in provider.sent if role == "public")
 
-        chat.get_by_role("button", name="Продолжить в…").click()
-        chat.locator("#target").select_option("pwa")
-        chat.get_by_role("button", name="Создать ссылку").click()
-        with widget.expect_popup() as popup:
-            chat.get_by_role("link", name="Открыть ссылку").click()
-        linked = popup.value
-        linked.locator("#claim-details").wait_for()
-        assert linked.get_by_text(f"Несвиж, нас 4 {provider.day}", exact=False).count() == 0
-        code = linked.locator("#claim-code").text_content()
-        chat.get_by_label("Код из нового интерфейса").fill(code)
-        chat.get_by_role("button", name="Подтвердить", exact=True).click()
-        linked.get_by_text(f"Несвиж, нас 4 {provider.day}", exact=False).wait_for(timeout=8000)
-        assert linked.get_by_role("textbox", name="Your message").input_value() == ""
-
-        en.bring_to_front()
-        en.get_by_role("button", name="I want to go").first.click()
-        en.get_by_text("I’m passing", exact=False).wait_for()
-        assert en.get_by_role("textbox", name="Your message").input_value() == "My draft for Mir"
-        en.close()
-        widget.bring_to_front()
-        chat.get_by_role("button", name="Продолжить в…").click()
-        chat.get_by_role("button", name="Хочу поехать").first.click()
-        chat.get_by_text("Передаю выбранный выезд", exact=False).wait_for()
-        ru_summary = provider.wait_for("staff", 700, lambda m: m["text"].startswith("Просьба:"))[0]
-        en_summary = provider.wait_for("staff", 700, lambda m: m["text"].startswith("Request:"))[0]
-        assert ru_summary["message_thread_id"] != en_summary["message_thread_id"]
-        chat.get_by_role("button", name="Свернуть").click()
-        linked.bring_to_front()
-        provider.push("staff", 700, "Место сбора у гостиницы.", topic=ru_summary["message_thread_id"])
-        provider.push("staff", 700, "Meet at the station.", topic=en_summary["message_thread_id"])
-        linked.get_by_role("button", name="New reply from staff in conversation #", exact=False).wait_for()
-        linked.get_by_text("Место сбора у гостиницы.", exact=False).scroll_into_view_if_needed()
-        initial_receipt = provider.wait_for("staff", 700, lambda message:
-            message.get("message_thread_id") == ru_summary["message_thread_id"]
-            and message["text"] == "Показано в PWA")
-        assert len(initial_receipt) == 1
-        widget.bring_to_front()
-        widget.get_by_role("button", name="Подобрать поездку").click()
-        chat.get_by_text("Место сбора у гостиницы.", exact=False).scroll_into_view_if_needed()
-        with provider.changed:
-            assert provider.changed.wait_for(lambda: any(
-                bot == "staff" and method == "editMessageText"
-                and message.get("message_thread_id") == ru_summary["message_thread_id"]
-                and message.get("text") == "Показано в виджете и PWA"
-                for bot, method, message in provider.sent
-            ), timeout=12)
-        assert linked.get_by_text("Meet at the station.", exact=False).count() == 0
-        linked.bring_to_front()
-        linked.get_by_role("button", name="New reply from staff in conversation #", exact=False).click()
-        linked.get_by_text("Meet at the station.", exact=False).wait_for()
-        assert linked.get_by_text("Место сбора у гостиницы.", exact=False).count() == 0
-        assert linked.get_by_role("textbox", name="Your message").input_value() == "My draft for Mir"
-
-
-def test_telegram_departure_handoff_reaches_staff_and_both_linked_web_chats(browser, dialogue_services):
-    provider, api_url, servers = dialogue_services
-    provider.day = (datetime.now(ZoneInfo("Europe/Minsk")).date() + timedelta(days=1)).isoformat()
-    request = "Хочу на завтра на экскурсию 2 человека"
-    provider.push("public", 101, request)
-    navigation = provider.wait_for("public", 101, lambda m: any(
-        button.get("callback_data", "").startswith("/continue ")
-        for row in m.get("reply_markup", {}).get("inline_keyboard", []) for button in row
-    ))[0]
-    buttons = {button["text"]: button["callback_data"]
-               for row in navigation["reply_markup"]["inline_keyboard"] for button in row}
-    card = provider.wait_for("public", 101, lambda m: provider.day in m["text"] and "reply_markup" in m)[0]
-    provider.push("public", 101, callback=card["reply_markup"]["inline_keyboard"][0][0]["callback_data"])
-
-    admin_summary = provider.wait_for("staff", 800, lambda m: m["text"].startswith("Просьба:"))[0]
-    assert provider.day in admin_summary["text"] and "Участники: 2" in admin_summary["text"]
-    assert "Ориентир ответа" in admin_summary["text"]
-    assert not any(role == "staff" and args.get("chat_id") == 700 for role, _, args in provider.sent)
-    acknowledgement = "Сотрудник Виаполя получил ваше обращение."
-    provider.wait_for("public", 101, lambda m: m["text"] == acknowledgement)
-
-    with browser.new_context(viewport={"width": 768, "height": 800}, service_workers="block") as context:
-        context.route(re.compile(r"^https?://(?!127\.0\.0\.1(?=[:/]))"), lambda route: route.abort())
-        chats = []
-        for role, label in (("pwa", "Продолжить в приложении"), ("widget", "Продолжить на сайте")):
-            provider.push("public", 101, callback=buttons[label])
-            link = provider.wait_for("public", 101, lambda m: m["text"].startswith(servers[role]))[0]["text"]
-            page = context.new_page()
-            assert page.goto(link).ok
-            chat = page.frame_locator("iframe") if role == "widget" else page
-            chat.locator("#claim-details").wait_for()
-            history_entry = chat.locator("#history article.tourist").filter(has_text=request)
-            assert history_entry.count() == 0
-            code = chat.locator("#claim-code").text_content()
-            provider.push("public", 101, f"/confirm {code}")
-            history_entry.wait_for()
-            chat.locator("#history article.system").filter(has_text=acknowledgement).wait_for()
-            chats.append(chat)
-
-        check_in_employee(provider, api_url)
-        summary = provider.wait_for("staff", 700, lambda m: m["text"].startswith("Просьба:"))[0]
-        assert provider.day in summary["text"] and "Участники: 2" in summary["text"]
-        assert summary["text"].splitlines()[-1] == admin_summary["text"].splitlines()[-1]
-        answer = "Место сбора у касс."
-        provider.push("staff", 700, answer, topic=summary["message_thread_id"])
-        provider.wait_for("public", 101, lambda m: answer in m["text"])
-        for chat in chats:
-            chat.get_by_text(answer, exact=False).wait_for()
-
-        followup = "Подойдём за десять минут."
-        send_text(chats[-1], "Ваше сообщение", "Отправить", followup)
-        forwarded = provider.wait_for("staff", 700, lambda m: m["text"] == followup)
-        assert [m["message_thread_id"] for m in forwarded] == [summary["message_thread_id"]]
-        assert len(provider.wait_for("public", 101, lambda m: m["text"] == acknowledgement)) == 1
+        context.set_offline(True)
+        replay = ("Ответ после обрыва один", "Ответ после обрыва два")
+        for summary in (ru, en):
+            for suffix in replay:
+                provider.push("staff", 700, suffix, topic=summary["message_thread_id"])
+        context.set_offline(False)
+        for view in (widget, pwa):
+            expect(view.locator("#history article.staff").last).to_contain_text(replay[1])
+            entries = view.locator("#history article.staff").all_text_contents()
+            assert sum(replay[0] in entry for entry in entries) == 1
+            assert sum(replay[1] in entry for entry in entries) == 1
+            assert entries[-2].endswith(replay[0]) and entries[-1].endswith(replay[1])
+        assert not any("/shown" in str(args.get("reply_markup", "")) for _, _, args in provider.sent)
 
 
 @pytest.mark.parametrize("language,telegram_id", [("ru", 101), ("en", 102)])
-def test_real_processes_stream_into_telegram_widget_and_pwa(browser, dialogue_services, language, telegram_id):
+def test_real_processes_show_one_catalog_status_in_each_channel(browser, dialogue_services, language, telegram_id):
+    from playwright.sync_api import expect
+
     provider, _, servers = dialogue_services
     en = language == "en"
     text = ("Nesvizh, 2 adults on " if en else "Несвиж, нас 2 ") + provider.day
     final = "Here are matching departures." if en else "Вот подходящие выезды."
-    provider.push("public", telegram_id, "/continue")
-    menu = provider.wait_for("public", telegram_id, lambda msg: "reply_markup" in msg)[0]
-    actions = {button["callback_data"] for row in menu["reply_markup"]["inline_keyboard"] for button in row}
-
+    label = "Checking dates and availability." if en else "Проверяю даты и свободные места."
+    provider.schedule_released.clear()
+    provider.schedule_photo = "https://viapol.by/test-photo.png"
     with browser.new_context(service_workers="block") as context:
         context.route(re.compile(r"^https?://(?!127\.0\.0\.1(?=[:/]))"), lambda route: route.abort())
-        chats = []
-        for role in ("pwa", "widget"):
-            action = f"/continue {role}"
-            assert action in actions
-            provider.push("public", telegram_id, callback=action)
-            link = provider.wait_for("public", telegram_id, lambda msg: msg["text"].startswith(servers[role]))[0]["text"]
-            page = context.new_page()
-            assert page.goto(link).ok
-            chat = page.frame_locator("iframe") if role == "widget" else page
-            chat.locator("#claim-details").wait_for()
-            provider.push("public", telegram_id, f"/confirm {chat.locator('#claim-code').text_content()}")
-            chat.locator("#claim-details").wait_for(state="hidden")
-            chats.append((role, page, chat))
-
-        def rendered(method):
-            return [args for role, sent, args in provider.sent if role == "public" and sent == method
-                    and args["chat_id"] == telegram_id and args.get("text", "").startswith(final[:8])]
-
-        provider.release_model_chunk.clear()
-        provider.release_model_end.clear()
+        context.route(provider.schedule_photo, lambda route: route.fulfill(
+            content_type="image/svg+xml", body='<svg xmlns="http://www.w3.org/2000/svg" width="3" height="3"/>'))
+        chats = [open_website(context, servers, role, language)[1] for role in ("widget", "pwa")]
         provider.push("public", telegram_id, text)
         try:
-            with provider.changed:
-                assert provider.changed.wait_for(lambda: bool(rendered("sendMessageDraft")), timeout=22), (
-                    provider.model_calls, [(method, args.get("text")) for role, method, args in provider.sent
-                                           if role == "public" and args.get("chat_id") == telegram_id]
-                )
-                first, = rendered("sendMessageDraft")
-                assert len(first["text"]) == 8 and not rendered("sendMessage")
-                assert "reply_markup" not in first
-            for _, _, chat in chats:
-                draft = chat.locator("#history article[data-draft]")
-                draft.wait_for()
-                assert len(draft.all()) == 1 and final[:8] in draft.text_content()
-                assert chat.locator("#history article.ai[data-id]").count() == 0
-            assert not any(provider.day in fields.get("text", "") and "reply_markup" in fields
-                           for role, method, fields in provider.sent if role == "public" and method == "sendMessage")
-            provider.release_model_chunk.set()
-            with provider.changed:
-                assert provider.changed.wait_for(lambda: len(rendered("sendMessageDraft")) >= 2, timeout=8)
-                assert {entry["draft_id"] for entry in rendered("sendMessageDraft")} == {first["draft_id"]}
-            for _, _, chat in chats:
-                chat.locator("#history article[data-draft]").filter(has_text=final[:16]).wait_for()
+            for view in chats:
+                send_text(view, "Your message" if en else "Ваше сообщение", "Send" if en else "Отправить", text)
+            assert len(provider.wait_for("public", telegram_id, lambda msg: msg["text"] == label)) == 1
+            for view in chats:
+                expect(view.locator("#status")).to_have_text(label, timeout=12000)
+                assert view.locator("#history article.ai").count() == 0
+                assert view.locator("#options article").count() == 0
+            assert not any(method in {"sendMessageDraft", "sendPhoto"} for _, method, _ in provider.sent)
         finally:
-            provider.release_model_chunk.set()
-            provider.release_model_end.set()
-
+            provider.schedule_released.set()
         assert len(provider.wait_for("public", telegram_id, lambda msg: msg["text"].startswith(final))) == 1
-        for role, page, chat in chats:
-            history = chat.locator("#history article.ai[data-id]").filter(has_text=final)
-            history.wait_for()
-            assert history.count() == 1 and chat.locator("#history article[data-draft]").count() == 0
-            page.reload()
-            if role == "widget":
-                page.get_by_role("button", name=re.compile(r"Подобрать поездку|Find a trip")).click()
-            history.wait_for()
-            assert history.count() == 1 and chat.locator("#history article[data-draft]").count() == 0
+        for view in chats:
+            expect(view.locator("#history article.ai").filter(has_text=final)).to_have_count(1)
+            expect(view.locator("#status")).to_have_text("")
+            expect(view.locator("#options img").first).to_have_attribute("src", provider.schedule_photo)
+        with provider.changed:
+            assert provider.changed.wait_for(lambda: any(method == "sendPhoto" for _, method, _ in provider.sent), timeout=12)
+            methods = [method for role, method, args in provider.sent if role == "public" and args.get("chat_id") == telegram_id]
+        assert methods.count("deleteMessage") == 1 and "sendMessageDraft" not in methods
+        assert methods.index("deleteMessage") < methods.index("sendPhoto")

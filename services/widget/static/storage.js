@@ -31,6 +31,7 @@ export function browserStore(role) {
 
   // Preserve the one anonymous session created by the previous web clients.
   try {
+    for (const name of ['drafts', 'receipts', 'seen']) localStorage.removeItem(prefix + name);
     if (!localStorage.getItem(prefix + 'session-migrated')) {
       const session = localStorage.getItem('session');
       if (!read('token') && session) write('token', session);

@@ -185,6 +185,7 @@ def test_interrupted_migration_rolls_back_and_keeps_the_intended_target(installa
             db.execute("INSERT INTO inbox(bot,seq,event) VALUES ('staff','91','{}')")
             other = db.execute("INSERT INTO cases(lang) VALUES ('en') RETURNING id").fetchone()["id"]
             db.execute("INSERT INTO topics(staff_id,case_id,thread) VALUES (701,%s,32)", (other,))
+            db.execute("INSERT INTO channels VALUES ('telegram','202',%s)", (other,))
             db.execute("""
                 INSERT INTO outbox(bot,method,args,case_id,target)
                 VALUES ('public','sendMessage','{"text":"Fixture reply"}',%s,202)

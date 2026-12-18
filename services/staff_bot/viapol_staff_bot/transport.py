@@ -5,8 +5,9 @@ import httpx
 from aiogram import Bot
 from aiogram.client.session.aiohttp import AiohttpSession
 from aiogram.client.telegram import TelegramAPIServer
-from aiogram.exceptions import TelegramAPIError, TelegramBadRequest, TelegramForbiddenError, TelegramNetworkError, TelegramServerError
+from aiogram.exceptions import ClientDecodeError, TelegramAPIError, TelegramBadRequest, TelegramForbiddenError, TelegramNetworkError, TelegramServerError
 from aiogram.methods import AnswerCallbackQuery, CreateForumTopic, EditMessageText, PinChatMessage, SendMessage, SendPhoto
+from aiogram.types import BotCommand, BotCommandScopeAllPrivateChats
 
 from .settings import load
 
@@ -181,6 +182,14 @@ async def deliver(bot, api, cfg):
             await asyncio.sleep(cfg["retry_seconds"])
 
 
+async def register_commands(bot, timeout):
+    try:
+        await bot.set_my_commands([BotCommand(command="start", description="▶️ Старт")],
+                                  scope=BotCommandScopeAllPrivateChats(), request_timeout=timeout)
+    except (ClientDecodeError, TelegramAPIError):
+        log.warning("Telegram command menu unavailable")
+
+
 async def run():
     bootstrap = load()
     base_url = bootstrap.api_url + "/internal/"
@@ -199,6 +208,7 @@ async def run():
         server = TelegramAPIServer.from_base(cfg["telegram_url"].rstrip("/"))
         session = AiohttpSession(api=server, timeout=cfg["request_timeout_seconds"])
         async with Bot(bootstrap.bot_token, session=session) as bot, asyncio.TaskGroup() as tasks:
+            tasks.create_task(register_commands(bot, cfg["request_timeout_seconds"]))
             tasks.create_task(receive(bot, api, retry_seconds=cfg["retry_seconds"]))
             for _ in range(cfg["delivery_concurrency"]):
                 tasks.create_task(deliver(bot, api, cfg))

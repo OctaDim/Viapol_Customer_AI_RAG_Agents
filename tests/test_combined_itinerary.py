@@ -11,7 +11,7 @@ from sqlalchemy.exc import DBAPIError
 from services.api.viapol import availability, migrate, routing, store
 from tests.test_confirm_departure import NEXT, START, row
 from tests.test_telegram_isolation import client as client  # noqa: PLC0414
-from tests.test_web_journey import link, new_session
+from tests.test_web_journey import legacy_schema, new_session, second_case
 
 
 def archive(db, *cases):
@@ -24,12 +24,10 @@ def archive(db, *cases):
 
 
 def test_expiry_revokes_archived_reply_without_affecting_surviving_case(client):
-    first, widget = new_session(client, "widget")
-    second, pwa = new_session(client, "pwa")
+    first, pwa = new_session(client, "pwa")
+    second = second_case(pwa, "pwa")
     _, alone = new_session(client, "pwa")
     mir = row(NEXT) | {"title": "Мир", "route": "Мир"}
-    assert link(client, widget, pwa, "pwa") == first
-    assert link(client, pwa, alone, "pwa") == first
     with store.connect() as db:
         db.execute("UPDATE cases SET state=%s WHERE id=%s", (Jsonb({"chosen": mir}), second))
         ident, message = archive(db, first, second)
@@ -49,7 +47,7 @@ def test_expiry_revokes_archived_reply_without_affecting_surviving_case(client):
         assert db.execute("SELECT state FROM cases WHERE id=%s", (second,)).fetchone()["state"] == {"chosen": mir}
 
 
-def test_migration_retires_active_selection_and_preserves_bookings_and_reply_scope(client):
+def test_migration_retires_active_selection_and_preserves_bookings_and_reply_scope(client, monkeypatch):
     options = Config()
     options.set_main_option("script_location", str(migrate.DIRECTORY))
     dsn = os.environ["VIAPOL_DATABASE_URL"]
@@ -60,46 +58,53 @@ def test_migration_retires_active_selection_and_preserves_bookings_and_reply_sco
             command.downgrade(options, revision)
             connection.commit()
 
-    downgrade("0021_remove_manual_settings")
-    first, widget = new_session(client, "widget")
-    second, pwa = new_session(client, "pwa")
-    assert link(client, widget, pwa, "pwa") == first
-    chosen = row(START) | {"title": "Несвиж"}
-    with store.connect() as db:
-        ident, message = archive(db, first, second)
-        state = {"chosen": chosen, "people": 2, "combine": True, "selected_departures": [chosen],
-                 "options_scope": ident, "options": [chosen]}
-        db.execute("UPDATE cases SET state=%s WHERE id=%s", (Jsonb(state), second))
-        db.execute("INSERT INTO bookings(case_id,status,number,departure) VALUES (%s,'booked','fixture',%s)",
-                   (second, Jsonb(chosen)))
-        cfg = store.config(db)
-        cfg["itinerary"]["minimum_connection_minutes"] = 45
-        cfg["exchange_rates"] = {"endpoint": "https://fixture.invalid/rates"}
-        cfg["timeouts"]["exchange_rates_seconds"] = 7
-        db.execute("UPDATE settings SET value=%s", (Jsonb(cfg),))
-    store.setup()
-    with store.connect() as db:
-        assert migrate.revisions(db) == [migrate.head()]
-        state = db.execute("SELECT state FROM cases WHERE id=%s", (second,)).fetchone()["state"]
-        assert state == {"chosen": chosen, "people": 2, "archived_selections": [chosen]}
-        assert db.execute("SELECT departure FROM bookings WHERE case_id=%s", (second,)).fetchone() == {
-            "departure": chosen,
-        }
-        cfg = store.config(db)
-        assert cfg["itinerary"] == {"recommended_options": 3}
-        assert "exchange_rates" not in cfg and "exchange_rates_seconds" not in cfg["timeouts"]
-        cfg["staff"]["telegram_ids"] = [700]
-        db.execute("UPDATE settings SET value=%s", (Jsonb(cfg),))
-        store.sync_staff(db, cfg)
-        case = db.execute("SELECT * FROM cases WHERE id=%s", (second,)).fetchone()
-        routing.handoff(db, case, state, "/staff", cfg)
-        availability.deliver_pending(db, cfg, [700])
-        summary, = db.execute("""
-            SELECT args->>'text' AS body FROM outbox WHERE bot='staff' AND target=700 AND transfer IS NOT NULL
-        """).fetchall()
-        assert "Несвиж" in summary["body"] and "Совместный маршрут" not in summary["body"]
-    history = client.get(f"/v1/history?case={second}", headers=pwa).json()
-    assert message in {item["id"] for item in history["messages"]}
-    assert history["options"] == []
-    with pytest.raises(DBAPIError, match="scoped replies cannot be preserved"):
-        downgrade("0019_installation_identity")
+    token = "legacy-pwa-origin"
+    identity = store.digest(token)
+    pwa = {"Authorization": "Bearer " + token}
+    with legacy_schema(monkeypatch, "0021_remove_manual_settings"):
+        chosen = row(START) | {"title": "Несвиж"}
+        with store.connect() as db:
+            first, second = [row["id"] for row in db.execute("INSERT INTO cases(lang) VALUES ('ru'),('ru') RETURNING id")]
+            db.execute("INSERT INTO web_sessions VALUES (%s,'pwa')", (identity,))
+            db.execute("INSERT INTO channels VALUES ('web',%s,%s)", (identity, second))
+            db.execute("INSERT INTO memberships VALUES ('web',%s,%s)", (identity, first))
+            db.execute("INSERT INTO settings(value) VALUES (%s)", (Jsonb(store.initial_settings()),))
+            ident, message = archive(db, first, second)
+            state = {"chosen": chosen, "people": 2, "combine": True, "selected_departures": [chosen],
+                     "options_scope": ident, "options": [chosen]}
+            db.execute("UPDATE cases SET state=%s WHERE id=%s", (Jsonb(state), second))
+            db.execute("INSERT INTO bookings(case_id,status,number,departure) VALUES (%s,'booked','fixture',%s)",
+                       (second, Jsonb(chosen)))
+            cfg = store.config(db)
+            cfg["itinerary"]["minimum_connection_minutes"] = 45
+            cfg["exchange_rates"] = {"endpoint": "https://fixture.invalid/rates"}
+            cfg["timeouts"]["exchange_rates_seconds"] = 7
+            db.execute("UPDATE settings SET value=%s", (Jsonb(cfg),))
+        with pytest.raises(DBAPIError, match="scoped replies cannot be preserved"):
+            downgrade("0019_installation_identity")
+        store.setup()
+        with store.connect() as db:
+            assert migrate.revisions(db) == [migrate.head()]
+            state = db.execute("SELECT state FROM cases WHERE id=%s", (second,)).fetchone()["state"]
+            assert state == {"chosen": chosen, "people": 2, "archived_selections": [chosen]}
+            assert db.execute("SELECT departure FROM bookings WHERE case_id=%s", (second,)).fetchone() == {
+                "departure": chosen,
+            }
+            cfg = store.config(db)
+            assert cfg["itinerary"] == {"recommended_options": 3}
+            assert "exchange_rates" not in cfg and "exchange_rates_seconds" not in cfg["timeouts"]
+            cfg["staff"]["telegram_ids"] = [700]
+            db.execute("UPDATE settings SET value=%s", (Jsonb(cfg),))
+            store.sync_staff(db, cfg)
+            case = db.execute("SELECT * FROM cases WHERE id=%s", (second,)).fetchone()
+            routing.handoff(db, case, state, "/staff", cfg)
+            availability.deliver_pending(db, cfg, [700])
+            summary, = db.execute("""
+                SELECT args->>'text' AS body FROM outbox WHERE bot='staff' AND target=700 AND transfer IS NOT NULL
+            """).fetchall()
+            assert "Несвиж" in summary["body"] and "Совместный маршрут" not in summary["body"]
+        history = client.get(f"/v1/history?case={second}", headers=pwa).json()
+        assert message in {item["id"] for item in history["messages"]}
+        assert history["options"] == []
+        with pytest.raises(RuntimeError, match="Restore a verified database snapshot"):
+            downgrade("0022_retire_catalog_options")

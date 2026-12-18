@@ -68,7 +68,6 @@ def prepare(db, record, verified, staff_chats):
     db.execute("DELETE FROM web_sessions")
     db.execute("DELETE FROM memberships WHERE kind='web'")
     db.execute("DELETE FROM channels WHERE kind='web'")
-    db.execute("DELETE FROM links")
     expire_cases(db, cfg)
     db.execute("""
         WITH invalid AS (

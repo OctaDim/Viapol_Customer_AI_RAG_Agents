@@ -35,7 +35,7 @@ def local_defaults(*, include_local=True):
     from .admin_settings import merge
 
     for p in sorted((ROOT / "config/local").glob("*.toml")):
-        data = merge(data, tomllib.loads(p.read_text(encoding="utf-8")))
+        data = merge(data, remove_retired_settings(tomllib.loads(p.read_text(encoding="utf-8"))))
     return data
 
 
@@ -59,8 +59,12 @@ def initial_settings():
 
 def remove_retired_settings(settings):
     filtered = {key: value for key, value in settings.items() if key != "exchange_rates"}
+    conversation = filtered.get("conversation")
+    handoff = filtered.get("handoff", {})
+    if isinstance(conversation, dict) and "draft_ttl_hours" in conversation and isinstance(handoff, dict):
+        filtered["handoff"] = {"staff_draft_ttl_hours": conversation["draft_ttl_hours"], **handoff}
     retired = {
-        "conversation": {"manual_group_sizes", "allow_mode_switch"},
+        "conversation": {"manual_group_sizes", "allow_mode_switch", "draft_ttl_hours", "link_ttl_minutes"},
         "itinerary": {"allow_same_day", "minimum_connection_minutes", "allow_change_of_location"},
         "timeouts": {"exchange_rates_seconds"},
     }
@@ -212,6 +216,8 @@ def password_ok(value, encoded):
 
 
 def message(db, case_id, author, body, public=True, actor=None, *, primary_answer=False):
+    if public:
+        db.execute("SELECT id FROM cases WHERE id=%s FOR NO KEY UPDATE", (case_id,))
     if public and author in {"staff","admin"}:
         # Cross-case browser notifications need an ID ordered with visible commits.
         db.execute("SELECT pg_advisory_xact_lock(58291341)")
@@ -226,13 +232,19 @@ def channel_case(db, kind, identity, lang):
 
     # Serialise creation and updates for the same external identity.
     db.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s,0))", (kind + ":" + identity,))
+    channel = "telegram" if kind == "telegram" else db.execute(
+        "SELECT channel FROM web_sessions WHERE identity=%s", (identity,)
+    ).fetchone()["channel"]
     retention = retention_parameters(config(db))
     case = db.execute(f"""
         SELECT c.* FROM cases c JOIN channels h ON c.id=h.case_id
-        WHERE h.kind=%s AND h.identity=%s AND ({CASE_NOT_EXPIRED}) FOR UPDATE OF c
-    """, (kind, identity, *retention)).fetchone()
+        WHERE h.kind=%s AND h.identity=%s AND c.origin_channel=%s AND c.origin_identity=h.identity
+            AND ({CASE_NOT_EXPIRED}) FOR UPDATE OF c
+    """, (kind, identity, channel, *retention)).fetchone()
     if case is None:
-        case = db.execute("INSERT INTO cases(lang) VALUES(%s) RETURNING *", (lang,)).fetchone()
+        case = db.execute("""
+            INSERT INTO cases(lang,origin_channel,origin_identity) VALUES(%s,%s,%s) RETURNING *
+        """, (lang,channel,identity)).fetchone()
         db.execute("""
             INSERT INTO channels VALUES(%s,%s,%s)
             ON CONFLICT (kind,identity) DO UPDATE SET case_id=excluded.case_id

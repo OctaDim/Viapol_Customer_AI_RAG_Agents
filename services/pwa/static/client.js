@@ -5,8 +5,9 @@ export class ApiError extends Error {
   }
 }
 
-async function response(base, path, token, {data, signal} = {}) {
+async function response(base, path, token, channel, {data, signal} = {}) {
   const headers = new Headers();
+  headers.set('X-Viapol-Channel', channel);
   if (token) headers.set('Authorization', `Bearer ${token}`);
   if (data !== undefined) headers.set('Content-Type', 'application/json');
   const result = await fetch(base + path, {
@@ -20,13 +21,13 @@ async function response(base, path, token, {data, signal} = {}) {
   return result;
 }
 
-export function createClient(base, getToken) {
+export function createClient(base, getToken, channel) {
   return {
     async json(path, data) {
-      return (await response(base, path, getToken(), {data})).json();
+      return (await response(base, path, getToken(), channel, {data})).json();
     },
     async stream(path, signal, eventHandler) {
-      const result = await response(base, path, getToken(), {signal});
+      const result = await response(base, path, getToken(), channel, {signal});
       const decoder = new TextDecoder();
       let buffer = '';
       for await (const chunk of result.body) {

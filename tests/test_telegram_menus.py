@@ -46,13 +46,17 @@ def test_tourist_start_uses_a_persistent_menu_and_legacy_button_asks_about_the_t
     assert start["text"] == welcome
     menu = start["reply_markup"]
     assert menu["is_persistent"]
-    assert menu["keyboard"] == [[{"text": requests}]]
+    start_button = "▶️ Start" if language == "en" else "▶️ Старт"
+    assert menu["keyboard"] == [[{"text": start_button}, {"text": requests}]]
     assert "inline_keyboard" not in menu
     with store.connect() as db:
         count = db.execute("SELECT count(*) FROM messages WHERE author='tourist'").fetchone()["count"]
         assert count == 0
 
-    incoming(client, "public", 2, 120, parameters, lang=language)
+    incoming(client, "public", 2, 120, start_button, lang=language)
+    assert outgoing(client, "public") == [start]
+
+    incoming(client, "public", 3, 120, parameters, lang=language)
     [question] = outgoing(client, "public")
     expected = "Which trip would you like to plan or discuss?" if language == "en" else "Какую поездку хотите подобрать или обсудить?"
     assert question["text"].startswith(expected)
@@ -63,8 +67,9 @@ def test_tourist_start_uses_a_persistent_menu_and_legacy_button_asks_about_the_t
 def test_requests_keyboard_opens_the_same_accessible_cases_as_command(client):
     with store.connect() as db:
         first = store.channel_case(db, "telegram", "120", "ru")["id"]
-        second = db.execute("INSERT INTO cases(lang) VALUES ('ru') RETURNING id").fetchone()["id"]
-        db.execute("INSERT INTO memberships(kind,identity,case_id) VALUES ('telegram','120',%s)", (second,))
+        second = db.execute("""
+            INSERT INTO cases(lang,origin_channel,origin_identity) VALUES ('ru','telegram','120') RETURNING id
+        """).fetchone()["id"]
         store.channel_case(db, "telegram", "121", "ru")
     incoming(client, "public", 1, 120, "/cases")
     incoming(client, "public", 2, 120, "Мои обращения")
@@ -81,9 +86,10 @@ def test_requests_keyboard_opens_the_same_accessible_cases_as_command(client):
 def test_previous_case_combine_button_never_changes_the_new_current_case(client):
     with store.connect() as db:
         source = store.channel_case(db, "telegram", "120", "ru")["id"]
-        target, current = [row["id"] for row in db.execute("INSERT INTO cases(lang) VALUES ('ru'),('ru') RETURNING id")]
-        for case in (target, current):
-            db.execute("INSERT INTO memberships VALUES ('telegram','120',%s)", (case,))
+        target, current = [row["id"] for row in db.execute("""
+            INSERT INTO cases(lang,origin_channel,origin_identity) VALUES
+                ('ru','telegram','120'),('ru','telegram','120') RETURNING id
+        """)]
     incoming(client, "public", 1, 120, f"/switch {current}")
     outgoing(client, "public")
     incoming(client, "public", 2, 120, f"/combine {source} {target}", callback=True)
@@ -91,6 +97,7 @@ def test_previous_case_combine_button_never_changes_the_new_current_case(client)
     assert "Объединение обращений больше недоступно" in result["text"]
     with store.connect() as db:
         assert db.execute("SELECT id FROM combined_itineraries").fetchone() is None
+        assert db.execute("SELECT case_id FROM channels WHERE identity='120'").fetchone()["case_id"] == current
 
 
 def test_obsolete_staff_button_gets_visible_feedback_in_its_original_topic(client):

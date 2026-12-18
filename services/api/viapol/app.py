@@ -46,7 +46,7 @@ class CurrentWebOrigins:
             return
         allowed = [origin] if await run_in_threadpool(self.allowed, origin) else []
         cors = CORSMiddleware(self.app, allow_origins=allowed,
-                              allow_headers=['Authorization','Content-Type','Idempotency-Key','Last-Event-ID'],
+                              allow_headers=['Authorization','Content-Type','Idempotency-Key','Last-Event-ID','X-Viapol-Channel'],
                               allow_methods=['GET','POST'])
         await cors(scope, receive, send)
 
@@ -348,8 +348,6 @@ def ack(bot:Bot,command:int,body:Ack):
         if body.message_id is not None:
             from .failure_cycles import receipt
             receipt(db,command,body.message_id)
-            from .web_receipts import acknowledge
-            acknowledge(db,cmd,body.message_id)
             if bot == 'staff':
                 from .knowledge import acknowledge_incident
                 acknowledge_incident(db, command, body.message_id)

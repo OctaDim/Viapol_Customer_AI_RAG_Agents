@@ -16,7 +16,6 @@ export function translatePage(t) {
   $('text').placeholder = t('placeholder');
   $('history').setAttribute('aria-label', t('history'));
   $('notices').setAttribute('aria-label', t('notices'));
-  $('channel-panel').setAttribute('aria-label', t('continue'));
   $('case-switch').setAttribute('aria-label', t('cases'));
   $('comparison').setAttribute('aria-label', t('compare'));
 }

@@ -155,7 +155,7 @@ def stream_public_reply(t, report):
     # This node receives only independently verified public copy. A provider
     # cannot add a claim or disclose another prompt in any published prefix.
     approved = t.get("reply", "")
-    if (t["profile"].get("manual") or t.get("handoff") or not approved
+    if (t["profile"].get("manual") or t.get("handoff") or not approved or (t["intent"] == "plan" and "cards" in t)
             or t["intent"] not in {"plan", "clarify", "compare"}):
         return {}
     cfg = t["cfg"]

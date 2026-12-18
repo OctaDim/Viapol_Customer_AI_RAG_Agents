@@ -62,7 +62,7 @@ def run(db,name,scheduled=False,*,operation=None):
     if name=='retention':
         from .delivery import expire_cases
         db.execute("DELETE FROM staff_drafts WHERE case_id IS NULL AND created_at < now() - %s * interval '1 hour'",
-                   (cfg['conversation']['draft_ttl_hours'],))
+                   (cfg['handoff']['staff_draft_ttl_hours'],))
         return expire_cases(db,cfg)
     if name=='health-check':
         from .availability import health_check

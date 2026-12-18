@@ -37,6 +37,9 @@ class Providers:
         self.update_ids = dict.fromkeys(TOKENS, 0)
         self.webhooks = {role: {} for role in TOKENS}
         self.day = (date.today() + timedelta(days=12)).isoformat()
+        self.schedule_released = Event()
+        self.schedule_released.set()
+        self.schedule_photo = None
         self.model_calls = []
         self.release_model_chunk = Event()
         self.release_model_chunk.set()
@@ -108,10 +111,10 @@ class Providers:
             self.changed.notify_all()
             if method == "createForumTopic":
                 return dict(message_thread_id=message_id, name=args["name"], icon_color=7322096)
-            if method in {"sendMessage", "editMessageText"}:
+            if method in {"sendMessage", "editMessageText", "sendPhoto"}:
                 message_id = int(entry.get("message_id", message_id))
                 return dict(message_id=message_id, date=int(time.time()),
-                            chat={"id": entry["chat_id"], "type": "private"}, text=args["text"])
+                            chat={"id": entry["chat_id"], "type": "private"}, text=args.get("text", args.get("caption")))
             return True
 
     def wait_for(self, role, chat, predicate, count=1):
@@ -124,10 +127,12 @@ class Providers:
             return matches()
 
     def schedule(self):
+        assert self.schedule_released.wait(40), "Test did not release the schedule"
         rows = []
         for idx, route in enumerate(["Несвиж"] * 3 + ["Мир"] * 3):
+            photo = f'<img src="{self.schedule_photo}">' if self.schedule_photo else ""
             rows.append(f'<tr class="tourTrbelassmb"><td><a id="VApublish_ahref_t{idx}" '
-                        f'href="https://viapol.by/t{idx}">{route} {idx}</a>'
+                        f'href="https://viapol.by/t{idx}">{route} {idx}</a>{photo}'
                         f'<div id="VApublish_pldc_{self.day}">5</div>'
                         f'<td class=tourTdbelassmb5>{route}<td class=tourTdbelassmb6>180<tr>')
         return ("<html>" + "".join(rows) + "</html>").encode()
@@ -421,6 +426,15 @@ name = "controller"
             assert state.changed.wait_for(lambda: state.offsets.get("public", 0) > recovery_event, timeout=15)
         recovery_row = (str(recovery_event),)
         assert pg.execute("SELECT done,attempts FROM inbox WHERE bot='public' AND seq=%s", recovery_row).fetchone() == (False, 0)
+        # Telegram can show a card before its delivery and pin receipts reach the API.
+        # The only job intentionally interrupted here is the durable polling input.
+        deadline = time.monotonic() + 15
+        while pg.execute("""
+            SELECT 1 FROM outbox o JOIN topics t ON t.staff_id=o.target AND t.case_id=o.case_id
+            WHERE o.bot='staff' AND o.status='ready' AND t.thread=ANY(%s) LIMIT 1
+        """, (list(topics.values()),)).fetchone():
+            assert time.monotonic() < deadline, "Staff topic still has an unacknowledged delivery before restart"
+            time.sleep(0.05)
         staff_stop()
         api_stop()
         folders["staff_bot"] = folders["staff_bot"].rename(tmp_path / "relocated-staff")

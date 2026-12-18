@@ -1,11 +1,14 @@
-"""Durable web input, confirmed channel linking and receipt isolation."""
-from urllib.parse import parse_qs, urlsplit
+"""Durable web input and delivery isolated to the original tourist channel."""
+import os
+from contextlib import contextmanager
+from uuid import uuid4
 
 import pytest
 from psycopg.types.json import Jsonb
 
 from services.api.viapol import store
-from tests.test_telegram_isolation import client, update  # fixture: isolated PostgreSQL
+from tests.test_telegram_isolation import client as client  # noqa: PLC0414
+from tests.test_telegram_isolation import update
 
 
 def new_session(client, channel, lang="ru"):
@@ -15,56 +18,116 @@ def new_session(client, channel, lang="ru"):
     return data["case"], {"Authorization": "Bearer " + data["token"]}
 
 
-def link(client, source, target, channel):
-    url = client.post("/v1/links", headers=source, json={"target": channel}).json()["url"]
-    token = urlsplit(url).fragment.removeprefix("continue=")
-    claimed = client.post("/v1/links/claim", headers=target, json={"token": token, "target": channel})
-    assert claimed.status_code == 200
-    status_body = {"target": channel, "token": token}
-    assert client.post("/v1/links/status", headers=target, json=status_body).json() == {"confirmed":False}
-    result = client.post("/v1/links/confirm", headers=source, json={"code": claimed.json()["code"]})
-    assert result.status_code == 200
-    ident = result.json()["case"]
-    assert client.post("/v1/links/status", headers=target, json=status_body).json() == {
-        "confirmed":True,"case":ident}
-    return ident
+def test_old_membership_cannot_open_another_channels_case(client):
+    case, widget = new_session(client, "widget")
+    other, pwa = new_session(client, "pwa")
+    identity = store.digest(pwa["Authorization"].removeprefix("Bearer "))
+    with store.connect() as db:
+        db.execute("INSERT INTO memberships VALUES ('web',%s,%s)", (identity, case))
+        store.message(db, case, "staff", "Только в виджете")
+    assert client.get(f"/v1/history?case={case}", headers=pwa).status_code == 403
+    assert client.get(f"/v1/events?case={case}", headers=pwa).status_code == 403
+    assert client.post(f"/v1/cases/{case}", headers=pwa).status_code == 403
+    assert client.get("/v1/cases", headers=pwa).json() == [other]
+    assert client.get("/v1/history", headers=widget).json()["messages"][0]["body"] == "Только в виджете"
+    assert client.post("/v1/links", headers=widget, json={"target": "pwa"}).status_code == 404
 
 
-@pytest.mark.parametrize(("lang", "request_text", "answer"), [
-    ("ru", "Подберите экскурсию", "Сколько человек"),
-    ("en", "Find a tour", "How many people"),
+@contextmanager
+def legacy_schema(monkeypatch, revision):
+    from alembic import command
+    from alembic.config import Config
+
+    from services.api.viapol import migrate
+
+    schema = "legacy_origin_" + uuid4().hex
+    with store.connect() as db:
+        db.execute("CREATE SCHEMA " + schema)
+    try:
+        with monkeypatch.context() as env:
+            env.setenv("PGOPTIONS", f"-c search_path={schema}")
+            with migrate.startup_connection(os.environ["VIAPOL_DATABASE_URL"]) as (connection, _), connection.begin():
+                options = Config()
+                options.set_main_option("script_location", str(migrate.DIRECTORY))
+                options.attributes["connection"] = connection
+                command.upgrade(options, revision)
+            yield
+    finally:
+        with store.connect() as db:
+            db.execute("DROP SCHEMA " + schema + " CASCADE")
+
+
+def test_upgrade_keeps_verified_origin_and_retires_foreign_pending_work(client, monkeypatch):
+    widget_token, pwa_token = "legacy-widget-token", "legacy-pwa-token"
+    widget_key, pwa_key = (store.digest(token) for token in (widget_token, pwa_token))
+    widget = {"Authorization": f"Bearer {widget_token}"}
+    pwa = {"Authorization": f"Bearer {pwa_token}"}
+    with legacy_schema(monkeypatch, "0022_retire_catalog_options"):
+        with store.connect() as db:
+            settings = store.initial_settings()
+            settings["conversation"].update(draft_ttl_hours=36, link_ttl_minutes=15)
+            del settings["handoff"]["staff_draft_ttl_hours"]
+            db.execute("INSERT INTO settings(value) VALUES (%s)", (Jsonb(settings),))
+            ids = db.execute("INSERT INTO cases(lang) VALUES ('ru'),('en'),('ru') RETURNING id").fetchall()
+            origin, own_pwa, unknown = (row["id"] for row in ids)
+            db.execute("INSERT INTO web_sessions VALUES (%s,'widget'),(%s,'pwa')", (widget_key, pwa_key))
+            db.execute("INSERT INTO channels VALUES ('web',%s,%s),('web',%s,%s),('telegram','9181',%s)",
+                       (widget_key, origin, pwa_key, origin, origin))
+            db.execute("""
+                INSERT INTO memberships VALUES ('web',%s,%s),('web',%s,%s),('web',%s,%s)
+            """, (pwa_key, own_pwa, widget_key, unknown, pwa_key, unknown))
+            db.execute("""
+                INSERT INTO links(token,source_kind,source_identity,case_id,target,expires,claimant,used)
+                VALUES ('web-link','web',%s,%s,'pwa',now(),%s,true),
+                       ('telegram-link','web',%s,%s,'telegram',now(),'9181',true)
+            """, (widget_key, origin, pwa_key, pwa_key, origin))
+            db.execute("INSERT INTO messages(case_id,author,body) VALUES (%s,'staff','Ответ в виджете')", (origin,))
+            db.execute("""
+                INSERT INTO inbox(bot,seq,case_id,stream_key,event) VALUES
+                ('web','31',%s,%s,jsonb_build_object('identity',%s::text)),
+                ('web','32',%s,%s,jsonb_build_object('identity',%s::text))
+            """, (origin, str(origin), pwa_key, origin, str(origin), widget_key))
+        store.setup()
+        assert client.get("/v1/history", headers=widget).json()["messages"][0]["body"] == "Ответ в виджете"
+        assert client.get("/v1/history", headers=pwa).json()["case"] == own_pwa
+        for headers in (widget, pwa):
+            assert client.get(f"/v1/history?case={unknown}", headers=headers).status_code == 403
+        with store.connect() as db:
+            assert db.execute("SELECT seq,done FROM inbox ORDER BY seq").fetchall() == [
+                {"seq": "31", "done": True}, {"seq": "32", "done": False},
+            ]
+            assert not db.execute("SELECT 1 FROM channels WHERE kind='telegram'").fetchone()
+            assert not set(store.config(db)["conversation"]) & {"draft_ttl_hours", "link_ttl_minutes"}
+            assert store.config(db)["handoff"]["staff_draft_ttl_hours"] == 36
+
+
+@pytest.mark.parametrize(("lang", "request_text"), [
+    ("ru", "Подберите экскурсию"),
+    ("en", "Find a tour"),
 ])
-def test_linked_web_clients_continue_the_same_history(client, lang, request_text, answer, monkeypatch):
-    from uuid import uuid4
-    from services.api.viapol import ingress
-
-    def propagate_processing_failure(item):
-        raise
-
-    monkeypatch.setattr(ingress, "fail", propagate_processing_failure)
+def test_web_clients_keep_independent_history_and_idempotency(client, lang, request_text):
     case, widget = new_session(client, "widget", lang)
     other, pwa = new_session(client, "pwa", lang)
-    assert other != case
-    assert client.get(f"/v1/history?case={case}", headers=pwa).status_code == 403
-    assert link(client, widget, pwa, "pwa") == case
     operation = str(uuid4())
     body = {"text": request_text, "lang": lang, "case": case, "operation": operation}
-    for authorization in (widget, pwa):
-        response = client.post("/v1/messages", headers=authorization, json=body)
-        assert response.status_code == 200, response.text
-    history = client.get(f"/v1/history?case={case}", headers=pwa).json()
+    for _ in range(2):
+        assert client.post("/v1/messages", headers=widget, json=body).status_code == 200
+    history = client.get(f"/v1/history?case={case}", headers=widget).json()
     assert [m["body"] for m in history["messages"] if m["author"] == "tourist"] == [request_text]
-    assert any(answer in m["body"] for m in history["messages"]), history
-    assert client.post("/v1/messages", headers=pwa, json=body | {"text": "Different"}).status_code == 409
-    assert client.post(f"/v1/cases/{other}", headers=pwa).status_code == 200
-    result = client.get(f"/v1/messages/{operation}?case={case}", headers=pwa)
-    assert result.json()["accepted"] is True
-    assert client.get("/v1/history", headers=pwa).json()["messages"] == []
+    assert all(m["case"] == case and m["kind"] == "message" for m in history["messages"])
+    assert client.post("/v1/messages", headers=widget, json=body | {"text": "Different"}).status_code == 409
+    assert client.post("/v1/messages", headers=pwa, json=body).status_code == 403
+    assert client.get(f"/v1/messages/{operation}?case={case}", headers=pwa).status_code == 403
+    assert client.get(f"/v1/messages/{operation}?case={case}", headers=widget).json()["accepted"]
+    assert client.get(f"/v1/history?case={case}", headers=widget | {"X-Viapol-Channel": "pwa"}).status_code == 401
+    assert client.get(f"/v1/history?case={other}", headers=pwa).json()["messages"] == []
+    for invalid in (body | {"mode": "manual"}, body | {"operation": "invalid"}):
+        assert client.post("/v1/messages", headers=widget, json=invalid).status_code == 422
+    for action in ("claim", "confirm", "status"):
+        assert client.post(f"/v1/links/{action}", headers=pwa, json={"token": "obsolete"}).status_code == 404
 
 
 def test_obsolete_conflict_action_does_not_change_web_case(client):
-    from uuid import uuid4
-
     from tests.test_confirm_departure import START, row
 
     case, widget = new_session(client, "widget")
@@ -82,37 +145,54 @@ def test_obsolete_conflict_action_does_not_change_web_case(client):
         assert not db.execute("SELECT 1 FROM transfers WHERE case_id=%s", (case,)).fetchone()
 
 
-def test_seen_requires_access_channel_and_preserves_first_display(client):
-    case, widget = new_session(client, "widget")
-    _, pwa = new_session(client, "pwa")
-    link(client, widget, pwa, "pwa")
+@pytest.mark.parametrize("channel", ["widget", "pwa"])
+def test_staff_delivery_needs_no_view_receipt(client, channel):
+    from services.api.viapol import routing, web
+
+    case, headers = new_session(client, channel)
     with store.connect() as db:
-        db.execute("INSERT INTO staff(chat) VALUES (701)")
-        db.execute("UPDATE cases SET owner=701 WHERE id=%s", (case,))
-        row = db.execute("""INSERT INTO messages(case_id,author,body,actor)
-                          VALUES (%s,'staff','Ответ',701) RETURNING id""", (case,)).fetchone()
-    payload = {"case": case, "channel": "widget", "shown_at": "2026-12-01T10:15:00+02:00", "offset_minutes": 120}
-    seen = f"/v1/messages/{row['id']}/seen"
-    assert client.post(seen, headers=pwa, json=payload).status_code == 403
-    assert client.post(seen, headers=widget, json=payload).json()["recorded"]
-    assert not client.post(seen, headers=widget, json=payload | {"shown_at": "2026-12-02T10:15:00+02:00"}).json()["recorded"]
-    assert client.post(seen, headers=pwa, json=payload | {"channel": "pwa"}).json()["recorded"]
+        row = db.execute("SELECT * FROM cases WHERE id=%s", (case,)).fetchone()
+        first = routing.public(db, row, "staff", "Первый ответ")
+        store.message(db, case, "staff_note", "Только команде", public=False)
+        following = routing.public(db, row, "admin", "Следующий ответ")
+    key = web.BrowserAccess(store.digest(headers["Authorization"].removeprefix("Bearer ")), channel)
+    rows, notices, _, _ = web.stream_batch(key, case, first, 0)
+    assert [(m["id"], m["body"]) for m in rows] == [(following, "Следующий ответ")]
+    assert notices == []
+    assert web.stream_batch(key, case, following, 0)[0] == []
+    assert client.post(f"/v1/messages/{first}/seen", headers=headers, json={}).status_code == 404
     with store.connect() as db:
-        received = db.execute("SELECT channel,shown_at FROM web_receipts ORDER BY channel").fetchall()
-    assert [r["channel"] for r in received] == ["pwa", "widget"]
-    assert received[0]["shown_at"] == received[1]["shown_at"]
+        assert not db.execute("SELECT 1 FROM outbox WHERE bot='staff' OR bot='public'").fetchone()
+        assert db.execute("SELECT to_regclass('web_receipts') AS tracked").fetchone()["tracked"] is None
 
 
-def test_expired_active_case_preserves_linked_access(client):
-    first, widget = new_session(client, "widget")
-    second, pwa = new_session(client, "pwa")
-    link(client, pwa, widget, "widget")
+def second_case(headers, channel):
+    identity = store.digest(headers["Authorization"].removeprefix("Bearer "))
     with store.connect() as db:
-        db.execute("DELETE FROM cases WHERE id=%s", (second,))
-    history = client.get("/v1/history", headers=widget)
-    assert history.status_code == 200
-    assert history.json()["case"] == first
-    assert client.post(f"/v1/cases/{first}", headers=widget).status_code == 200
+        return db.execute("""
+            INSERT INTO cases(lang,origin_channel,origin_identity) VALUES ('en',%s,%s) RETURNING id
+        """, (channel, identity)).fetchone()["id"]
+
+
+def test_pwa_notices_open_other_cases_of_the_same_session(client):
+    from services.api.viapol import routing, web
+
+    first, pwa = new_session(client, "pwa")
+    other, widget = new_session(client, "widget")
+    second = second_case(pwa, "pwa")
+    with store.connect() as db:
+        for case, text in ((other, "Widget only"), (second, "Open the other PWA dialogue")):
+            routing.public(db, db.execute("SELECT * FROM cases WHERE id=%s", (case,)).fetchone(), "staff", text)
+    pwa_key = web.BrowserAccess(store.digest(pwa["Authorization"].removeprefix("Bearer ")), "pwa")
+    widget_key = web.BrowserAccess(store.digest(widget["Authorization"].removeprefix("Bearer ")), "widget")
+    notice, = web.stream_batch(pwa_key, first, 0, 0)[1]
+    assert notice["case"] == second
+    assert web.stream_batch(pwa_key, first, 0, notice["id"])[1] == []
+    assert web.stream_batch(widget_key, other, 0, 0)[1] == []
+    assert client.post(f"/v1/cases/{second}", headers=pwa).json()["case"] == second
+    assert client.get("/v1/history", headers=pwa).json()["messages"][0]["body"] == "Open the other PWA dialogue"
+    assert client.post(f"/v1/cases/{first}", headers=pwa).status_code == 200
+    assert client.get("/v1/history", headers=pwa).json()["messages"] == []
 
 
 @pytest.mark.parametrize(("days", "admin_copy", "allowed"), [
@@ -123,8 +203,7 @@ def test_expired_active_case_preserves_linked_access(client):
 ])
 def test_retention_blocks_expired_history_before_cleanup(client, days, admin_copy, allowed):
     current, pwa = new_session(client, "pwa")
-    previous, widget = new_session(client, "widget")
-    assert link(client, widget, pwa, "pwa") == previous
+    previous = second_case(pwa, "pwa")
     with store.connect() as db:
         db.execute("""
             UPDATE cases SET last_tourist=now()-%s*interval '1 day',
@@ -143,84 +222,53 @@ def test_retention_blocks_expired_history_before_cleanup(client, days, admin_cop
         assert client.get("/v1/history", headers=pwa).json()["case"] == current
 
 
-@pytest.mark.parametrize('web_channel', ['widget', 'pwa'])
-@pytest.mark.parametrize('source', ['web', 'telegram'])
-@pytest.mark.parametrize('lang', ['ru', 'en'])
-def test_telegram_web_connection_requires_source_confirmation(client, web_channel, source, lang):
+@pytest.mark.parametrize("web_channel", ["widget", "pwa"])
+@pytest.mark.parametrize("lang", ["ru", "en"])
+def test_old_telegram_link_and_foreign_number_preserve_the_active_dialogue(client, web_channel, lang):
+    from services.api.viapol import routing
+
     chat = 1042
     web_case, headers = new_session(client, web_channel, lang)
     with store.connect() as db:
-        cfg = store.config(db)
-        cfg['channels']['public_bot_username'] = 'viapol_test_bot'
-        db.execute('UPDATE settings SET value=%s', (Jsonb(cfg),))
-        tg_case = store.channel_case(db, 'telegram', str(chat), lang)['id']
-        case = web_case if source == 'web' else tg_case
-        if source == 'web':
-            store.message(db, case, 'tourist', 'Test route in Nesvizh')
-        store.message(db, case, 'staff_note', 'Team only', public=False)
-
-    def telegram(seq, text):
-        return client.post('/internal/telegram/public/updates', json=update(seq, chat, text))
-
-    def latest_tg_message():
-        with store.connect() as db:
-            return db.execute("""SELECT args FROM outbox WHERE bot='public' AND target=%s
-                                  AND method='sendMessage' ORDER BY id DESC LIMIT 1""", (chat,)).fetchone()['args']
-
-    if source == 'web':
-        url = client.post('/v1/links', headers=headers, json={'target':'telegram'}).json()['url']
-        payload = parse_qs(urlsplit(url).query)['start'][0]
-        assert telegram(1, '/start ' + payload).status_code == 200
-        code = latest_tg_message()['text'].split()[-1]
-        assert 'Test route in Nesvizh' not in latest_tg_message()['text']
-        assert client.post('/v1/links/confirm', headers=headers, json={'code':code}).json()['case'] == case
-        linked = latest_tg_message()
-        retry = client.post('/v1/links/confirm', headers=headers, json={'code':code})
-        assert retry.status_code == 200 and retry.json()['case'] == case
-        assert latest_tg_message() == linked
-        _, unrelated = new_session(client, 'widget', lang)
-        assert client.post('/v1/links/confirm', headers=unrelated, json={'code':code}).status_code == 410
-        assert telegram(2, '/history').status_code == 200
-        text = latest_tg_message()['text']
-        assert ('You' if lang == 'en' else 'Вы') + ' · Test route in Nesvizh' in text
-        assert 'Team only' not in text
-    else:
-        assert telegram(1, 'Test route in Nesvizh').status_code == 200
-        assert telegram(2, '/continue').status_code == 200
-        buttons = latest_tg_message()['reply_markup']['inline_keyboard']
-        website, app = (('Continue on the website', 'Continue in the app') if lang == 'en' else
-                        ('Продолжить на сайте', 'Продолжить в приложении'))
-        expected = {
-            website: '/continue widget',
-            app: '/continue pwa',
+        telegram_case = store.channel_case(db, "telegram", str(chat), lang)
+        db.execute("INSERT INTO memberships VALUES ('telegram',%s,%s)", (str(chat), web_case))
+        routing.public(db, telegram_case, "staff", "Only in Telegram")
+        store.message(db, web_case, "tourist", "Only in the web browser")
+    for seq, text in enumerate(("/start link_obsolete", "/continue widget", "/confirm obsolete", f"/switch {web_case}"), 1):
+        assert client.post("/internal/telegram/public/updates", json=update(seq, chat, text)).status_code == 200
+    assert client.get(f"/v1/history?case={telegram_case['id']}", headers=headers).status_code == 403
+    with store.connect() as db:
+        assert db.execute("SELECT case_id FROM channels WHERE kind='telegram' AND identity=%s", (str(chat),)).fetchone() == {
+            "case_id": telegram_case["id"],
         }
-        assert {button['text']: button['callback_data'] for row in buttons for button in row
-                if button['callback_data'].startswith('/continue')} == expected
-        callback = {"id": "choose-channel", "from": {"id": chat},
-                    "data": expected[website if web_channel == 'widget' else app],
-                    "message": {"chat": {"id": chat, "type": "private"}}}
-        response = client.post('/internal/telegram/public/updates',
-                               json={"update_id": 3, "callback_query": callback})
-        assert response.json() == {"stored": True}
-        token = urlsplit(latest_tg_message()['text']).fragment.removeprefix('continue=')
-        claim = client.post('/v1/links/claim', headers=headers, json={'target':web_channel,'token':token})
-        assert claim.status_code == 200
-        assert client.get(f'/v1/history?case={case}', headers=headers).status_code == 403
-        assert telegram(4, '/confirm ' + claim.json()['code']).status_code == 200
-        history = client.get('/v1/history', headers=headers).json()
-        assert history['case'] == case
-        assert [msg['body'] for msg in history['messages'] if msg['author'] == 'tourist'] == [
-            'Test route in Nesvizh']
+        sent = db.execute("SELECT args FROM outbox WHERE bot='public' AND target=%s", (chat,)).fetchall()
+        assert not any("Only in the web browser" in row["args"].get("text", "") for row in sent)
 
 
 def test_browser_origin_follows_saved_settings_without_restart(client):
     origin = 'http://widget.example.test:8020'
-    headers = {'Origin':origin, 'Access-Control-Request-Method':'POST'}
+    headers = {'Origin':origin, 'Access-Control-Request-Method':'POST',
+               'Access-Control-Request-Headers': 'Authorization, X-Viapol-Channel'}
     assert client.options('/v1/sessions', headers=headers).status_code == 400
+    admin = ('fixture-owner', 'fixture-password')
     with store.connect() as db:
-        cfg = store.config(db)
-        cfg['web']['origins'] = [origin]
-        db.execute('UPDATE settings SET value=%s', (Jsonb(cfg),))
+        db.execute("INSERT INTO accounts(login,password,role) VALUES (%s,%s,'super')",
+                   (admin[0], store.password_hash(admin[1])))
+    revision = client.get('/admin/config', auth=admin).json()['revision']
+    payload = {'revision': revision, 'patch': {'web': {'origins': [origin]},
+                                               'conversation': {'pending_message_ttl_hours': 6}}}
+    preview = client.post('/admin/preview', auth=admin, json=payload).raise_for_status().json()
+    applied = client.post('/admin/apply', auth=admin, json=payload | {
+        'preview': preview['preview'], 'password': admin[1],
+    })
+    assert applied.raise_for_status().json()['changed']
     allowed = client.options('/v1/sessions', headers=headers)
     assert allowed.status_code == 200
     assert allowed.headers['Access-Control-Allow-Origin'] == origin
+    store.setup()
+    for role in ('pwa', 'widget'):
+        _, session = new_session(client, role)
+        history = client.get('/v1/history', headers=session).json()
+        assert history['settings']['pending_message_ttl_hours'] == 6
+        assert 'draft_ttl_hours' not in history['settings']
+    assert client.options('/v1/sessions', headers=headers).headers['Access-Control-Allow-Origin'] == origin

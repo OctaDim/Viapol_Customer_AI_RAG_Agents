@@ -13,8 +13,8 @@ from .staff_access import administrator_chats
 from .store import channel_case, config, message
 
 PUBLIC_MENU = {
-    "ru": ("Выбор по параметрам", "Мои обращения"),
-    "en": ("Choose by preferences", "My requests"),
+    "ru": ("▶️ Старт", "Мои обращения"),
+    "en": ("▶️ Start", "My requests"),
 }
 STAFF_ICONS = {
     "/ready": "🟢", "/resume": "🟢", "/break": "⏸️", "/take": "👤",
@@ -24,7 +24,7 @@ STAFF_ICONS = {
     "/transfer": "🔁", "/return_staff": "🔁", "/invite": "🤝", "/withdraw": "↩️",
     "/accept": "✅", "/decline": "✖️", "/phone": "☎️", "/finish": "🏁", "/ai": "🤖",
     "/book": "📅", "/move": "📅", "/number": "🔢", "/cancel-menu": "✖️",
-    "/cancel-reason": "✖️", "/refuse": "✖️", "/retry": "🔄", "/shown": "🕓",
+    "/cancel-reason": "✖️", "/refuse": "✖️", "/retry": "🔄",
     "/kbcheck": "🔎", "/kbedit": "📝", "/kbpublish": "📤", "/kbsource": "📄",
     "/draft": "📝", "/send-draft": "✉️", "/reply": "✉️", "/confirm": "✅",
 }
@@ -99,6 +99,11 @@ def queue(db, bot, chat, method, args, case=None, topic=False, transfer=None, se
 def public(db,c,author,body,buttons=None,selection_version=None,actor=None,*,primary_answer=False):
     actor = actor if actor is not None else c.get("owner") if author == "staff" else None
     ident = message(db,c['id'],author,body,actor=actor,primary_answer=primary_answer)
+    origin = db.execute("SELECT origin_channel FROM cases WHERE id=%s", (c["id"],)).fetchone()
+    if author in {"staff", "admin"} and origin["origin_channel"] in {"pwa", "widget"}:
+        from .delivery import record_public_delivery
+
+        record_public_delivery(db, ident)
     for channel in db.execute("SELECT identity FROM channels WHERE kind='telegram' AND case_id=%s",(c['id'],)):
         if not telegram_public_message_allowed(db, ident, channel["identity"]):
             continue
@@ -108,8 +113,9 @@ def public(db,c,author,body,buttons=None,selection_version=None,actor=None,*,pri
               selection_version=selection_version,public_message=ident)
     if author in {'staff', 'admin'}:
         for channel in db.execute("""
-            SELECT m.identity FROM memberships m JOIN channels a ON a.kind=m.kind AND a.identity=m.identity
-            WHERE m.kind='telegram' AND m.case_id=%s AND a.case_id<>%s
+            SELECT c.origin_identity AS identity FROM cases c
+            JOIN channels a ON a.kind='telegram' AND a.identity=c.origin_identity
+            WHERE c.origin_channel='telegram' AND c.id=%s AND a.case_id<>%s
         """,(c['id'],c['id'])):
             if not telegram_public_message_allowed(db, ident, channel["identity"]):
                 continue
@@ -127,6 +133,12 @@ def public(db,c,author,body,buttons=None,selection_version=None,actor=None,*,pri
 
 def telegram_public_message_allowed(db, message_id, chat):
     from . import combined_itinerary
+    permitted = db.execute("""
+        SELECT 1 FROM messages m JOIN cases c ON c.id=m.case_id WHERE m.id=%s AND m.public
+            AND c.origin_channel='telegram' AND c.origin_identity=%s
+    """, (message_id, str(chat))).fetchone()
+    if not permitted:
+        return False
     if not (scope := db.execute("SELECT itinerary_id FROM combined_reply_scope WHERE message_id=%s",
                                 (message_id,)).fetchone()):
         return True
@@ -359,15 +371,6 @@ def tourist_translation_buttons(case, text, message_id):
     return [[message_translation_button(message_id, text, case["lang"])]]
 
 
-def continue_buttons(lang):
-    website, app = ("Continue on the website", "Continue in the app") if lang == "en" else (
-        "Продолжить на сайте", "Продолжить в приложении")
-    return [
-        [{"text": website, "callback_data": "/continue widget"}],
-        [{"text": app, "callback_data": "/continue pwa"}],
-    ]
-
-
 def publish_turn(db,c,text,cfg,turn,*,message_id=None):
     lang=c['lang']; en=lang=='en'; p=turn['profile'];reply=turn['reply']
     selection_version = c['selection_version'] if turn.get('cards') else None
@@ -382,8 +385,6 @@ def publish_turn(db,c,text,cfg,turn,*,message_id=None):
         p['actions'] = actions
     else:
         p.pop('actions', None)
-    if first_reply:
-        buttons.extend(continue_buttons(lang))
     primary_answer = turn.get('primary_answer', True)
     reply_id = public(db,c,'ai',reply,buttons=buttons,selection_version=selection_version,primary_answer=primary_answer)
     if primary_answer and c['mode'] == 'ai':
@@ -468,9 +469,11 @@ def book_answer_audit(db, case, profile, question, reply, basis):
 
 
 def public_menu_text(text):
-    for parameters, requests in PUBLIC_MENU.values():
-        if text == parameters:
-            return "/manual"
+    if text in {"Выбор по параметрам", "Choose by preferences"}:
+        return "/manual"
+    for start, requests in PUBLIC_MENU.values():
+        if text == start:
+            return "/start"
         if text == requests:
             return "/cases"
     return text
@@ -483,19 +486,21 @@ def public_navigation(text):
 
 
 def public_welcome(lang):
-    _, requests = PUBLIC_MENU[lang]
+    start, requests = PUBLIC_MENU[lang]
     welcome = ("The bot is ready. Tell me what you're interested in or ask a question about your trip."
                if lang == "en" else "Бот запущен. Напишите, что вас интересует, или задайте вопрос о поездке.")
     return {"text": welcome, "reply_markup": {
-        "keyboard": [[{"text": requests}]], "resize_keyboard": True, "is_persistent": True,
+        "keyboard": [[{"text": start}, {"text": requests}]], "resize_keyboard": True, "is_persistent": True,
     }}
 
 
 def case_access_filter(kind, identity):
+    if kind == "telegram":
+        return "c.origin_channel='telegram' AND c.origin_identity=%s", (identity,)
     return ("""
-        (EXISTS (SELECT 1 FROM channels WHERE kind=%s AND identity=%s AND case_id=c.id)
-         OR EXISTS (SELECT 1 FROM memberships WHERE kind=%s AND identity=%s AND case_id=c.id))
-    """, (kind, identity, kind, identity))
+        c.origin_identity=%s AND EXISTS (SELECT 1 FROM web_sessions w
+            WHERE w.identity=c.origin_identity AND w.channel=c.origin_channel)
+    """, (identity,))
 
 
 def channel_case_authorizer(db, kind, identity, cfg):
@@ -603,7 +608,8 @@ def handle(db,bot,update):
         if text == "/start" or action in {"/cases", "/combine"}:
             locale = db.execute(f"""
                 SELECT c.id,c.lang FROM channels h JOIN cases c ON c.id=h.case_id
-                WHERE h.kind='telegram' AND h.identity=%s AND ({CASE_NOT_EXPIRED})
+                WHERE h.kind='telegram' AND h.identity=%s AND c.origin_channel='telegram' AND c.origin_identity=h.identity
+                    AND ({CASE_NOT_EXPIRED})
             """, (str(chat_id), *retention_parameters(cfg))).fetchone()
             lang = locale["lang"] if locale else lang
             if text == "/start":
@@ -615,47 +621,34 @@ def handle(db,bot,update):
                         else "Объединение обращений больше недоступно."}
             queue(db, "public", chat_id, "sendMessage", args)
             return
+        if action in {"/continue", "/confirm"} or text.startswith("/start link_"):
+            reply = "This link is no longer available." if lang == "en" else "Эта ссылка больше недоступна."
+            queue(db, bot, chat_id, "sendMessage", {"text": reply})
+            return
+        if action == "/switch":
+            if argument.isascii() and argument.isdecimal() and len(argument) < 19:
+                num = int(argument)
+                permitted, params = case_access_filter("telegram", str(chat_id))
+                active = db.execute(f"""
+                    SELECT c.* FROM cases c WHERE c.id=%s AND {permitted} AND ({CASE_NOT_EXPIRED})
+                """, (num, *params, *retention_parameters(cfg))).fetchone()
+                if active:
+                    db.execute("""
+                        INSERT INTO channels VALUES('telegram',%s,%s)
+                        ON CONFLICT(kind,identity) DO UPDATE SET case_id=excluded.case_id
+                    """, (str(chat_id), num))
+                    queue(db, bot, chat_id, "sendMessage", tourist_history(db, active, "", cfg, str(chat_id)), num)
+                    return
+            reply = "Conversation unavailable." if lang == "en" else "Диалог недоступен."
+            queue(db, bot, chat_id, "sendMessage", {"text": reply})
+            return
         c=channel_case(db,'telegram',str(chat_id),lang)
         if text.lower() in ('/en','/ru'):
             c['lang']=text[1:].lower()
             db.execute('UPDATE cases SET lang=%s WHERE id=%s',(c['lang'],c['id']))
-        if public_navigation(text):
-            from . import links
-            if text == '/continue':
-                en = c['lang'] == 'en'
-                queue(db,bot,chat_id,'sendMessage',{
-                    'text': 'Choose where to continue.' if en else 'Выберите, где продолжить диалог.',
-                    'reply_markup': {'inline_keyboard': continue_buttons(c['lang'])},
-                })
-                return
-            if text.split(' ',1)[0] == '/history':
-                queue(db,bot,chat_id,'sendMessage',tourist_history(db,c,text.partition(' ')[2],cfg,str(chat_id)),c['id'])
-                return
-            try:
-                if text.startswith('/start link_'):
-                    code=links.claim(db,text.split('link_',1)[1],'telegram',str(chat_id))
-                    reply=('Confirm in your original channel: ' if lang=='en' else 'Введите код в исходном канале: ')+code
-                elif text.startswith('/confirm '):
-                    links.confirm(db,'telegram',str(chat_id),text.split()[1]);reply='OK'
-                elif text.startswith('/switch '):
-                    num=int(text.split()[1])
-                    permitted, params = case_access_filter("telegram", str(chat_id))
-                    active = db.execute(f"""
-                        SELECT c.* FROM cases c WHERE c.id=%s AND {permitted} AND ({CASE_NOT_EXPIRED})
-                    """, (num, *params, *retention_parameters(cfg))).fetchone()
-                    if not active:
-                        raise ValueError()
-                    db.execute("INSERT INTO memberships VALUES('telegram',%s,%s) ON CONFLICT DO NOTHING",
-                               (str(chat_id), c["id"]))
-                    db.execute("UPDATE channels SET case_id=%s WHERE kind='telegram' AND identity=%s",(num,str(chat_id)))
-                    queue(db,bot,chat_id,'sendMessage',tourist_history(db,active,'',cfg,str(chat_id)),num)
-                    return
-                else:
-                    target=text.split()[1]
-                    if target not in ('widget','pwa'):raise ValueError()
-                    reply=links.create(db,c['id'],'telegram',str(chat_id),target)
-            except (ValueError,IndexError):reply='Link unavailable / Ссылка недействительна'
-            queue(db,bot,chat_id,'sendMessage',{'text':reply});return
+        if action == '/history':
+            queue(db,bot,chat_id,'sendMessage',tourist_history(db,c,argument,cfg,str(chat_id)),c['id'])
+            return
         tourist(db,c,text,cfg);return
 
     thread = m.get("message_thread_id")
@@ -728,12 +721,6 @@ def handle_staff(db,chat_id,thread,text,cfg,callback):
     if text.startswith('/kbsource '):
         from .knowledge import staff_source
         staff_source(db,c,chat_id,text.removeprefix('/kbsource '))
-        return
-    if text.startswith('/shown '):
-        from .web_receipts import time_details
-        ident = text.removeprefix('/shown ')
-        if ident.isdigit():
-            staff_text(db,chat_id,c['id'],time_details(db,int(ident),c['id']))
         return
     if not text.startswith('/'):
         from .team import public_reply

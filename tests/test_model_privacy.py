@@ -248,8 +248,8 @@ def test_telegram_free_form_checks_model_alternatives_against_catalog(client, mo
         ["privacy", "dialogue"] if primary_ok else ["privacy", "dialogue", "reserve"])
     checked = internal[0][2]["messages"][-1]["content"]
     approved = json.loads(internal[-1][2]["messages"][-1]["content"])["fragments"][0]
-    streams = [call[2]["messages"][-1]["content"] for call in calls if call[2].get("stream")]
-    assert streams and all(text == "Вот подходящие выезды. Какой хотите обсудить?" for text in streams)
+    assert not any(call[2].get("stream") for call in calls)
+    assert public[0]["body"].startswith("Вот подходящие выезды. Какой хотите обсудить?")
     assert approved == checked
     assert ordered_mentions in approved and "<телефон>" in approved
     assert "291234567" not in str(calls)
@@ -288,11 +288,12 @@ def test_telegram_provider_failure_preserves_preferences_until_model_recovers(cl
     response = json.dumps({"intent": "plan", "date_options": [{"start": day, "end": day}]})
     with provider(monkeypatch, answer=response) as resumed:
         assert client.post("/internal/telegram/public/updates", json=update(12, 55, "Подходит эта дата")).status_code == 200
-    assert [call[2]["model"] for call in resumed if not call[2].get("stream")] == ["privacy", "privacy", "dialogue"]
-    streamed, = [call[2]["messages"][-1]["content"] for call in resumed if call[2].get("stream")]
-    assert "не удалось проверить расписание" in streamed
+    assert [call[2]["model"] for call in resumed] == ["privacy", "privacy", "dialogue"]
+    assert not any(call[2].get("stream") for call in resumed)
     with store.connect() as db:
         profile = db.execute("SELECT state FROM cases").fetchone()["state"]
+        answer = db.execute("SELECT body FROM messages WHERE author='ai' ORDER BY id DESC LIMIT 1").fetchone()
+        assert "не удалось проверить расписание" in answer["body"]
     assert not profile.get("manual") and profile["people"] == 3 and profile["start"] == day
     assert "fallback_question" not in profile
 

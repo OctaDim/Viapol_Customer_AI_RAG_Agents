@@ -15,7 +15,7 @@ const parentOrigin = (() => {
   }
 })();
 const store = browserStore(role);
-const api = createClient(runtime.api, () => token);
+const api = createClient(runtime.api, () => token, role);
 const reconnectDelay = 1500;
 const hour = 3_600_000;
 let token = store.read('token');
@@ -25,26 +25,21 @@ let lang = store.read('lang', 'ru') === 'en' ? 'en' : 'ru';
 let t = translator(lang);
 let settings = store.read('settings', {});
 let options = [];
-let manualMode = false;
 let suggestedActions = [];
 let cursor = 0;
 let noticeCursor = store.read('noticeCursor', 0);
 let comparing = false;
-let visible = !embedded;
 let context = null;
 let currentStream;
-let pendingLink;
 let flash = '';
 let progress = null;
 let responseDraft;
 let creatingSession;
-let sending = false;
 let flushing = false;
 let refreshing = false;
 let reconnectTimer;
 let refreshTimer;
-let receiptTimer;
-let checkingLink = false;
+let expiryTimer;
 const notices = new Map(Object.entries(store.read('notices', {})).map(([id, value]) => [Number(id), value]));
 
 function status(key) {
@@ -54,7 +49,9 @@ function status(key) {
 
 function renderStatus() {
   const notice = !store.persistent ? 'storageUnavailable' : '';
-  const label = flash || progress?.phase || notice;
+  const phase = progress?.phase;
+  const searching = phase === 'searching' || phase === 'saved_schedule';
+  const label = searching ? 'searching' : flash || (phase === 'delayed' ? phase : notice);
   $('status').textContent = label ? t(label) : '';
 }
 
@@ -63,6 +60,8 @@ function applyProgress(data) {
   progress = {...data, phase};
   if (flash === 'offline' || (flash === 'sent' && phase && phase !== 'queued')) flash = '';
   renderStatus();
+  renderOptions();
+  if (phase === 'searching' || phase === 'saved_schedule') applyResponseDraft(null);
 }
 
 function postToParent(message) {
@@ -74,14 +73,6 @@ function language() {
   document.documentElement.lang = lang;
   $('lang').value = lang;
   translatePage(t);
-  const selectedTarget = $('target').value;
-  $('target').replaceChildren();
-  for (const target of ['telegram', 'pwa', 'widget'].filter(value => value !== role)) {
-    const option = tag('option', t(target));
-    option.value = target;
-    $('target').append(option);
-  }
-  if (selectedTarget) $('target').value = selectedTarget;
   for (const entry of $('history').children) entry.firstElementChild.textContent = t(entry.className);
   renderStatus();
   renderOptions();
@@ -92,16 +83,6 @@ function language() {
   postToParent({type: 'viapol-language', lang});
 }
 
-function setPanel(button, panel, open) {
-  $(panel).hidden = !open;
-  $(button).setAttribute('aria-expanded', String(open));
-}
-
-function showLinkPanel() {
-  setPanel('manual', 'params', false);
-  setPanel('links', 'channel-panel', true);
-}
-
 function append(message) {
   if (!Number.isSafeInteger(message.id) || message.id <= cursor) return;
   const content = $('content');
@@ -110,12 +91,11 @@ function append(message) {
   $('history').insertBefore(element, responseDraft || null);
   $('intro').hidden = true;
   cursor = message.id;
-  if (['staff', 'admin'].includes(message.author)) observer.observe(element);
   if (follow) content.scrollTop = content.scrollHeight;
 }
 
 function applyResponseDraft(draft) {
-  if (!draft) {
+  if (!draft || ['searching', 'saved_schedule'].includes(progress?.phase)) {
     responseDraft?.remove();
     responseDraft = null;
     return;
@@ -149,7 +129,8 @@ function renderNotices() {
 }
 
 function renderOptions() {
-  showOptions(options, comparing, settings, lang, t, option => submit(`pick:${option.key}`));
+  const searching = ['searching', 'saved_schedule'].includes(progress?.phase);
+  showOptions(searching ? [] : options, comparing, settings, lang, t, option => submit(`pick:${option.key}`));
 }
 
 function renderActions() {
@@ -175,13 +156,9 @@ function applySettings(values) {
   if (!values) return;
   settings = {...settings, ...values};
   store.write('settings', settings);
-  $('manual').hidden = settings.allow_mode_switch === false;
-  if ($('manual').hidden) setPanel('manual', 'params', false);
-  $('assistant-mode').hidden = !manualMode || $('manual').hidden;
 }
 
 function applyHistory(history) {
-  if (typeof history.manual === 'boolean') manualMode = history.manual;
   applySettings(history.settings);
   if (JSON.stringify(suggestedActions) !== JSON.stringify(history.actions || [])) {
     suggestedActions = history.actions || [];
@@ -206,6 +183,8 @@ function setActive(history) {
   const changed = activeCase !== history.case;
   if (changed) {
     stopStream();
+    const previous = activeCase ?? store.read('activeCase');
+    if (previous != null && previous !== history.case) $('text').value = '';
     activeCase = history.case;
     cursor = 0;
     options = [];
@@ -213,7 +192,6 @@ function setActive(history) {
     renderActions();
     comparing = false;
     progress = null;
-    observer.disconnect();
     $('history').replaceChildren();
     $('intro').hidden = false;
     notices.delete(activeCase);
@@ -228,7 +206,6 @@ function setActive(history) {
   }
   if (changed) {
     renderStatus();
-    restoreDraft();
     renderPending();
     renderNotices();
   }
@@ -253,29 +230,16 @@ async function switchCase(id) {
   } catch { status('offline'); }
 }
 
-function expired(item, key) {
-  const hours = settings[key];
-  return Date.now() - item.createdAt >= (Number.isFinite(hours) ? hours : 24) * hour;
-}
-
-function draftKey() { return activeCase == null ? 'new' : String(activeCase); }
-
-function restoreDraft() {
-  const key = draftKey();
-  const draft = store.read('drafts', {})[key];
-  $('text').value = draft && !expired(draft, 'draft_ttl_hours') ? draft.text : '';
-  if (draft && !$('text').value) store.patch('drafts', key);
-}
-
-function draftChanged() {
-  const text = $('text').value;
-  store.patch('drafts', draftKey(), text ? {text, createdAt: Date.now()} : undefined);
+function deadline(item) {
+  const hours = settings.pending_message_ttl_hours;
+  return item.expiresAt ?? (item.createdAt + (Number.isFinite(hours) ? hours : 24) * hour);
 }
 
 function renderPending() {
   $('pending').replaceChildren();
   for (const item of Object.values(store.read('pending', {}))) {
-    if (item.case !== activeCase || !item.text) continue;
+    const visibleCase = activeCase ?? (token ? store.read('activeCase') : null);
+    if ((item.case ?? null) !== visibleCase || !item.text) continue;
     const element = tag('article');
     element.append(tag('small', t('waiting')), document.createTextNode(item.label || item.text));
     $('pending').append(element);
@@ -283,52 +247,66 @@ function renderPending() {
 }
 
 function expireLocalText() {
-  for (const [id, item] of Object.entries(store.read('pending', {}))) {
-    if (!item.text || !expired(item, 'pending_message_ttl_hours')) continue;
-    const {text, label, ...receipt} = item;
-    store.patch('pending', id, receipt);
-  }
-  for (const [id, draft] of Object.entries(store.read('drafts', {}))) {
-    if (expired(draft, 'draft_ttl_hours')) {
-      store.patch('drafts', id);
-      if (id === draftKey() && $('text').value === draft.text) $('text').value = '';
+  clearTimeout(expiryTimer);
+  let nextExpiry = Infinity;
+  const now = Date.now();
+  for (const [operation, item] of Object.entries(store.read('pending', {}))) {
+    if (!item.text) continue;
+    const remaining = deadline(item) - now;
+    if (remaining > 0) {
+      nextExpiry = Math.min(nextExpiry, remaining);
+      continue;
     }
+    const {text, label, ...receipt} = item;
+    if (item.case == null) {
+      // A message cannot have been sent before its case is assigned.
+      store.patch('pending', operation);
+      if (activeCase == null) status('expired');
+    } else {
+      store.patch('pending', operation, receipt);
+    }
+  }
+  if (Number.isFinite(nextExpiry)) {
+    expiryTimer = setTimeout(expireLocalText, Math.min(nextExpiry, 2_147_483_647));
   }
   renderPending();
 }
 
 async function flushPending() {
   expireLocalText();
-  if (!token || !navigator.onLine || activeCase == null || flushing) return;
-  const id = activeCase;
-  const records = Object.entries(store.read('pending', {}))
-    .filter(([, item]) => item.case === id)
-    .sort(([, a], [, b]) => a.createdAt - b.createdAt);
-  if (!records.length) return;
+  if (!navigator.onLine || flushing) return;
+  if (!Object.keys(store.read('pending', {})).length) return;
   flushing = true;
+  let id = activeCase;
   try {
-    for (const [operation, item] of records) {
-      // Check expiry again after a preceding network request.
+    await ensureSession();
+    id = activeCase;
+    const records = Object.entries(store.read('pending', {}))
+      .filter(([, item]) => item.case === id)
+      .sort(([, a], [, b]) => a.createdAt - b.createdAt);
+    for (const [operation] of records) {
+      let accepted = (await api.json(`/v1/messages/${operation}?${caseQuery(id)}`)).accepted;
+      expireLocalText();
       const live = store.read('pending', {})[operation];
       if (!live) continue;
-      let accepted = (await api.json(`/v1/messages/${operation}?${caseQuery(id)}`)).accepted;
-      const sendable = live.text && !expired(live, 'pending_message_ttl_hours');
+      const sendable = live.text && Date.now() < deadline(live);
       if (!accepted && sendable) {
         accepted = (await api.json('/v1/messages', {
-          text: live.text, lang: live.lang, operation, case: id, context: live.context, mode: live.mode,
+          text: live.text, lang: live.lang, operation, case: id, context: live.context,
         })).accepted;
       }
       if (accepted || !sendable) {
         store.patch('pending', operation);
         if (!accepted && activeCase === id) status('expired');
-        if (accepted && activeCase === id && (!progress?.phase || progress.phase === 'queued')) {
+        if (accepted && activeCase === id && !['searching', 'saved_schedule'].includes(progress?.phase)) {
           status('sent');
           setTimeout(() => { if (flash === 'sent') status(''); }, reconnectDelay);
         }
       }
     }
-  } catch {
-    if (activeCase === id) status('waiting');
+  } catch (error) {
+    if (error.status === 401) resetSession();
+    else if (activeCase === id) status('waiting');
   } finally {
     flushing = false;
     renderPending();
@@ -345,47 +323,27 @@ async function ensureSession() {
         token = session.token;
         store.write('token', token);
       }
-      setActive(await api.json(historyUrl(null)));
+      const history = await api.json(historyUrl(null));
+      for (const [operation, item] of Object.entries(store.read('pending', {}))) {
+        if (item.case == null) store.patch('pending', operation, {...item, case: history.case});
+      }
+      setActive(history);
     })().finally(() => { creatingSession = null; });
   }
   await creatingSession;
 }
 
-async function submit(value, label, fromComposer = false, mode) {
+function submit(value, label, fromComposer = false) {
   const text = value.trim();
-  if (!text || sending) return;
-  if (!navigator.onLine) {
-    if (fromComposer) draftChanged();
-    status('draft');
-    return;
-  }
-  const initialDraft = draftKey();
-  sending = true;
-  $('send').disabled = true;
-  try {
-    await ensureSession();
-    const operation = operationId();
-    // Persist before transmission: retries stay in the original case.
-    store.patch('pending', operation, {text, label, lang, case: activeCase, context, mode, createdAt: Date.now()});
-    if (fromComposer) {
-      store.patch('drafts', initialDraft);
-      store.patch('drafts', draftKey());
-      $('text').value = '';
-    }
-    status('');
-    renderPending();
-    $('content').scrollTop = $('content').scrollHeight;
-    await flushPending();
-  } catch {
-    if (fromComposer) {
-      $('text').value = value;
-      draftChanged();
-    }
-    status(fromComposer ? 'draft' : 'offline');
-  } finally {
-    sending = false;
-    $('send').disabled = false;
-  }
+  if (!text) return;
+  const id = activeCase ?? (token ? store.read('activeCase') : null);
+  const createdAt = Date.now();
+  store.patch('pending', operationId(), {text, label, lang, case: id, context, createdAt, expiresAt: deadline({createdAt})});
+  if (fromComposer) $('text').value = '';
+  status('waiting');
+  expireLocalText();
+  $('content').scrollTop = $('content').scrollHeight;
+  flushPending();
 }
 
 function scheduleRefresh() {
@@ -422,8 +380,7 @@ function handleEvent(event, data) {
   } else if (event === 'notice') {
     noticeCursor = Math.max(noticeCursor, data.id);
     store.write('noticeCursor', noticeCursor);
-    if (data.case !== activeCase && data.id > (notices.get(data.case) || 0)
-        && !store.read('receipts', {})[data.id] && !store.read('seen', {})[data.id]) {
+    if (data.case !== activeCase && data.id > (notices.get(data.case) || 0)) {
       notices.set(data.case, data.id);
       store.patch('notices', data.case, data.id);
       renderNotices();
@@ -434,7 +391,9 @@ function handleEvent(event, data) {
     scheduleRefresh();
   } else if (event === 'expired') {
     stopStream();
-    api.json(historyUrl(null)).then(setActive).catch(resetSession);
+    api.json(historyUrl(null)).then(setActive).catch(error => {
+      if ([401, 410].includes(error.status)) resetSession();
+    });
   }
 }
 
@@ -467,14 +426,12 @@ async function listen() {
 
 function resetSession() {
   stopStream();
+  $('text').value = '';
   store.write('token', null);
   store.write('activeCase', null);
   store.write('pending', {});
-  store.write('drafts', {});
-  store.write('receipts', {});
   store.write('noticeCursor', 0);
   store.write('notices', {});
-  clearLinkClaim();
   token = null;
   cases = [];
   options = [];
@@ -486,119 +443,20 @@ function resetSession() {
 
 async function resume() {
   if (!navigator.onLine) return;
-  if (token) {
-    try {
-      if (activeCase == null) {
-        // Active case in the API may have changed via Telegram while this tab was closed.
-        setActive(await api.json(historyUrl(null)));
-      } else {
-        await refresh();
-      }
-      if (flash === 'offline' || flash === 'waiting') status('');
-      await flushPending();
-      flushReceipts();
-      reloadCases().catch(() => {});
-      listen();
-    } catch (error) {
-      if (error.status === 401) resetSession();
-      else {
-        status('offline');
-        clearTimeout(reconnectTimer);
-        reconnectTimer = setTimeout(resume, reconnectDelay);
-      }
-    }
-  }
-  checkForConfirmation();
-}
-
-function verifyVisibility(element) {
-  if (!visible || document.visibilityState !== 'visible' || !element.isConnected || activeCase == null) return;
-  const id = Number(element.dataset.id);
-  const records = store.read('receipts', {});
-  if (records[id] || store.read('seen', {})[id]) {
-    observer.unobserve(element);
-    return;
-  }
-  const now = new Date();
-  store.patch('receipts', id, {
-    case: activeCase, channel: role, shown_at: now.toISOString(), offset_minutes: -now.getTimezoneOffset(),
-  });
-  observer.unobserve(element);
-  flushReceipts();
-}
-
-const observer = new IntersectionObserver(entries => {
-  for (const entry of entries) {
-    if (entry.isIntersecting && entry.intersectionRatio > 0) verifyVisibility(entry.target);
-  }
-}, {root: $('content'), threshold: [0, .001]});
-
-function observeVisibleMessages() {
-  if (!visible || document.visibilityState !== 'visible') return;
-  for (const element of $('history').querySelectorAll('.staff, .admin')) {
-    observer.unobserve(element);
-    observer.observe(element);
-  }
-}
-
-function flushReceipts() {
-  if (!navigator.onLine || !token || receiptTimer) return;
-  receiptTimer = setTimeout(async () => {
-    try {
-      for (const [id, payload] of Object.entries(store.read('receipts', {}))) {
-        try {
-          await api.json(`/v1/messages/${id}/seen`, payload);
-          store.patch('seen', id, true);
-          store.patch('receipts', id);
-        } catch (error) {
-          if ([403, 404, 410].includes(error.status)) store.patch('receipts', id);
-        }
-      }
-    } finally { receiptTimer = null; }
-  }, 100);
-}
-
-function clearLinkClaim() {
-  pendingLink = null;
-  $('claim-details').hidden = true;
-  $('claim-code').value = '';
-}
-
-async function checkForConfirmation() {
-  if (!navigator.onLine || !token || !pendingLink || checkingLink) return;
-  const link = pendingLink;
-  checkingLink = true;
   try {
-    const result = await api.json('/v1/links/status', {token: link, target: role});
-    if (!result.confirmed || pendingLink !== link) return;
-    const nextHistory = await api.json(historyUrl(result.case));
-    if (pendingLink !== link) return;
-    clearLinkClaim();
-    setActive(nextHistory);
-    status('linked');
-    reloadCases().catch(() => {});
+    if (token && activeCase == null) await ensureSession();
+    else if (activeCase != null) await refresh();
+    if (flash === 'offline' || flash === 'waiting') status('');
+    await flushPending();
+    if (token) reloadCases().catch(() => {});
+    listen();
   } catch (error) {
-    if (pendingLink === link && error.status === 410) {
-      clearLinkClaim();
-      status('linkInvalid');
+    if ([401, 410].includes(error.status)) resetSession();
+    else {
+      status('offline');
+      clearTimeout(reconnectTimer);
+      reconnectTimer = setTimeout(resume, reconnectDelay);
     }
-  } finally {
-    checkingLink = false;
-  }
-}
-
-async function claimIncoming(raw) {
-  if (!raw) return;
-  try {
-    await ensureSession();
-    const result = await api.json('/v1/links/claim', {token: raw, target: role});
-    pendingLink = raw;
-    $('claim-code').value = result.code;
-    $('claim-details').hidden = false;
-    showLinkPanel();
-    history.replaceState(null, '', location.pathname + location.search);
-  } catch (error) {
-    status(error.status === 410 ? 'linkInvalid' : 'offline');
   }
 }
 
@@ -608,54 +466,11 @@ $('lang').onchange = () => {
   language();
 };
 $('case-switch').onchange = () => switchCase(Number($('case-switch').value));
-$('text').oninput = draftChanged;
 $('compose').onsubmit = event => {
   event.preventDefault();
   submit($('text').value, undefined, true);
 };
-$('manual').onclick = () => {
-  setPanel('links', 'channel-panel', false);
-  setPanel('manual', 'params', $('params').hidden);
-};
-$('params').onsubmit = event => {
-  event.preventDefault();
-  const size = $('size').value;
-  const group = lang === 'en' ? `${size} people` : `нас ${size}`;
-  submit(`[${group}] ${$('day').value} ${$('wishes').value}`, undefined, false, 'manual');
-  setPanel('manual', 'params', false);
-};
-$('assistant-mode').onclick = () => submit(t('resumeAssistant'), undefined, false, 'ai');
 $('call').onclick = () => submit(t('askStaff'));
-$('links').onclick = () => {
-  if ($('channel-panel').hidden) showLinkPanel();
-  else setPanel('links', 'channel-panel', false);
-};
-$('link-create').onsubmit = async event => {
-  event.preventDefault();
-  const target = $('target').value;
-  const anchor = $('target-link');
-  anchor.hidden = true;
-  try {
-    await ensureSession();
-    const result = await api.json('/v1/links', {target, case: activeCase});
-    const url = new URL(result.url);
-    if (!['https:', 'http:'].includes(url.protocol)) throw new Error('Invalid channel URL');
-    anchor.href = url.href;
-    anchor.hidden = false;
-    status('linkPending');
-    anchor.focus();
-  } catch (error) { status(error.status === 422 ? 'linkUnavailable' : 'offline'); }
-};
-$('link-confirm').onsubmit = async event => {
-  event.preventDefault();
-  try {
-    await ensureSession();
-    await api.json('/v1/links/confirm', {code: $('confirm-code').value.trim()});
-    $('confirm-code').value = '';
-    $('target-link').hidden = true;
-    status('linked');
-  } catch (error) { status(error.status === 410 ? 'linkInvalid' : 'offline'); }
-};
 $('comparison-toggle').onclick = () => {
   comparing = !comparing;
   renderOptions();
@@ -668,40 +483,31 @@ document.addEventListener('keydown', event => {
 window.addEventListener('message', event => {
   if (!embedded || !parentOrigin || event.origin !== parentOrigin || event.source !== window.parent) return;
   if (event.data?.type === 'viapol-embed-state') {
-    visible = event.data.open === true;
     const officialPage = pageUrl(event.data.context);
     if (officialPage) {
       const url = new URL(officialPage);
       context = url.origin + url.pathname;
     } else context = null;
-    if (visible) {
-      $('text').focus();
-      observeVisibleMessages();
-    }
+    if (event.data.open === true) $('text').focus();
+    else $('text').value = '';
   }
 });
-document.addEventListener('visibilitychange', observeVisibleMessages);
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState === 'visible') resume();
+});
 window.addEventListener('online', resume);
 window.addEventListener('offline', () => {
   stopStream();
-  status('offline');
+  if (flash !== 'waiting') status('offline');
 });
 
 applySettings(settings);
 language();
 $('lang').disabled = false;
-restoreDraft();
 expireLocalText();
 document.body.dataset.ready = '';
 postToParent({type: 'viapol-ready'});
-const incoming = new URLSearchParams(location.hash.slice(1)).get('continue');
-if (incoming) claimIncoming(incoming);
-else if (token) resume();
+if (token || Object.keys(store.read('pending', {})).length) resume();
 setInterval(() => {
-  expireLocalText();
-  if (navigator.onLine) {
-    checkForConfirmation();
-    flushPending();
-    flushReceipts();
-  }
+  if (navigator.onLine) flushPending();
 }, 3000);

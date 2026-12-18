@@ -2,7 +2,8 @@
 import asyncio
 import json
 import secrets
-from typing import Literal
+from datetime import datetime
+from typing import Annotated, Literal, NamedTuple
 from urllib.parse import urlsplit
 from uuid import UUID
 
@@ -12,27 +13,25 @@ from fastapi import (
     Depends,
     Header,
     HTTPException,
+    Query,
     Request,
 )
-from pydantic import AwareDatetime, BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field, JsonValue
 from starlette.responses import StreamingResponse
 
 from . import (
     catalog_progress,
     dialogue,
     ingress,
-    links,
     pricing,
     reply_stream,
     routing,
     store,
-    web_receipts,
 )
 from .delivery import CASE_NOT_EXPIRED, retention_parameters
 
 router = APIRouter(prefix="/v1")
 Channel = Literal["widget", "pwa"]
-LinkChannel = Literal["widget", "pwa", "telegram"]
 
 
 class Session(BaseModel):
@@ -41,79 +40,128 @@ class Session(BaseModel):
 
 
 class Input(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     text: str = Field(min_length=1, max_length=4000)
     lang: Literal["ru", "en"]
     operation: UUID
     case: int | None = Field(default=None, ge=1)
     context: str | None = Field(default=None, max_length=2048)
-    mode: Literal["manual", "ai"] | None = None
 
 
-class LinkTarget(BaseModel):
-    target: LinkChannel
-    case: int | None = Field(default=None, ge=1)
+class BrowserAccess(NamedTuple):
+    identity: str
+    channel: Channel | None
 
 
-class ClaimLink(BaseModel):
-    target: Channel
-    token: str = Field(min_length=1, max_length=256)
+class Receipt(BaseModel):
+    accepted: bool
 
 
-class Code(BaseModel):
-    code: str = Field(min_length=1, max_length=64)
+class CurrentCase(BaseModel):
+    case: int = Field(gt=0)
 
 
-class Seen(BaseModel):
-    case: int
-    channel: Channel
-    shown_at: AwareDatetime
-    offset_minutes: int = Field(ge=-720, le=840)
+class AcceptedMessage(Receipt, CurrentCase):
+    pass
 
 
-def session_key(authorization: str = Header("")):
+class CreatedSession(CurrentCase):
+    token: str
+
+
+class PublicMessage(BaseModel):
+    model_config = ConfigDict(hide_input_in_errors=True)
+
+    id: int = Field(gt=0)
+    case: int = Field(gt=0)
+    kind: Literal["message"] = "message"
+    author: Literal["tourist", "ai", "staff", "admin", "system"]
+    body: str
+    created_at: datetime
+
+
+class Notice(CurrentCase):
+    id: int = Field(gt=0)
+
+
+class Progress(BaseModel):
+    phase: Literal["idle", "queued", "delayed", "working", "searching", "saved_schedule", "responding"]
+    operation: str | None
+    request: int | None
+
+
+class ReplyDraft(BaseModel):
+    id: str
+    text: str
+
+
+class BrowserSettings(BaseModel):
+    pending_message_ttl_hours: int = Field(gt=0)
+    show_website_link: bool
+
+
+class PublicAction(BaseModel):
+    action: str
+    text: str
+
+
+class History(CurrentCase):
+    lang: Literal["ru", "en"]
+    mode: str
+    settings: BrowserSettings
+    messages: list[PublicMessage]
+    progress: Progress
+    draft: ReplyDraft | None
+    options: list[dict[str, JsonValue]]
+    actions: list[PublicAction]
+
+
+def session_key(authorization: Annotated[str, Header()] = "",
+                x_viapol_channel: Annotated[Channel | None, Header()] = None):
     prefix, _, token = authorization.partition(" ")
     if prefix.lower() != "bearer" or not 1 <= len(token) <= 128:
         raise HTTPException(401)
-    return store.digest(token)
+    return BrowserAccess(store.digest(token), x_viapol_channel)
+
+
+BrowserKey = Annotated[BrowserAccess, Depends(session_key)]
+Cursor = Annotated[int, Query(ge=0)]
 
 
 def case_for(db, key, number=None, lock=False):
     retention = retention_parameters(store.config(db))
-    active = db.execute(f"""
-        SELECT h.case_id, ({CASE_NOT_EXPIRED}) AS live FROM channels h JOIN cases c ON c.id=h.case_id
-        WHERE h.kind='web' AND h.identity=%s
-    """, (*retention, key)).fetchone()
-    if not active or (number is None and not active["live"]):
-        fallback = db.execute(f"""
-            SELECT m.case_id FROM memberships m JOIN cases c ON c.id=m.case_id
-            WHERE m.kind='web' AND m.identity=%s AND ({CASE_NOT_EXPIRED})
-            ORDER BY c.last_tourist DESC, m.case_id DESC LIMIT 1
-        """, (key, *retention)).fetchone()
-        active = fallback or active
-    if not active:
+    session = db.execute("SELECT channel FROM web_sessions WHERE identity=%s", (key.identity,)).fetchone()
+    if not session or (key.channel and key.channel != session["channel"]):
         raise HTTPException(401)
-    case = active["case_id"] if number is None else number
-    if case != active["case_id"]:
-        accessible = db.execute(
-            "SELECT 1 FROM memberships WHERE kind='web' AND identity=%s AND case_id=%s",
-            (key, case),
-        ).fetchone()
-        if not accessible:
-            raise HTTPException(403)
-    row = db.execute(f"SELECT c.* FROM cases c WHERE c.id=%s AND ({CASE_NOT_EXPIRED})"
-                     + (" FOR UPDATE" if lock else ""), (case, *retention)).fetchone()
-    if not row:
+    scope = (session["channel"], key.identity)
+    if number is None:
+        row = db.execute(f"""
+            SELECT c.* FROM cases c LEFT JOIN channels h ON h.kind='web' AND h.identity=c.origin_identity AND h.case_id=c.id
+            WHERE c.origin_channel=%s AND c.origin_identity=%s AND ({CASE_NOT_EXPIRED})
+            ORDER BY (h.case_id IS NOT NULL) DESC,c.last_tourist DESC,c.id DESC LIMIT 1
+        """ + (" FOR UPDATE OF c" if lock else ""), (*scope, *retention)).fetchone()
+        if row:
+            return row
+        raise HTTPException(410)
+    row = db.execute(f"""
+        SELECT c.*,({CASE_NOT_EXPIRED}) AS live FROM cases c
+        WHERE c.origin_channel=%s AND c.origin_identity=%s AND c.id=%s
+    """ + (" FOR UPDATE OF c" if lock else ""), (*retention, *scope, number)).fetchone()
+    if row is None:
+        raise HTTPException(403)
+    if not row["live"]:
         raise HTTPException(410)
     return row
 
 
-@router.post("/sessions")
+@router.post("/sessions", response_model=CreatedSession)
 def new_session(body: Session):
     token = secrets.token_urlsafe(32)
     identity = store.digest(token)
     with store.connect() as db:
-        case = store.channel_case(db, "web", identity, body.lang)
         db.execute("INSERT INTO web_sessions VALUES (%s,%s)", (identity, body.channel))
+        case = store.channel_case(db, "web", identity, body.lang)
         db.execute("INSERT INTO memberships VALUES ('web',%s,%s)", (identity, case["id"]))
     return {"token": token, "case": case["id"]}
 
@@ -142,11 +190,12 @@ def known_program_context(db, context):
 
 
 def digest_input(body):
-    return store.digest(json.dumps([body.text, body.lang, body.context, body.mode], ensure_ascii=False))
+    # Keep the final null for receipts issued before removal of the manual mode.
+    return store.digest(json.dumps([body.text, body.lang, body.context, None], ensure_ascii=False))
 
 
-@router.post("/messages")
-def send(body: Input, background: BackgroundTasks, key=Depends(session_key)):
+@router.post("/messages", response_model=AcceptedMessage)
+def send(body: Input, background: BackgroundTasks, key: BrowserKey):
     if not body.text.strip():
         raise HTTPException(422)
     with store.connect() as db:
@@ -163,16 +212,19 @@ def send(body: Input, background: BackgroundTasks, key=Depends(session_key)):
             if old["fingerprint"] != fingerprint:
                 raise HTTPException(409, "Operation already has another payload")
         else:
-            context = known_program_context(db, body.context)
-            ingress.accept_web(db, case, body.text.strip(), body.lang, context, body.mode,
-                               operation=body.operation, identity=key)
+            context = known_program_context(db, body.context) if case["origin_channel"] == "widget" else None
+            if case["lang"] != body.lang:
+                db.execute("UPDATE cases SET lang=%s WHERE id=%s", (body.lang, case_id))
+                case["lang"] = body.lang
+            ingress.accept_web(db, case, body.text.strip(), body.lang, context,
+                               operation=body.operation, identity=key.identity)
     if new:
         background.add_task(ingress.run_case, case_id)
     return {"accepted": True, "case": case_id}
 
 
-@router.get("/messages/{operation}")
-def message_status(operation: UUID, case: int | None = None, key=Depends(session_key)):
+@router.get("/messages/{operation}", response_model=Receipt)
+def message_status(operation: UUID, key: BrowserKey, case: int | None = None):
     with store.connect() as db:
         current = case_for(db, key, case)
         accepted = db.execute("SELECT 1 FROM web_operations WHERE case_id=%s AND operation=%s",
@@ -181,19 +233,18 @@ def message_status(operation: UUID, case: int | None = None, key=Depends(session
 
 
 def history(db, case, after, key, cfg):
-    scope, params = routing.message_scope_filter("web", key, cfg)
+    scope, params = routing.message_scope_filter("web", key.identity, cfg)
     rows = db.execute(f"""
-        SELECT m.id, m.author, m.body, m.created_at FROM messages m
+        SELECT m.id, m.case_id AS case, m.author, m.body, m.created_at FROM messages m
         WHERE m.case_id=%s AND m.public AND m.id>%s AND {scope} ORDER BY m.id
     """, (case["id"], after, *params)).fetchall()
-    return [routing.visible_message(row, case["lang"]) for row in rows]
+    return [PublicMessage.model_validate(routing.visible_message(row, case["lang"]), strict=True).model_dump(mode="json")
+            for row in rows]
 
 
 def settings(cfg):
     return {
-        "draft_ttl_hours": cfg["conversation"]["draft_ttl_hours"],
         "pending_message_ttl_hours": cfg["conversation"]["pending_message_ttl_hours"],
-        "allow_mode_switch": False,
         "show_website_link": cfg["catalog"]["show_website_link"],
     }
 
@@ -206,8 +257,8 @@ def cards(state, show_website, lang="ru"):
             for card in state.get("options", [])]
 
 
-@router.get("/history")
-def get_history(after: int = 0, case: int | None = None, key=Depends(session_key)):
+@router.get("/history", response_model=History)
+def get_history(key: BrowserKey, after: Cursor = 0, case: int | None = None):
     with store.connect() as db:
         db.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
         row = case_for(db, key, case)
@@ -217,7 +268,7 @@ def get_history(after: int = 0, case: int | None = None, key=Depends(session_key
         actions = [action for action in state.get("actions", [])
                    if not dialogue.legacy_manual_action(action["action"]) and not action["action"].startswith("keep:")]
         return {"case": row["id"], "lang": row["lang"], "mode": row["mode"],
-                "manual": False, "settings": cfg,
+                "settings": cfg,
                 "messages": history(db, row, after, key, config),
                 "progress": catalog_progress.current(db, row["id"]),
                 "draft": reply_stream.current(db, row["id"]),
@@ -231,22 +282,19 @@ def stream_batch(key, case, after, notice_after):
         row = case_for(db, key, case)
         config = store.config(db)
         rows = history(db, row, after, key, config)
-        scope, scope_params = routing.message_scope_filter("web", key, config)
-        notices = db.execute(f"""
-            SELECT m.id, m.case_id AS case
-            FROM messages m JOIN memberships a ON a.case_id=m.case_id
-            JOIN cases c ON c.id=m.case_id
-            WHERE a.kind='web' AND a.identity=%s AND m.case_id<>%s AND m.public
-                AND m.author IN ('staff','admin') AND m.id>%s
-                AND ({CASE_NOT_EXPIRED}) AND {scope}
-                AND NOT EXISTS (
-                    SELECT 1 FROM web_receipts receipt JOIN web_sessions w ON w.channel=receipt.channel
-                    WHERE receipt.message=m.id AND w.identity=a.identity
-                ) ORDER BY m.id
-        """, (key, case, notice_after, *retention_parameters(config), *scope_params)).fetchall()
-        progress = catalog_progress.current(db, case)
-        draft = reply_stream.current(db, case)
-    return rows, notices, progress, draft
+        scope, scope_params = routing.message_scope_filter("web", key.identity, config)
+        notices = []
+        if row["origin_channel"] == "pwa":
+            notices = db.execute(f"""
+                SELECT m.id, m.case_id AS case FROM messages m JOIN cases c ON c.id=m.case_id
+                WHERE c.origin_channel='pwa' AND c.origin_identity=%s AND m.case_id<>%s AND m.public
+                    AND m.author IN ('staff','admin') AND m.id>%s
+                    AND ({CASE_NOT_EXPIRED}) AND {scope} ORDER BY m.id
+            """, (key.identity, case, notice_after, *retention_parameters(config), *scope_params)).fetchall()
+        progress = Progress.model_validate(catalog_progress.current(db, case), strict=True).model_dump()
+        raw_draft = reply_stream.current(db, case)
+        draft = None if raw_draft is None else ReplyDraft.model_validate(raw_draft, strict=True).model_dump()
+    return rows, [Notice.model_validate(notice, strict=True).model_dump() for notice in notices], progress, draft
 
 
 def event(data, event_name=None, identifier=None):
@@ -260,9 +308,8 @@ def event(data, event_name=None, identifier=None):
 
 
 @router.get("/events")
-async def events(request: Request, after: int = 0, notice_after: int = 0,
-                 case: int | None = None, last_event_id: int | None = Header(None),
-                 key=Depends(session_key)):
+async def events(request: Request, key: BrowserKey, after: Cursor = 0, notice_after: Cursor = 0,
+                 case: int | None = None, last_event_id: Annotated[int | None, Header(ge=0)] = None):
     def open_stream():
         with store.connect() as db:
             return case_for(db, key, case)["id"], store.config(db)["transport"]["web_poll_seconds"]
@@ -284,15 +331,15 @@ async def events(request: Request, after: int = 0, notice_after: int = 0,
             if previous_draft and (draft is None or draft["id"] != previous_draft["id"]):
                 yield event(None, "draft")
                 previous_draft = None
+            if progress != previous:
+                yield event(progress, "progress")
+                previous = progress
             for row in rows:
                 cursor = row["id"]
                 yield event(row, identifier=cursor)
             for notice in notices:
                 notice_after = notice["id"]
                 yield event(notice, "notice")
-            if progress != previous:
-                yield event(progress, "progress")
-                previous = progress
             if initial or draft != previous_draft:
                 yield event(draft, "draft")
                 previous_draft = draft
@@ -305,86 +352,22 @@ async def events(request: Request, after: int = 0, notice_after: int = 0,
                              headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
 
 
-@router.post("/messages/{ident:int}/seen")
-def seen(ident: int, body: Seen, key=Depends(session_key)):
-    with store.connect() as db:
-        case_for(db, key, body.case)
-        db.execute("INSERT INTO web_sessions VALUES (%s,%s) ON CONFLICT DO NOTHING", (key,body.channel))
-        role = db.execute("SELECT channel FROM web_sessions WHERE identity=%s", (key,)).fetchone()
-        if role["channel"] != body.channel:
-            raise HTTPException(403)
-        try:
-            recorded = web_receipts.record(db, ident, body.case, body.channel,
-                                           body.shown_at, body.offset_minutes)
-        except LookupError as error:
-            raise HTTPException(404) from error
-    return {"recorded": recorded}
-
-
-@router.post("/links")
-def link_create(body: LinkTarget, key=Depends(session_key)):
-    with store.connect() as db:
-        case = case_for(db, key, body.case)
-        try:
-            return {"url": links.create(db, case["id"], "web", key, body.target)}
-        except ValueError as error:
-            raise HTTPException(422, str(error)) from None
-
-
-@router.post("/links/claim")
-def link_claim(body: ClaimLink, key=Depends(session_key)):
-    with store.connect() as db:
-        case_for(db, key)
-        role = db.execute("SELECT channel FROM web_sessions WHERE identity=%s", (key,)).fetchone()
-        if role and role["channel"] != body.target:
-            raise HTTPException(403)
-        try:
-            return {"code": links.claim(db, body.token, body.target, key)}
-        except ValueError:
-            raise HTTPException(410) from None
-
-
-@router.post("/links/status")
-def link_status(body: ClaimLink, key=Depends(session_key)):
-    with store.connect() as db:
-        case_for(db,key)
-        link = db.execute(f"""
-            SELECT case_id,used,expires>now() AS active FROM links l JOIN cases c ON c.id=l.case_id
-            WHERE token=%s AND target=%s AND claimant=%s AND ({CASE_NOT_EXPIRED})
-        """, (store.digest(body.token),body.target,key, *retention_parameters(store.config(db)))).fetchone()
-        if not link or not (link["active"] or link["used"]):
-            raise HTTPException(410)
-        return ({"confirmed": True,"case": link["case_id"]} if link["used"]
-                else {"confirmed": False})
-
-
-@router.post("/links/confirm")
-def link_confirm(body: Code, key=Depends(session_key)):
-    with store.connect() as db:
-        case_for(db, key)
-        try:
-            return {"case": links.confirm(db, "web", key, body.code)}
-        except ValueError:
-            raise HTTPException(410) from None
-
-
-@router.get("/cases")
-def cases(key=Depends(session_key)):
+@router.get("/cases", response_model=list[int])
+def cases(key: BrowserKey):
     with store.connect() as db:
         current = case_for(db, key)
-        memberships = db.execute(f"""
-            SELECT m.case_id FROM memberships m JOIN cases c ON c.id=m.case_id
-            WHERE m.kind='web' AND m.identity=%s AND ({CASE_NOT_EXPIRED})
-        """, (key, *retention_parameters(store.config(db))))
-        return sorted({current["id"], *(row["case_id"] for row in memberships)})
+        return [row["id"] for row in db.execute(f"""
+            SELECT c.id FROM cases c WHERE c.origin_identity=%s AND c.origin_channel=%s
+                AND ({CASE_NOT_EXPIRED}) ORDER BY c.id
+        """, (key.identity, current["origin_channel"], *retention_parameters(store.config(db))))]
 
 
-@router.post("/cases/{number}")
-def switch(number: int, key=Depends(session_key)):
+@router.post("/cases/{number}", response_model=CurrentCase)
+def switch(number: int, key: BrowserKey):
     with store.connect() as db:
         case_for(db, key, number)
         db.execute("""
             INSERT INTO channels(kind,identity,case_id) VALUES ('web',%s,%s)
             ON CONFLICT (kind,identity) DO UPDATE SET case_id=excluded.case_id
-        """, (key,number))
+        """, (key.identity,number))
     return {"case": number}

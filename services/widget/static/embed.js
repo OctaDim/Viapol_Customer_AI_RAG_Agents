@@ -34,7 +34,6 @@
   frame.id = 'viapol-chat';
   frame.referrerPolicy = 'origin';
   frame.hidden = true;
-  const incoming = new URLSearchParams(location.hash.slice(1)).get('continue');
   let open = false;
   let lang = /^en\b/i.test(script.dataset.lang || document.documentElement.lang) ? 'en' : 'ru';
   let frameReady = false;
@@ -87,10 +86,6 @@
       // embedded document accepts UI events only from this particular window.
       const url = new URL('/chat', origin);
       url.searchParams.set('parent', location.origin);
-      if (incoming) {
-        url.hash = new URLSearchParams({continue: incoming});
-        history.replaceState(null, '', location.pathname + location.search);
-      }
       frame.src = url.href;
     }
     lockMobilePage(open && mobile.matches);
@@ -120,7 +115,6 @@
   root.append(style, frame, button);
   const install = () => {
     document.body.append(host);
-    if (incoming) toggle(true);
   };
   if (document.body) install();
   else document.addEventListener('DOMContentLoaded', install, {once: true});

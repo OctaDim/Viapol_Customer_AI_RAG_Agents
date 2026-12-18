@@ -48,8 +48,10 @@ def reporter(db, case, item):
                     AND status='ready' AND NOT send_started
             """, (METHOD, case["id"]))
             draft_id = item["attempt_id"].int % (2**31 - 1) + 1
-            for channel in db.execute("SELECT identity FROM channels WHERE kind='telegram' AND case_id=%s",
-                                      (case["id"],)):
+            for channel in db.execute("""
+                SELECT h.identity FROM channels h JOIN cases c ON c.id=h.case_id
+                WHERE h.kind='telegram' AND c.id=%s AND c.origin_channel='telegram' AND c.origin_identity=h.identity
+            """, (case["id"],)):
                 routing.queue(db, "public", int(channel["identity"]), METHOD,
                               {"draft_id": draft_id, "text": text, FIELD: draft["id"]}, case["id"])
         published_length = len(text)
@@ -64,7 +66,8 @@ def may_deliver(db, cmd):
     if not draft or draft != {"id": cmd["args"][FIELD], "text": cmd["args"]["text"]}:
         return False
     return db.execute("""
-        SELECT 1 FROM channels WHERE kind='telegram' AND case_id=%s AND identity=%s
+        SELECT 1 FROM channels h JOIN cases c ON c.id=h.case_id
+        WHERE h.kind='telegram' AND c.id=%s AND h.identity=%s AND c.origin_channel='telegram' AND c.origin_identity=h.identity
     """, (cmd["case_id"], target)).fetchone() is not None
 
 

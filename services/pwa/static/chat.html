@@ -41,34 +41,8 @@
   <footer>
     <p id="status" role="status"></p>
     <div class="controls">
-      <button id="manual" type="button" class="secondary" aria-controls="params" aria-expanded="false" data-copy="manual">По параметрам</button>
-      <button id="assistant-mode" type="button" class="secondary" data-copy="assistantMode" hidden>Вернуться к помощнику</button>
       <button id="call" type="button" class="secondary" data-copy="call">Связаться с сотрудником</button>
-      <button id="links" type="button" class="secondary" aria-controls="channel-panel" aria-expanded="false" data-copy="continue">Продолжить в…</button>
     </div>
-    <section id="channel-panel" class="panel" aria-label="Переход между интерфейсами" hidden>
-      <form id="link-create">
-        <label for="target" data-copy="target">Продолжить в</label>
-        <select id="target"></select>
-        <button data-copy="getLink">Создать ссылку</button>
-      </form>
-      <a id="target-link" target="_blank" rel="noopener noreferrer" data-copy="openLink" hidden>Открыть ссылку</a>
-      <form id="link-confirm">
-        <label for="confirm-code" data-copy="confirmCode">Код из нового интерфейса</label>
-        <input id="confirm-code" autocomplete="off" maxlength="32" required>
-        <button data-copy="confirm">Подтвердить</button>
-      </form>
-      <p id="claim-details" hidden>
-        <span data-copy="linkInstruction">Подтвердите этот код в исходном диалоге:</span>
-        <output id="claim-code"></output>
-      </p>
-    </section>
-    <form id="params" class="panel" hidden>
-      <label><span data-copy="date">Дата поездки</span><input id="day" type="date" required></label>
-      <label><span data-copy="size">Человек</span><input id="size" type="number" min="1" required></label>
-      <label class="wide"><span data-copy="wishes">Маршрут или пожелания</span><input id="wishes" maxlength="300"></label>
-      <button data-copy="search">Найти поездки</button>
-    </form>
     <form id="compose">
       <label class="sr-only" for="text" data-copy="textLabel">Ваше сообщение</label>
       <textarea rows="2" required id="text" maxlength="4000" placeholder="Что вы хотели бы увидеть?"></textarea>

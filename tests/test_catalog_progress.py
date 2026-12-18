@@ -21,8 +21,8 @@ SOURCE = "https://viapol.by/test"
 TEXT = {"ru": f"Хочу на экскурсию на {START} 2 человека",
         "en": f"Find a tour for 2 people on {START}"}
 LABELS = {
-    "ru": ("Проверяю даты и свободные места.", "Сверяю сохранённое расписание."),
-    "en": ("Checking dates and availability.", "Checking the saved schedule."),
+    "ru": "Проверяю даты и свободные места.",
+    "en": "Checking dates and availability.",
 }
 
 
@@ -130,7 +130,7 @@ def test_web_progress_restores_phase_operation_and_request(client, held_catalog,
     assert result["options"][0]["cached"] == (not reachable)
     assert bool(result["options"][0]["checked"])
     assert reading.is_set() is (not reachable)
-    assert all(message["body"] not in LABELS[lang] for message in result["messages"])
+    assert all(message["body"] != LABELS[lang] for message in result["messages"])
 
 
 def telegram_command(client):
@@ -167,15 +167,12 @@ def test_telegram_updates_one_temporary_status_and_removes_it(client, held_catal
             assert started.wait(15)
             searching = telegram_command(client)
             assert searching.get("method") == "sendMessage", searching
-            assert searching["args"] == {"chat_id": 205, "text": LABELS[lang][0]}
+            assert searching["args"] == {"chat_id": 205, "text": LABELS[lang]}
             resolve_telegram(client, searching, message_id=message_id)
             release_source.set()
             if not reachable:
                 assert reading.wait(15)
-                saved = telegram_command(client)
-                assert saved["method"] == "editMessageText"
-                assert saved["args"] == {"chat_id": 205, "message_id": message_id, "text": LABELS[lang][1]}
-                resolve_telegram(client, saved, message_id=message_id)
+                assert not telegram_command(client)
         finally:
             release_source.set()
             release_saved.set()
@@ -192,7 +189,7 @@ def test_telegram_updates_one_temporary_status_and_removes_it(client, held_catal
     assert "editMessageText" not in methods
     with store.connect() as db:
         history = db.execute("SELECT body FROM messages WHERE public").fetchall()
-    assert all(message["body"] not in LABELS[lang] for message in history)
+    assert all(message["body"] != LABELS[lang] for message in history)
 
 
 def test_replaced_web_operation_keeps_new_progress_after_late_fallback(client, held_catalog, monkeypatch):
@@ -299,7 +296,7 @@ def test_web_status_restores_history_and_follows_sse(browser, web_servers, chann
     from playwright.sync_api import expect
 
     case, token, operation = 102, "session-102", str(uuid4())
-    fixture = ApiFixture(web_servers["widget"])
+    fixture = ApiFixture()
     fixture.sessions[token] = {case}
     fixture.active[token] = case
     fixture.message(case, "tourist", TEXT[lang])
@@ -346,11 +343,11 @@ def test_web_status_restores_history_and_follows_sse(browser, web_servers, chann
             if channel == "widget":
                 page.get_by_role("button", name="Подобрать поездку").click()
                 view = page.frame_locator("iframe")
-            view.get_by_text(LABELS[lang][0], exact=True).wait_for()
+            view.get_by_text(LABELS[lang], exact=True).wait_for()
             view.locator('article[data-id="1"]').filter(has_text=TEXT[lang]).wait_for()
         with page.expect_request(lambda request: "/v1/events?" in request.url and request.method == "GET"):
             publish(saved)
-            view.get_by_text(LABELS[lang][1], exact=True).wait_for()
+            expect(view.locator("#status")).to_have_text(LABELS[lang])
         page.evaluate("0")  # Dispatch the intercepted reconnect before fulfilling it.
         reply = {"id": 2, "author": "ai", "body": "Нашёл выезд." if lang == "ru" else "Found a departure."}
         publish(idle, f"id: 2\ndata: {json.dumps(reply)}\n\n")

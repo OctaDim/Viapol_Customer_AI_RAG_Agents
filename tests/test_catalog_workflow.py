@@ -1,13 +1,10 @@
 import json
-import os
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from threading import Event
 from uuid import UUID
 
 import pytest
-from alembic import command
-from alembic.config import Config
 from mcp.server.fastmcp import FastMCP
 from mcp.types import CallToolResult, Tool
 from psycopg.types.json import Jsonb
@@ -15,6 +12,7 @@ from psycopg.types.json import Jsonb
 from services.api.viapol import catalog_progress, dialogue, domain_mcp, migrate, store
 from tests.test_mcp_domain import serve
 from tests.test_telegram_isolation import client as client  # noqa: PLC0414
+from tests.test_web_journey import legacy_schema
 
 URL = "https://viapol.by/nesvizh.htm"
 SATURDAY = "2032-01-03"
@@ -174,31 +172,22 @@ def test_unavailable_assistant_can_transfer_original_question(client, monkeypatc
         ]
 
 
-def test_upgrade_retires_manual_settings_from_saved_configuration(client):
-    with migrate.startup_connection(os.environ["VIAPOL_DATABASE_URL"]) as (connection, db):
-        options = Config()
-        options.set_main_option("script_location", str(migrate.DIRECTORY))
-        options.attributes["connection"] = connection
-        command.downgrade(options, "0020_combined_itineraries")
-        assert migrate.revisions(db) == ["0020_combined_itineraries"]
-        original = store.config(db)
+def test_upgrade_retires_manual_settings_from_saved_configuration(client, monkeypatch):
+    with legacy_schema(monkeypatch, "0020_combined_itineraries"):
+        original = store.initial_settings()
         legacy = original | {"conversation": original["conversation"] | {
             "allow_mode_switch": False, "manual_group_sizes": [2, 7],
         }}
-        old = db.execute("UPDATE settings SET value=%s,revision=revision+1 RETURNING revision",
-                         (Jsonb(legacy),)).fetchone()["revision"]
-        connection.commit()
-        with connection.begin():
-            migrate.upgrade(connection)
+        with store.connect() as db:
+            old = db.execute("INSERT INTO settings(value) VALUES (%s) RETURNING revision",
+                             (Jsonb(legacy),)).fetchone()["revision"]
+        store.setup()
+        store.setup()
+        with store.connect() as db:
             assert migrate.revisions(db) == [migrate.head()]
             assert db.execute("SELECT value,revision FROM settings").fetchone() == {
                 "value": original, "revision": old + 1,
             }
-    store.setup()
-    with store.connect() as db:
-        assert db.execute("SELECT value,revision FROM settings").fetchone() == {
-            "value": original, "revision": old + 1,
-        }
 
 
 @pytest.mark.parametrize("correction", [False, True])
