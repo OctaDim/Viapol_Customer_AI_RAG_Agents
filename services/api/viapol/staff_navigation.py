@@ -19,13 +19,13 @@ from .store import config
 from .team import current_staff, public_reply, staff_name
 
 
-def private_message(db, chat, text, buttons=None, *, thread=None):
+def private_message(db, chat, text, buttons=None, *, thread=None, case_id=None):
     args = {"text": text}
     if buttons:
         args["reply_markup"] = {"inline_keyboard": buttons}
     if thread is not None:
         args["message_thread_id"] = thread
-    queue(db, "staff", chat, "sendMessage", args)
+    queue(db, "staff", chat, "sendMessage", args, case_id)
 
 
 def route(case):
@@ -243,8 +243,8 @@ def save_draft(db, chat, text, cfg):
 
 
 def draft_action(db, chat, name, arg, cfg, *, thread=None):
-    def reply(text, buttons=None):
-        private_message(db, chat, text, buttons, thread=thread)
+    def reply(text, buttons=None, *, case_id=None):
+        private_message(db, chat, text, buttons, thread=thread, case_id=case_id)
 
     identifier, _, choice = arg.partition(" ")
     try:
@@ -287,7 +287,7 @@ def draft_action(db, chat, name, arg, cfg, *, thread=None):
             title = f"№{case['id']} · {route(case)}"
             reply(f"{title}\n\n{body}", [[
                 {"text": f"Отправить в {title}"[:64], "callback_data": f"/send-draft {ident}"}
-            ]])
+            ]], case_id=case_id)
         else:
             reply("Этот черновик уже отправлен.")
         return

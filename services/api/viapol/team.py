@@ -63,15 +63,15 @@ def assign(db, case, chat, cfg, *, announce=True):
         WHERE id=%s RETURNING *
     """, (chat, case["id"])).fetchone()
     pending = db.execute(
-        "UPDATE tasks SET closed=now() WHERE case_id=%s AND kind='reply' AND closed IS NULL RETURNING urgent",
+        "UPDATE tasks SET closed=now() WHERE case_id=%s AND kind='reply' AND closed IS NULL",
         (case["id"],),
-    ).fetchall()
+    ).rowcount
     waits = db.execute("""
         SELECT answered IS NULL AS pending FROM transfers WHERE case_id=%s ORDER BY opened DESC,id DESC LIMIT 1
     """, (case["id"],)).fetchone()
     if pending or waits and waits["pending"]:
-        db.execute("INSERT INTO tasks(case_id,staff_id,kind,urgent) VALUES(%s,%s,'reply',%s)",
-                   (case["id"], chat, any(row["urgent"] for row in pending)))
+        db.execute("INSERT INTO tasks(case_id,staff_id,kind) VALUES(%s,%s,'reply')",
+                   (case["id"], chat))
     if old is not None and old != chat:
         staff_text(db, old, case["id"], f"Диалог теперь ведёт {staff_name(db, chat)}.")
     if announce:

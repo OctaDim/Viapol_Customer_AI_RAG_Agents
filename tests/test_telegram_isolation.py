@@ -560,10 +560,10 @@ def test_only_current_healthcheck_can_set_available(client):
         assert not any(r["available"] for r in db.execute("SELECT available FROM staff"))
     act(103,700,callback,True)
     act(104,700,"/break")
-    act(105,700,callback,True)
     with store.connect() as db:
         assert db.execute("SELECT available FROM staff WHERE chat=700").fetchone()["available"] is False
-    act(106,700,"/resume")
+    act(105,701,callback,True)
+    act(106,700,callback,True)
     with store.connect() as db:
         row=db.execute("SELECT available,checked FROM staff WHERE chat=700").fetchone()
         assert row=={"available":True,"checked":now.date()}
@@ -750,8 +750,8 @@ def test_change_after_handoff_keeps_deadline_and_topic(client):
                           (Jsonb({"people": 4}),)).fetchone()
         transfer = uuid4()
         db.execute("INSERT INTO topics(staff_id,case_id,thread) VALUES (777,%s,55)", (case["id"],))
-        db.execute("INSERT INTO transfers(id,case_id,requested,alert_at,due_at,revision) "
-                   "VALUES (%s,%s,'Хочу Несвиж',now(),now()+interval '1 hour',1)",
+        db.execute("INSERT INTO transfers(id,case_id,requested,due_at,revision) "
+                   "VALUES (%s,%s,'Хочу Несвиж',now()+interval '1 hour',1)",
                    (transfer,case["id"]))
         db.execute("INSERT INTO transfer_recipients VALUES (%s,777)", (transfer,))
         old = db.execute("SELECT due_at FROM transfers").fetchone()["due_at"]

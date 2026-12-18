@@ -131,12 +131,12 @@ def test_personal_and_scheduled_prompts_open_the_same_shift(client, monkeypatch,
         callbacks = [row["args"]["reply_markup"]["inline_keyboard"][0][0]["callback_data"] for row in scheduled]
         assert callbacks[0] == button["callback_data"]
         case = db.execute("SELECT * FROM cases WHERE id=%s FOR UPDATE", (case_id,)).fetchone()
-        routing.handoff(db, case, {"people": 2}, "Проверить наличие мест", cfg)
+        routing.handoff(db, case, {"people": 2}, "Проверить наличие мест")
         assert db.execute("SELECT chat FROM transfer_recipients ORDER BY chat").fetchall() == [
             {"chat": 700}, {"chat": 800},
         ]
         db.execute("UPDATE cases SET state=jsonb_set(state,'{people}','3') WHERE id=%s", (case_id,))
-        prior = db.execute("SELECT id,alert_at,due_at FROM transfers").fetchone()
+        prior = db.execute("SELECT id,basis_at,due_at FROM transfers").fetchone()
 
     staff_update(client, 904, 700, "/break")
     staff_update(client, 905, 700, button["callback_data"] if daily else callbacks[0], callback=True)
@@ -145,7 +145,7 @@ def test_personal_and_scheduled_prompts_open_the_same_shift(client, monkeypatch,
     with store.connect() as db:
         assert db.execute("SELECT chat,available FROM staff WHERE chat=ANY(%s) ORDER BY chat",
                           ([700, 701, 702],)).fetchall() == [
-            {"chat": 700, "available": False}, {"chat": 701, "available": True},
+            {"chat": 700, "available": True}, {"chat": 701, "available": True},
             {"chat": 702, "available": False},
         ]
         feedback = db.execute("""
@@ -153,8 +153,8 @@ def test_personal_and_scheduled_prompts_open_the_same_shift(client, monkeypatch,
                 AND method='sendMessage'
         """).fetchall()
         for chat in (700, 701):
-            assert feedback.count({"target": chat, "text": first}) == 1
-            assert feedback.count({"target": chat, "text": again}) == 1
+            assert feedback.count({"target": chat, "text": first}) == (2 if chat == 700 else 1)
+            assert feedback.count({"target": chat, "text": again}) == (0 if chat == 700 else 1)
         assert any(row["target"] == 701 and "провер" in row["text"].lower() for row in feedback
                    if not row["text"].startswith("Проверка связи"))
         recipients = db.execute("SELECT chat FROM transfer_recipients ORDER BY chat").fetchall()
@@ -162,7 +162,7 @@ def test_personal_and_scheduled_prompts_open_the_same_shift(client, monkeypatch,
         late_summary = db.execute("SELECT args->>'text' AS text FROM outbox WHERE target=701 AND transfer=%s",
                                   (prior["id"],)).fetchone()
         assert "Участники: 3" in late_summary["text"]
-        assert db.execute("SELECT id,alert_at,due_at FROM transfers").fetchone() == prior
+        assert db.execute("SELECT id,basis_at,due_at FROM transfers").fetchone() == prior
         assert db.execute("SELECT owner,mode FROM cases WHERE id=%s", (case_id,)).fetchone() == {
             "owner": None, "mode": "waiting",
         }
@@ -190,7 +190,7 @@ def test_ready_keeps_working_when_a_handoff_locks_a_case(client, monkeypatch):
         db.execute("UPDATE settings SET value=%s", (Jsonb(cfg),))
         db.execute("UPDATE staff SET available=false, checked=NULL")
         case = db.execute("SELECT * FROM cases WHERE id=%s", (case_id,)).fetchone()
-        routing.handoff(db, case, case["state"], "Проверить наличие мест", cfg)
+        routing.handoff(db, case, case["state"], "Проверить наличие мест")
         availability.health_check(db, cfg)
         nonce = db.execute("SELECT check_nonce FROM staff WHERE chat=700").fetchone()["check_nonce"]
 
@@ -656,11 +656,11 @@ def test_take_dialog_version_fences_concurrent_actions(client):
 
 def test_handoff_buttons_confirm_assignment_show_history_and_allow_reply(client):
     with store.connect() as db:
-        case_id, cfg = arrange(db)
+        case_id, _ = arrange(db)
         case = db.execute("SELECT * FROM cases WHERE id=%s", (case_id,)).fetchone()
         store.message(db, case_id, "tourist", "Есть места на этот выезд?")
         store.message(db, case_id, "tourist", "pick:old-selection")
-        routing.handoff(db, case, case["state"], "Уточнить выезд", cfg)
+        routing.handoff(db, case, case["state"], "Уточнить выезд")
     summary = client.post("/internal/telegram/staff/next").json()
     assert summary["args"]["chat_id"] == 700
     assert summary["args"]["message_thread_id"] == 30

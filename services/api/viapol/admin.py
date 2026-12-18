@@ -11,7 +11,7 @@ from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.security import HTTPBasic, HTTPBasicCredentials
 from psycopg.errors import UniqueViolation
 from psycopg.types.json import Jsonb
-from pydantic import BaseModel, ConfigDict, Field, SecretStr
+from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, SecretStr, ValidationError
 
 from . import admin_sessions, admin_settings, routing, staff_access, store, telegram_receivers
 from .delivery import CASE_NOT_EXPIRED, retention_parameters
@@ -292,7 +292,7 @@ def settings_history(account=Depends(admin)):
 
 
 CASE_FILTER = """
-    (c.escalated OR c.admin_delivered_at IS NOT NULL OR EXISTS (SELECT 1 FROM transfers marked
+    (c.admin_delivered_at IS NOT NULL OR EXISTS (SELECT 1 FROM transfers marked
        WHERE marked.case_id=c.id AND marked.delivery_alerted_at IS NOT NULL) OR EXISTS (SELECT FROM outbox o
        WHERE o.case_id=c.id AND o.bot='staff' AND o.method='sendMessage'
           AND o.status='sent' AND o.transfer IS NOT NULL AND o.target=ANY(%s::bigint[])))
@@ -300,30 +300,19 @@ CASE_FILTER = """
 
 
 @router.get("/cases")
-def cases(category: str = "", account=Depends(admin)):
+def cases(account=Depends(admin)):
     with store.connect() as db:
         cfg = store.config(db)
         admins = staff_access.historical_administrator_chats(db, cfg)
         return db.execute("""
-            SELECT c.id,c.lang,c.mode,c.owner,c.last_tourist,c.escalated,c.escalated_at,
-                   c.escalation_reason,c.state->>'route' AS route,
-                   t.outcome,t.alerted,t.answered,t.due_at,t.delivery_alerted_at
+            SELECT c.id,c.lang,c.mode,c.owner,c.last_tourist,c.state->>'route' AS route,
+                   t.outcome,t.answered,t.due_at,t.delivery_alerted_at
             FROM cases c LEFT JOIN LATERAL (
-                SELECT outcome,alerted,answered,due_at,delivery_alerted_at FROM transfers
+                SELECT outcome,answered,due_at,delivery_alerted_at FROM transfers
                 WHERE case_id=c.id ORDER BY opened DESC,id DESC LIMIT 1
             ) t ON true WHERE """ + CASE_FILTER + f"""
-              AND (%s='' OR c.escalated=(%s='timeout')) AND ({CASE_NOT_EXPIRED})
-            ORDER BY c.last_tourist DESC
-        """, (admins, category, category, *retention_parameters(cfg))).fetchall()
-
-
-@router.get("/reports/cases")
-def case_report(account=Depends(admin)):
-    from .delivery import case_totals
-
-    with store.connect() as db:
-        zone = store.config(db)["work_calendar"]["timezone"]
-        return case_totals(db, zone)
+              AND ({CASE_NOT_EXPIRED}) ORDER BY c.last_tourist DESC
+        """, (admins, *retention_parameters(cfg))).fetchall()
 
 
 @router.get("/cases/{ident}")
@@ -348,31 +337,11 @@ def case_details(ident: int, account=Depends(admin)):
             WHERE case_id=%s AND bot='staff' AND method='sendMessage' AND transfer IS NOT NULL
             ORDER BY id
         """, (ident,)).fetchall()
-        first_answer = next((item for item in messages if item["public"] and item["author"] in {"staff", "admin"}), None)
-        return {"case": case, "messages": messages, "transfers": transfers, "deliveries": deliveries,
-                "first_answer": first_answer, "reasons": cfg["team"]["escalation_reasons"]}
-
-
-class CaseReview(BaseModel):
-    reason: str
-    comment: str = ""
-
-
-@router.post("/cases/{ident}/review")
-def review_case(ident: int, body: CaseReview, account=Depends(admin)):
-    with store.connect() as db:
-        current_account(db, account)
-        cfg = store.config(db)
-        if body.reason not in cfg["team"]["escalation_reasons"]:
-            raise HTTPException(422, "Выберите причину из настроенного списка")
-        row = db.execute(f"""
-            UPDATE cases c SET escalation_reason=%s,escalation_comment=%s
-            WHERE c.id=%s AND {CASE_FILTER} AND ({CASE_NOT_EXPIRED}) RETURNING id
-        """, (body.reason, body.comment or None, ident, staff_access.historical_administrator_chats(db, cfg),
-              *retention_parameters(cfg))).fetchone()
-        if not row:
-            raise HTTPException(404)
-    return row
+        booked = db.execute(
+            "SELECT 1 FROM bookings WHERE case_id=%s AND status!='cancelled'", (ident,),
+        ).fetchone() is not None
+        return {"case": case, "messages": messages, "transfers": transfers,
+                "deliveries": deliveries, "booked": booked}
 
 
 @router.get("/accounts")
@@ -502,27 +471,75 @@ def airflow_request(method, path, body=None, conflict_ok=False, *, missing_ok=Fa
         raise HTTPException(503, "Airflow недоступен") from None
 
 
-@router.get("/jobs")
-def jobs(account=Depends(admin)):
-    with store.connect() as db:
-        url = store.config(db)["airflow"]["url"]
+class AirflowRun(BaseModel):
+    dag_run_id: str = Field(min_length=1)
+    state: str
+
+
+class AirflowRuns(BaseModel):
+    dag_runs: list[AirflowRun]
+
+
+class AirflowDAG(BaseModel):
+    dag_id: str
+    is_paused: bool
+
+
+class AirflowDAGs(BaseModel):
+    dags: list[AirflowDAG]
+    total_entries: int | None = Field(default=None, ge=0)
+
+
+class AirflowJobStatus(BaseModel):
+    name: str
+    paused: bool
+    latest: str | None
+    run_id: str | None
+    checked_at: AwareDatetime
+    airflow_url: str
+    unavailable: bool = False
+
+
+def observe_jobs():
     report, offset = [], 0
     while True:
-        data = airflow_request("GET", f"dags?offset={offset}")
-        dags = data["dags"]
-        for dag in dags:
-            name = dag["dag_id"]
+        data = AirflowDAGs.model_validate(airflow_request("GET", f"dags?offset={offset}"))
+        for dag in data.dags:
+            name = dag.dag_id
             if not JOB_NAME.fullmatch(name):
                 continue
-            runs = airflow_request("GET", f"dags/{name}/dagRuns?limit=1&order_by=-start_date")["dag_runs"]
-            report.append({"name": name, "paused": dag["is_paused"], "latest": runs[0]["state"] if runs else None,
-                           "run_id": runs[0]["dag_run_id"] if runs else None, "airflow_url": url})
-        offset += len(dags)
-        if not dags or offset >= data.get("total_entries", offset):
+            result = AirflowRuns.model_validate(
+                airflow_request("GET", f"dags/{name}/dagRuns?limit=1&order_by=-start_date"),
+            )
+            run = next(iter(result.dag_runs), None)
+            report.append((name, dag.is_paused, run.state if run else None, run.dag_run_id if run else None))
+        offset += len(data.dags)
+        if not data.dags or data.total_entries is None or offset >= data.total_entries:
             return report
 
 
-@router.post("/jobs/{name}")
+@router.get("/jobs", response_model=list[AirflowJobStatus])
+def jobs(account=Depends(admin)):
+    with store.connect() as db:
+        db.execute("SELECT pg_advisory_xact_lock(hashtextextended('airflow-status',0))")
+        url = store.config(db)["airflow"]["url"]
+        try:
+            observed = observe_jobs()
+        except (HTTPException, ValidationError):
+            observed = None
+        if observed is not None:
+            db.execute("DELETE FROM airflow_job_status")
+            with db.cursor() as cursor:
+                cursor.executemany("INSERT INTO airflow_job_status VALUES (%s,%s,%s,%s,now())", observed)
+        rows = db.execute("""
+            SELECT dag AS name,paused,state AS latest,run_id,checked_at FROM airflow_job_status ORDER BY dag
+        """).fetchall()
+    if observed is None and not rows:
+        raise HTTPException(503, "Airflow недоступен")
+    return [AirflowJobStatus(**row, unavailable=observed is None, airflow_url=url) for row in rows]
+
+
+@router.post("/jobs/{name}", response_model=AirflowRun)
 def start_job(name: str, idempotency_key: str = Header(min_length=1), account=Depends(admin)):
     if not JOB_NAME.fullmatch(name):
         raise HTTPException(422, "Некорректное имя задания")
@@ -535,21 +552,21 @@ def start_job(name: str, idempotency_key: str = Header(min_length=1), account=De
         saved = db.execute("SELECT run_id FROM manual_dag_requests WHERE dag=%s AND operation=%s",
                            (name, operation)).fetchone()
         if saved:
-            return airflow_request("GET", path + "/" + saved["run_id"])
+            return AirflowRun.model_validate(airflow_request("GET", path + "/" + saved["run_id"]))
         # Recover the same run if Airflow accepted a request but our connection
         # closed before its response or PostgreSQL commit.
         result = airflow_request("GET", path + "/" + run, missing_ok=True)
         if result is None:
             active = "&".join("state=" + state for state in ACTIVE_DAG_STATES)
-            data = airflow_request("GET", f"{path}?{active}&limit=1")
-            result = next(iter(data["dag_runs"]), None)
+            data = AirflowRuns.model_validate(airflow_request("GET", f"{path}?{active}&limit=1"))
+            result = next(iter(data.dag_runs), None)
         if result is None:
             result = airflow_request("POST", path, {"dag_run_id": run, "logical_date": None}, True)
             if result is None:
                 result = airflow_request("GET", path + "/" + run)
-        db.execute("INSERT INTO manual_dag_requests VALUES (%s,%s,%s)",
-                   (name, operation, result["dag_run_id"]))
-        return result
+        run_status = AirflowRun.model_validate(result)
+        db.execute("INSERT INTO manual_dag_requests VALUES (%s,%s,%s)", (name, operation, run_status.dag_run_id))
+        return run_status
 
 
 @router.get("/event-failures")

@@ -47,6 +47,16 @@ class ProgramQuery(MCPModel):
         return canonical
 
 
+class NoArguments(MCPModel):
+    pass
+
+
+class KnowledgeProbe(MCPModel):
+    source: str | None
+    checked_at: CheckedAt
+    successful: bool
+
+
 class PublishedDeparture(Departure):
     start_time: str = ""
     duration_days: int | None = None
@@ -136,6 +146,28 @@ def build_app():
         return await asyncio.to_thread(published_program, ProgramQuery(url=url))
 
     @server.tool()
+    async def refresh_programs() -> programs.ProgramRefresh:
+        """Refresh the published content for programs with upcoming departures."""
+        def refresh():
+            with store.connect() as db:
+                db.autocommit = True
+                store.require_installation(db)
+                return programs.refresh(db, store.config(db))
+        return await asyncio.to_thread(refresh)
+
+    @server.tool()
+    async def probe_knowledge() -> KnowledgeProbe:
+        """Check the configured control document without publishing any content."""
+        from .knowledge import probe_recovery_source
+
+        def probe():
+            with store.connect() as db:
+                store.require_installation(db)
+                cfg = store.config(db)
+            return KnowledgeProbe.model_validate(probe_recovery_source(cfg))
+        return await asyncio.to_thread(probe)
+
+    @server.tool()
     async def recheck_departure(url: str, date: DepartureDate, start_time: str = "") -> RecheckResult:
         """Refresh the official timetable and resolve exactly the selected program, day and start time."""
         return await asyncio.to_thread(rechecked_departure, DepartureReference(url=url, date=date, start_time=start_time))
@@ -152,6 +184,8 @@ def build_app():
 TOOLS: dict[str, tuple[type[MCPModel], type[MCPModel]]] = {
     "read_catalog": (CatalogQuery, CatalogResult),
     "read_program": (ProgramQuery, ProgramObservation),
+    "refresh_programs": (NoArguments, programs.ProgramRefresh),
+    "probe_knowledge": (NoArguments, KnowledgeProbe),
     "recheck_departure": (DepartureReference, RecheckResult),
     "handoff_case": (handoff_mcp.HandoffKey, handoff_mcp.HandoffReceipt),
 }

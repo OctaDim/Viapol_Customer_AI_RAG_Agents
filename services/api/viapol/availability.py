@@ -8,12 +8,12 @@ from .delivery import CASE_NOT_EXPIRED, retention_parameters
 
 
 def check_opening(calendar, now):
-    shifts = sorted(intervals(calendar, now.date()))
-    if not shifts:
-        return None
-    first_open = shifts[0][0]
-    earliest = first_open - timedelta(minutes=calendar["staff_check_lead_minutes"])
-    return first_open if earliest <= now < shifts[-1][1] else None
+    lead = timedelta(minutes=calendar["staff_check_lead_minutes"])
+    for day in (now.date(), now.date() + timedelta(days=1)):
+        shifts = sorted(intervals(calendar, day))
+        if shifts and shifts[0][0] - lead <= now < shifts[-1][1]:
+            return shifts[0][0]
+    return None
 
 
 def daily_check(db, chat, day):
@@ -23,10 +23,9 @@ def daily_check(db, chat, day):
         return None
     if staff["check_date"] != day or staff["check_nonce"] is None:
         staff = db.execute("""
-            UPDATE staff SET check_date=%s,check_nonce=%s,
-                available=CASE WHEN checked=%s THEN available ELSE false END
+            UPDATE staff SET check_date=%s,check_nonce=%s
             WHERE chat=%s RETURNING check_nonce
-        """, (day, uuid4(), day, chat)).fetchone()
+        """, (day, uuid4(), chat)).fetchone()
     return staff["check_nonce"]
 
 
@@ -63,14 +62,15 @@ def deliver_pending(db, cfg, chats):
 
 def health_check(db, cfg, now=None):
     from .routing import deliver_to_recipients, queue
+    from .staff_access import administrator_chats
 
     calendar = cfg["work_calendar"]
     zone = ZoneInfo(calendar["timezone"])
     now = now.astimezone(zone) if now else datetime.now(zone)
-    today = now.date()
     opening = check_opening(calendar, now)
     if not opening:
         return 0
+    today = opening.date()
     staff_ids = sorted(set(cfg["staff"]["telegram_ids"]))
     issued = 0
     prompt = f"Проверка связи на {today:%d.%m.%Y}. Готовы получать обращения туристов?"
@@ -90,19 +90,24 @@ def health_check(db, cfg, now=None):
     if now < opening+timedelta(minutes=calendar["previous_owner_check_grace_minutes"]):
         return issued
     # A new round keeps the previous deadlines and conversation identity.
-    unattended=db.execute("""
+    reassigned_staff = sorted(set(staff_ids) - set(administrator_chats(db, cfg)))
+    unattended=db.execute(f"""
        SELECT c.* FROM cases c JOIN staff s ON s.chat=c.owner
        WHERE c.mode='human' AND c.owner=ANY(%s::bigint[])
          AND c.assigned_at<%s AND s.checked IS DISTINCT FROM %s
+         AND ({CASE_NOT_EXPIRED})
        ORDER BY c.id FOR UPDATE OF c SKIP LOCKED
-    """,(staff_ids,datetime.combine(today,datetime.min.time(),now.tzinfo),today)).fetchall()
+    """, (reassigned_staff, datetime.combine(today, datetime.min.time(), now.tzinfo), today,
+          *retention_parameters(cfg))).fetchall()
     for case in unattended:
         previous=db.execute("""SELECT * FROM transfers WHERE case_id=%s
                             ORDER BY opened DESC,id DESC LIMIT 1""",(case["id"],)).fetchone()
-        if not previous or previous["outcome"] in {"phone", "booked"} or (
-            previous["answered"] and db.execute("SELECT 1 FROM bookings WHERE case_id=%s AND status!='cancelled'",
-                                                (case["id"],)).fetchone()
-        ):
+        if not previous or previous["answered"] or not db.execute("""
+            SELECT 1 FROM tasks WHERE case_id=%s AND staff_id=%s AND kind='reply' AND closed IS NULL
+            UNION ALL SELECT 1 WHERE NOT EXISTS (
+                SELECT 1 FROM tasks WHERE case_id=%s AND kind='reply' AND closed>=%s
+            )
+        """, (case["id"], case["owner"], case["id"], previous["opened"])).fetchone():
             continue
         case=db.execute("""UPDATE cases SET mode='waiting',owner=NULL,
                          assignment_version=assignment_version+1 WHERE id=%s RETURNING *""",
@@ -110,11 +115,11 @@ def health_check(db, cfg, now=None):
         db.execute("UPDATE tasks SET closed=now() WHERE case_id=%s AND closed IS NULL AND kind='reply'",(case["id"],))
         # The prior round and this one can share a transaction's now().
         transfer = db.execute("""
-            INSERT INTO transfers(id,case_id,opened,requested,alert_at,due_at,revision)
-            VALUES (%s,%s,GREATEST(clock_timestamp(), %s + interval '1 microsecond'),%s,%s,%s,%s)
+            INSERT INTO transfers(id,case_id,opened,requested,due_at,revision,basis_at,deadline_basis,wait_minutes)
+            VALUES (%s,%s,GREATEST(clock_timestamp(), %s + interval '1 microsecond'),%s,%s,%s,%s,%s,%s)
             RETURNING *
-        """, (uuid4(), case["id"], previous["opened"], previous["requested"], previous["alert_at"],
-              previous["due_at"], previous["revision"])).fetchone()
+        """, (uuid4(), case["id"], previous["opened"], previous["requested"], previous["due_at"],
+              previous["revision"], previous["basis_at"], previous["deadline_basis"], previous["wait_minutes"])).fetchone()
         deliver_to_recipients(db, case, transfer, cfg, today)
     return issued
 
@@ -136,9 +141,9 @@ def change_availability(db, cfg, chat, text, is_button, *, thread=None):
 
     calendar = cfg["work_calendar"]
     now = datetime.now(ZoneInfo(calendar["timezone"]))
-    today = now.date()
     authorized = chat in cfg["staff"]["telegram_ids"]
     opening = check_opening(calendar, now)
+    today = opening.date() if opening else now.date()
     if action == "/start":
         from .staff_navigation import filters
 
@@ -159,12 +164,12 @@ def change_availability(db, cfg, chat, text, is_button, *, thread=None):
             reply("Подтвердите выход кнопкой «Я на работе» в приветствии или в плановой проверке.")
             return True
         staff = db.execute("""
-            SELECT checked FROM staff WHERE chat=%s AND check_date=%s AND check_nonce::text=%s FOR NO KEY UPDATE
+            SELECT checked,available FROM staff WHERE chat=%s AND check_date=%s AND check_nonce::text=%s FOR NO KEY UPDATE
         """, (chat, today, nonce)).fetchone()
         if not staff:
             reply("Эта проверка выхода недействительна. Откройте служебное меню через «Старт».")
             return True
-        if staff["checked"] == today:
+        if staff["checked"] == today and staff["available"]:
             reply("Вы уже на работе")
             return True
         db.execute("UPDATE staff SET checked=%s,available=true WHERE chat=%s", (today, chat))
@@ -180,10 +185,10 @@ def change_availability(db, cfg, chat, text, is_button, *, thread=None):
             reply("Вы уже принимаете обращения." if available else "Новые обращения уже приостановлены.")
             return True
         db.execute("UPDATE staff SET available=%s WHERE chat=%s", (available, chat))
-        response = "Вы принимаете обращения." if available else "Перерыв."
+        response = "Вы на работе и можете принимать обращения" if available else "Работа завершена."
 
-    button = ({"text": "Снова на работе", "callback_data": "/resume"} if action == "/break" else
-              {"text": "Приостановить новые обращения", "callback_data": "/break"})
+    button = ({"text": "Я на работе", "callback_data": f"/ready {daily_check(db, chat, today)}"} if action == "/break" else
+              {"text": "Завершить работу", "callback_data": "/break"})
     reply(response, {"inline_keyboard": [[button]]})
     if action != "/break":
         deliver_pending(db, cfg, [chat])

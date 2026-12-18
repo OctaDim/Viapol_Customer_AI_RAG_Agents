@@ -97,7 +97,7 @@ def test_migration_retires_active_selection_and_preserves_bookings_and_reply_sco
             db.execute("UPDATE settings SET value=%s", (Jsonb(cfg),))
             store.sync_staff(db, cfg)
             case = db.execute("SELECT * FROM cases WHERE id=%s", (second,)).fetchone()
-            routing.handoff(db, case, state, "/staff", cfg)
+            routing.handoff(db, case, state, "/staff")
             availability.deliver_pending(db, cfg, [700])
             summary, = db.execute("""
                 SELECT args->>'text' AS body FROM outbox WHERE bot='staff' AND target=700 AND transfer IS NOT NULL

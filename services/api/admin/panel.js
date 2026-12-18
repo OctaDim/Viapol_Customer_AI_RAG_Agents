@@ -129,9 +129,7 @@ const sectionNames = {
   timeouts: 'Время ожидания внешних сервисов',
 };
 const fieldNames = {
-  alert_before_closing: 'Предупреждать администратора до закрытия',
   after_hours_extra_wait_minutes: 'Прибавка к сроку после открытия',
-  admin_alert_minutes: 'Срок предупреждения администратора',
   quoted_wait_minutes: 'Срок ответа туристу',
   telegram_ids: 'Telegram ID сотрудников',
   administrator_telegram_ids: 'Telegram ID администраторов',
@@ -366,14 +364,22 @@ async function showCase(ident, position) {
   const data = await api('cases/' + ident);
   const c = data.case;
   const pane = card();
-  pane.append(element('h2', 'Обращение №' + c.id),
-    element('p', c.escalation_reason || 'Причина не установлена'));
+  pane.append(element('h2', 'Обращение №' + c.id));
+  if (data.booked) pane.append(element('p', 'Бронь оформлена'));
+  if (data.transfers.at(-1)?.outcome === 'phone') pane.append(element('p', 'Переведено в звонок'));
+  const formatDate = value => value ? new Date(value).toLocaleString('ru-RU', {
+    timeZone: state.config.values.work_calendar.timezone,
+  }) : '—';
   for (const transfer of data.transfers) {
     const section = element('details');
-    section.append(element('summary', 'Передача от ' + dateTime(transfer.opened)),
+    section.append(element('summary', 'Передача от ' + formatDate(transfer.opened)),
       element('p', transfer.requested), element('p', 'Версия настроек ' + transfer.revision),
-      element('p', 'Срок предупреждения: ' + dateTime(transfer.alert_at)),
-      element('p', 'Срок, сообщённый туристу: ' + dateTime(transfer.due_at)));
+      element('p', 'Срок, сообщённый туристу: ' + formatDate(transfer.due_at)));
+    if (transfer.basis_at && transfer.wait_minutes !== null) {
+      const basis = {handoff: 'Начало передачи', opening: 'Ближайшее открытие', clarification: 'Исходный срок'};
+      section.append(element('p', basis[transfer.deadline_basis] + ' · ' + formatDate(transfer.basis_at) +
+        ' + ' + transfer.wait_minutes + ' мин'));
+    }
     for (const delivery of data.deliveries.filter(row => row.transfer === transfer.id)) {
       section.append(element('p', 'Чат ' + delivery.target + ' · ' +
         (delivery.sent_at ? 'Доставлено ' + dateTime(delivery.sent_at) : 'Ожидается подтверждение') +
@@ -381,8 +387,6 @@ async function showCase(ident, position) {
     }
     pane.append(section);
   }
-  if (data.first_answer) pane.append(element('p', 'Первый принятый ответ: ' +
-    (data.first_answer.author === 'staff' ? 'сотрудник' : 'администратор') + ' · ' + dateTime(data.first_answer.created_at)));
   const history = element('details');
   history.append(element('summary', 'Переписка'));
   const authors = {tourist: 'Турист', ai: 'Помощник', staff: 'Сотрудник Виаполя',
@@ -394,87 +398,23 @@ async function showCase(ident, position) {
     history.append(message);
   }
   pane.append(history);
-  const controls = actions(), reasons = element('select'), comment = element('textarea');
-  reasons.append(element('option', 'Причина не установлена', {value: ''}));
-  for (const reason of data.reasons) reasons.append(element('option', reason));
-  reasons.value = c.escalation_reason || '';
-  comment.value = c.escalation_comment || '';
-  pane.append(label('Причина задержки', reasons), label('Комментарий администратора', comment), controls);
-  addButton(controls, 'Сохранить разбор', async () => {
-    if (!reasons.value) throw Error('Выберите причину');
-    await api('cases/' + ident + '/review', {reason: reasons.value, comment: comment.value});
-    await showCase(ident, position);
-    showStatus('Разбор сохранён');
-  });
   position.replaceChildren(pane);
 }
 
 sections.cases = async () => {
-  const controls = actions();
-  const filter = element('select');
-  for (const [value, text] of Object.entries({'': 'Все обращения', normal: 'Обычные', timeout: 'Проблемные по таймауту'}))
-    filter.append(element('option', text, {value}));
-  controls.append(label('Категория', filter));
   const list = element('ul', undefined, {class: 'dialog-list'}), position = element('div');
-  async function load() {
-    const rows = await api('cases?category=' + filter.value);
-    list.replaceChildren();
-    position.replaceChildren();
-    if (!rows.length) list.append(element('li', 'В этой категории пока нет обращений'));
-    for (const c of rows) {
-      const li = element('li');
-      const status = c.answered ? 'Ответ получен' : c.alerted ? 'Ожидает ответа' : 'Передано';
-      addButton(li, '№' + c.id + ' · ' + (c.route || 'Подбор') + ' · ' + status,
-        () => showCase(c.id, position), 'secondary');
-      if (c.escalation_reason) li.append(document.createTextNode(' ' + c.escalation_reason));
-      list.append(li);
-    }
+  const rows = await api('cases');
+  if (!rows.length) list.append(element('li', 'Пока нет обращений'));
+  for (const c of rows) {
+    const li = element('li');
+    const status = c.outcome === 'phone' ? 'Переведено в звонок' :
+      c.outcome === 'booked' ? 'Бронь оформлена' :
+      c.answered ? 'Ожидание завершено' : c.delivery_alerted_at ? 'Требует внимания · доставка' : 'Ожидает ответа';
+    addButton(li, '№' + c.id + ' · ' + (c.route || 'Подбор') + ' · ' + status,
+      () => showCase(c.id, position), 'secondary');
+    list.append(li);
   }
-  filter.onchange = () => guarded(load);
-  content.append(controls, list, position);
-  await load();
-};
-
-sections.reports = async () => {
-  const rows = await api('reports/cases');
-  if (!rows.length) {
-    content.append(element('p', 'Пока нет переданных обращений'));
-    return;
-  }
-  const reasons = {
-    text_on_time: 'Текст вовремя', text_late: 'Текст с задержкой',
-    text_unscheduled: 'Текст, срок ответа не задан',
-    phone: 'Принят звонок', administrator: 'Ответил администратор',
-    staff_not_answered: 'Передано, сотрудник ещё не ответил',
-    not_delivered: 'Нет подтверждения доставки',
-    assistant_resolved: 'Решено помощником после передачи',
-  };
-  const table = element('table'), heading = element('thead'), title = element('tr');
-  for (const text of ['Месяц передачи', 'Категория', 'Результат', 'Причина задержки', 'Обращений'])
-    title.append(element('th', text, {scope: 'col'}));
-  heading.append(title);
-  const body = element('tbody');
-  for (const row of rows) {
-    const tr = element('tr');
-    const formatMonth = new Intl.DateTimeFormat('ru-RU', {month: 'long', year: 'numeric', timeZone: 'UTC'});
-    for (const text of [formatMonth.format(new Date(row.period)), row.category === 'timeout' ? 'Проблемный по таймауту' : 'Обычный',
-      reasons[row.outcome] || row.outcome, row.reason || 'Причина не установлена', String(row.total)])
-      tr.append(element('td', text));
-    body.append(tr);
-  }
-  table.append(heading, body);
-  const amount = name => rows.filter(row => row.outcome === name).reduce((total, row) => total + row.total, 0);
-  const onTime = amount('text_on_time'), late = amount('text_late'), phone = amount('phone');
-  const rate = onTime + late ? new Intl.NumberFormat('ru-RU', {
-    style: 'percent', maximumFractionDigits: 1,
-  }).format(onTime / (onTime + late)) : '—';
-  const totals = card();
-  totals.append(element('p', 'Ответы сотрудников вовремя: ' + rate),
-    element('p', 'Принятые обращения сотрудников: ' + (onTime + late + phone + amount('text_unscheduled')) + ' · из них звонки: ' + phone),
-    element('p', 'Решено помощником после передачи: ' + amount('assistant_resolved')));
-  const scroller = element('div', undefined, {class: 'scroll'});
-  scroller.append(table);
-  content.append(totals, scroller);
+  content.append(list, position);
 };
 
 function operationKey() {
@@ -489,12 +429,16 @@ sections.jobs = async () => {
   const names = {queued: 'В очереди', running: 'Выполняется', success: 'Выполнено', failed: 'С ошибкой'};
   async function load() {
     const jobs = await api('jobs');
+    const unavailable = jobs.some(job => job.unavailable);
     list.replaceChildren();
+    if (unavailable) list.append(element('p', 'Airflow недоступен'));
     for (const job of jobs) {
       const row = card(), operations = actions();
       row.append(element('h2', job.name),
         element('p', (job.paused ? 'Расписание приостановлено' : 'По расписанию') + ' · ' +
           (names[job.latest] || job.latest || 'Ещё не запускалось')));
+      if (job.run_id) row.append(element('p', 'Запуск ' + job.run_id));
+      if (unavailable) row.append(element('p', 'Последняя проверка · ' + dateTime(job.checked_at)));
       let operation = operationKey();
       addButton(operations, 'Запустить сейчас', async () => {
         const run = await api('jobs/' + job.name, {}, 'POST', {'Idempotency-Key': operation});
@@ -505,7 +449,7 @@ sections.jobs = async () => {
       row.append(operations);
       list.append(row);
     }
-    if (!jobs.length) list.append(element('p', 'Задания Виаполя не найдены'));
+    if (!jobs.length && !unavailable) list.append(element('p', 'Задания Виаполя не найдены'));
   }
   addButton(controls, 'Обновить статусы', load, 'secondary');
   content.append(controls, list);

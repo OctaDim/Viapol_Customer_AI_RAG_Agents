@@ -8,7 +8,7 @@ import httpx
 import pytest
 from psycopg.types.json import Jsonb
 
-from services.api.viapol import delivery, knowledge, routing, store
+from services.api.viapol import knowledge, routing, store
 from tests.test_telegram_isolation import client  # pytest fixture
 
 
@@ -208,7 +208,7 @@ def test_resolved_question_updates_both_topics_and_corrected_deadline_uses_origi
     checked = {'route':'Nesvizh','date':'2032-06-01','title':'Nesvizh','seats':'5','price':'180 BYN'}
     state = {'chosen':checked,'route':'Nesvizh'}
     opened = datetime.now(timezone.utc) - timedelta(minutes=25)
-    alert_at, due_at = opened + timedelta(minutes=35), opened + timedelta(hours=1)
+    due_at = opened + timedelta(hours=1)
     with store.connect() as db:
         cfg = store.config(db)
         cfg["knowledge_base"].update(enabled=True, api_url="http://source.invalid/search")
@@ -216,9 +216,9 @@ def test_resolved_question_updates_both_topics_and_corrected_deadline_uses_origi
         case_id = store.channel_case(db, 'telegram', '103', 'en')['id']
         db.execute("UPDATE cases SET mode='waiting',state=%s WHERE id=%s", (Jsonb(state),case_id))
         db.execute("INSERT INTO staff(chat) VALUES(701),(702)")
-        db.execute("""INSERT INTO transfers(id,case_id,opened,requested,alert_at,due_at,revision)
-                      VALUES(%s,%s,%s,%s,%s,%s,1)""",
-                   (transfer_id,case_id,opened,question,alert_at,due_at))
+        db.execute("""INSERT INTO transfers(id,case_id,opened,requested,due_at,revision)
+                      VALUES(%s,%s,%s,%s,%s,1)""",
+                   (transfer_id,case_id,opened,question,due_at))
         db.execute("INSERT INTO tasks(case_id,staff_id,kind) VALUES(%s,701,'reply'),(%s,702,'reply')", (case_id,case_id))
         db.execute("INSERT INTO transfer_recipients VALUES(%s,701),(%s,702)", (transfer_id,transfer_id))
         turn_id = store.message(db,case_id,'tourist',question)
@@ -235,18 +235,20 @@ def test_resolved_question_updates_both_topics_and_corrected_deadline_uses_origi
                                 AND args->>'text' LIKE 'Вопрос решён%%' ORDER BY target""", (case_id,)).fetchall()
         assert notices == [{'target':701},{'target':702}]
         assert db.execute("SELECT 1 FROM tasks WHERE closed IS NULL").fetchone() is None
-        assert [row['total'] for row in delivery.case_totals(db,'Europe/Minsk')
-                if row['outcome']=='assistant_resolved'] == [1]
+        assert db.execute("SELECT outcome FROM transfers WHERE id=%s", (transfer_id,)).fetchone() == {
+            "outcome": "assistant_resolved",
+        }
         case = db.execute('SELECT * FROM cases WHERE id=%s FOR UPDATE', (case_id,)).fetchone()
         assert case['mode'] == 'ai'
         corrected = 'I meant whether there is a dairy-free lunch?'
         routing.publish_turn(db,case,corrected,cfg,{
             'profile':state,'reply':'Staff will check the menu.','handoff':True,'handoff_request':corrected,
         })
-        latest = db.execute('SELECT alert_at,due_at FROM transfers WHERE id<>%s', (transfer_id,)).fetchone()
+        latest = db.execute('SELECT basis_at,due_at FROM transfers WHERE id<>%s', (transfer_id,)).fetchone()
         extra = timedelta(minutes=cfg['handoff']['reopened_question_extra_minutes'])
-        assert latest == {'alert_at':alert_at+extra,'due_at':due_at+extra}
-        assert not [row for row in delivery.case_totals(db,'Europe/Minsk') if row['outcome']=='assistant_resolved']
+        assert latest == {'basis_at':due_at,'due_at':due_at+extra}
+        assert db.execute("SELECT corrected_at FROM assistant_resolutions WHERE transfer=%s",
+                          (transfer_id,)).fetchone()["corrected_at"] is not None
 
 
 def test_source_recheck_keeps_original_and_sends_edited_correction_once(client, monkeypatch):

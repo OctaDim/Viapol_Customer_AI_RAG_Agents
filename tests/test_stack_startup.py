@@ -9,7 +9,6 @@ import signal
 import subprocess
 import time
 from datetime import datetime
-from pathlib import Path
 from zoneinfo import ZoneInfo
 
 import httpx
@@ -68,6 +67,52 @@ def isolated_copy(root):
             ignore=shutil.ignore_patterns(".venv", "__pycache__", ".git", ".env", "local",
                                           "*.local.toml", "compose.override.yaml"),
         )
+
+
+def verify_airflow_resume(directory, env, dsn):
+    command = ["docker", "compose"]
+    subprocess.run([*command, "stop", "scheduler"], cwd=directory, env=env, check=True, timeout=45)
+    with psycopg.connect(dsn) as db:
+        db.execute("""
+            UPDATE settings SET value=jsonb_set(jsonb_set(value,'{scheduler,retention_local_time}',to_jsonb('00:00'::text)),
+                                                   '{catalog,programs_refresh_local_time}',to_jsonb('00:00'::text))
+        """)
+        jobs = ("catalog", "programs", "retention", "inactivity")
+        for job in jobs:
+            db.execute("""
+                INSERT INTO job_ticks VALUES(%s,now()-interval '2 days')
+                ON CONFLICT(name) DO UPDATE SET finished=excluded.finished
+            """, (job,))
+        expired = db.execute("""
+            INSERT INTO cases(lang,last_tourist) VALUES ('ru',now()-interval '181 days') RETURNING id
+        """).fetchone()[0]
+        waiting = db.execute("""
+            INSERT INTO cases(lang,last_tourist,state,inactivity_due_at)
+            VALUES ('ru',now()-interval '75 minutes','{"phone":"fixture"}',now()-interval '10 minutes') RETURNING id
+        """).fetchone()[0]
+        db.execute("""
+            INSERT INTO messages(case_id,author,body,primary_answer,created_at)
+            VALUES (%s,'ai','Первый ответ',true,now()-interval '70 minutes')
+        """, (waiting,))
+        resumed_after = db.execute("SELECT clock_timestamp()").fetchone()[0]
+    subprocess.run([*command, "start", "scheduler"], cwd=directory, env=env, check=True, timeout=45)
+    end = time.monotonic() + 180
+    with psycopg.connect(dsn, autocommit=True) as db:
+        while time.monotonic() < end:
+            completed = db.execute("""
+                SELECT count(*) FROM job_ticks WHERE name=ANY(%s) AND finished>%s
+            """, (list(jobs), resumed_after)).fetchone()[0]
+            if completed == len(jobs):
+                break
+            time.sleep(1)
+        else:
+            pytest.fail("Airflow did not resume every due maintenance job")
+        assert db.execute("SELECT count(*) FROM cases WHERE id=%s", (expired,)).fetchone() == (0,)
+        assert db.execute("SELECT count(*) FROM transfers WHERE case_id=%s", (waiting,)).fetchone() == (1,)
+        assert db.execute("""
+            SELECT count(*) FROM inbox WHERE bot='job:programs' AND created_at>%s
+                AND event->'result' ? 'fresh' AND event->'result' ? 'cached'
+        """, (resumed_after,)).fetchone() == (1,)
 
 
 def test_full_stack_up_and_repeat_use_the_same_installation(tmp_path):
@@ -222,6 +267,7 @@ def test_full_stack_up_and_repeat_use_the_same_installation(tmp_path):
                 expect_ready(client, airflow + "/api/v2/dags/viapol_backup_metadata", headers=auth_headers)
                 admin = ("demo-owner", password)
                 jobs = client.get(api + "/admin/jobs", auth=admin).raise_for_status().json()
+                assert not any(job["unavailable"] for job in jobs)
                 assert {"viapol_catalog", "viapol_backup_application", "viapol_backup_metadata"}.issubset(
                     {job["name"] for job in jobs}
                 )
@@ -275,6 +321,7 @@ def test_full_stack_up_and_repeat_use_the_same_installation(tmp_path):
                 for job, run_id in finished_runs.items():
                     completed = expect_ready(client, f"{airflow}/api/v2/dags/{job}/dagRuns/{run_id}", headers=auth_headers)
                     assert completed["state"] == "success"
+                verify_airflow_resume(root / "services/airflow", env, dsn)
         finally:
             for process in processes:
                 try:

@@ -44,10 +44,16 @@ def accept(db, bot, update):
         stream += ":" + str(message.get("message_thread_id", ""))
     # Serialize acceptance within this chat, including creation of its first case.
     db.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s,0))", (bot + ":" + stream,))
+    topic = None
+    if bot == "staff" and message.get("message_thread_id") is not None:
+        topic = db.execute("""
+            SELECT c.id FROM topics t JOIN cases c ON c.id=t.case_id
+            WHERE t.staff_id=%s AND t.thread=%s FOR KEY SHARE OF c
+        """, (chat.get("id"), message["message_thread_id"])).fetchone()
     new = db.execute("""
-        INSERT INTO inbox(bot,seq,event,stream_key) VALUES(%s,%s,%s,%s)
+        INSERT INTO inbox(bot,seq,event,stream_key,case_id) VALUES(%s,%s,%s,%s,%s)
         ON CONFLICT DO NOTHING RETURNING seq
-    """, (bot, seq, Jsonb(update), stream)).fetchone()
+    """, (bot, seq, Jsonb(update), stream, topic["id"] if topic else None)).fetchone()
     if new and bot == "public":
         # A previously accepted channel command can still change the active case.
         unbound = db.execute("""
@@ -225,7 +231,8 @@ def finish_progress(db, item):
 
 def complete(db,item):
     failure_cycles.succeeded(db,item["bot"],item["seq"])
-    db.execute("""UPDATE inbox SET done=true,attempt_id=NULL,attempt_until=NULL,next_attempt=NULL
+    db.execute("""UPDATE inbox SET done=true,attempt_id=NULL,attempt_until=NULL,next_attempt=NULL,
+                      event=CASE WHEN bot='staff' THEN '{}'::jsonb ELSE event END
                   WHERE bot=%s AND seq=%s AND attempt_id=%s""",
                (item["bot"],item["seq"],item["attempt_id"]))
     finish_progress(db, item)
@@ -387,8 +394,10 @@ def execute(item):
             item["work_text"]=row["work_text"]
             item["turn_parts"]=row["turn_parts"]
             item["event"]=row["event"]
-    if case_id is None:
+    if case_id is None or item["bot"] == "staff":
         with store.connect() as db:
+            if case_id is not None:
+                db.execute("SELECT id FROM cases WHERE id=%s FOR UPDATE", (case_id,))
             if not held(db,item):
                 return False
             restarted=routing.handle(db,item["bot"],item["event"])
@@ -530,7 +539,7 @@ def record_failure(db, row, cfg, exhausted):
     finish_progress(db, row)
     if exhausted:
         failure_cycles.exhausted(db,row["bot"],row["seq"])
-        if row["case_id"] and not row["delay_notified"]:
+        if row["bot"] != "staff" and row["case_id"] and not row["delay_notified"]:
             db.execute("UPDATE inbox SET delay_notified=true WHERE bot=%s AND seq=%s",(row["bot"],row["seq"]))
             case=db.execute("SELECT * FROM cases WHERE id=%s",(row["case_id"],)).fetchone()
             waiting=db.execute("""SELECT count(*) AS n FROM inbox WHERE bot=%s AND stream_key=%s

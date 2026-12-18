@@ -47,7 +47,7 @@ def test_browser_session_checks_origin_and_cannot_return_after_reenabling(panel)
     token = login.json()["csrf"]
     assert panel.get("/admin/config").json()["login"] == OPERATOR[0]
     revision = panel.get("/admin/config").json()["revision"]
-    preview = {"revision": revision, "patch": {"handoff": {"alert_before_closing": True}}}
+    preview = {"revision": revision, "patch": {"handoff": {"quoted_wait_minutes": 75}}}
     assert panel.post("/admin/preview", headers=origin, json=preview).status_code == 403
     assert panel.post("/admin/preview", headers={
         "Origin": "http://unrelated.example", "X-CSRF-Token": token,
@@ -146,7 +146,7 @@ def test_password_reset_wins_over_inflight_scrypt_login(panel, monkeypatch):
 
 def test_basic_clients_still_work_but_cross_origin_browser_writes_are_rejected(panel):
     revision = panel.get("/admin/config", auth=CHIEF).json()["revision"]
-    preview = {"revision": revision, "patch": {"handoff": {"alert_before_closing": True}}}
+    preview = {"revision": revision, "patch": {"handoff": {"quoted_wait_minutes": 75}}}
     cross_origin = {"Origin": "http://unrelated.example", "Sec-Fetch-Site": "cross-site"}
     assert panel.post("/admin/preview", auth=CHIEF, headers=cross_origin, json=preview).status_code == 403
     assert panel.post("/admin/preview", auth=CHIEF, json=preview).status_code == 200
@@ -205,7 +205,7 @@ def test_knowledge_probe_uses_current_settings(panel, monkeypatch):
 def test_import_preview_requires_password_and_tracks_versions(panel):
     config = panel.get("/admin/config", auth=CHIEF).json()
     assert panel.get("/admin/export", auth=CHIEF).status_code == 200
-    text = ('[handoff]\nalert_before_closing = true\n'
+    text = ('[handoff]\nquoted_wait_minutes = 75\n'
             '[work_calendar.exceptions."2027-01-04"]\nkind = "closed"\nhours = []\n')
     body = {"text": text, "revision": config["revision"], "replace": False}
     pre = panel.post("/admin/preview", auth=CHIEF, json=body)
@@ -218,7 +218,7 @@ def test_import_preview_requires_password_and_tracks_versions(panel):
     assert applied.status_code == 200
     history = panel.get("/admin/settings-history", auth=OPERATOR).json()
     assert [v["actor"] for v in history][:2] == ["chief", "system"]
-    assert {"handoff.alert_before_closing", "work_calendar.exceptions.2027-01-04.kind"} <= {
+    assert {"handoff.quoted_wait_minutes", "work_calendar.exceptions.2027-01-04.kind"} <= {
         c["key"] for c in history[0]["changes"]
     }
     result = panel.post("/admin/apply", auth=CHIEF, json=body)
@@ -384,6 +384,31 @@ def test_airflow_active_run_is_reused_then_same_click_replays(panel, monkeypatch
     assert new.status_code == 200 and new.json()["dag_run_id"].startswith("manual__viapol_")
 
 
+def test_airflow_panel_keeps_last_confirmed_status_after_failure(panel, monkeypatch):
+    from fastapi import HTTPException
+
+    from services.api.viapol import admin
+
+    online = True
+
+    def airflow(method, path):
+        if not online:
+            raise HTTPException(503, "Airflow недоступен")
+        if path.startswith("dags?"):
+            return {"dags": [{"dag_id": "viapol_catalog", "is_paused": False},
+                             {"dag_id": "viapol_programs", "is_paused": True}], "total_entries": 2}
+        return {"dag_runs": [{"dag_run_id": "scheduled-test", "state": "success"}]
+                if "viapol_catalog" in path else []}
+
+    monkeypatch.setattr(admin, "airflow_request", airflow)
+    first = panel.get("/admin/jobs", auth=OPERATOR).raise_for_status().json()
+    assert first[0]["run_id"] == "scheduled-test" and first[0]["latest"] == "success"
+    assert first[1]["latest"] is None and first[1]["paused"]
+    online = False
+    failed = panel.get("/admin/jobs", auth=OPERATOR).raise_for_status().json()
+    assert failed == [job | {"unavailable": True} for job in first]
+
+
 def test_admin_import_browser_round_trip(panel):
     executable = os.environ.get("VIAPOL_TEST_CHROMIUM")
     if not executable:
@@ -428,30 +453,29 @@ def test_admin_import_browser_round_trip(panel):
         browser.close()
 
 
-def test_reports_keep_counts_when_identifying_data_expires(panel):
+def test_retention_removes_expired_case_without_archiving_statistics(panel):
     from psycopg.types.json import Jsonb
 
     from services.api.viapol.delivery import expire_cases
 
     with store.connect() as db:
         case = db.execute("""
-            INSERT INTO cases(lang,last_tourist,state,escalated,escalation_reason)
-            VALUES ('ru', now()-interval '400 days', %s, true, 'Вне рабочего времени')
-            RETURNING id
+            INSERT INTO cases(lang,last_tourist,state,admin_delivered_at)
+            VALUES ('ru', now()-interval '400 days', %s, now()) RETURNING id
         """, (Jsonb({"phone": "synthetic-contact"}),)).fetchone()["id"]
         db.execute("""
             INSERT INTO transfers(id,case_id,requested,opened,due_at,answered,outcome,revision)
             VALUES (%s,%s,'private-message',now()-interval '400 days',now(),now(),'text',1)
         """, (uuid.uuid4(), case))
-    route = "/admin/reports/cases"
-    before = panel.get(route, auth=OPERATOR).json()
-    assert len(before) == 1 and before[0]["outcome"] == "text_on_time" and before[0]["total"] == 1
+        revisions = db.execute("SELECT revision FROM setting_versions ORDER BY revision").fetchall()
+    assert panel.get("/admin/reports/cases", auth=OPERATOR).status_code == 404
+    assert panel.post(f"/admin/cases/{case}/review", auth=OPERATOR, json={"reason": "late"}).status_code == 404
+    assert panel.get(f"/admin/cases/{case}", auth=OPERATOR).status_code == 404
     with store.connect() as db:
         assert expire_cases(db, store.config(db)) == 1
-    after = panel.get(route, auth=OPERATOR).json()
-    assert after == before
-    assert "synthetic-contact" not in str(after) and "private-message" not in str(after)
-    assert panel.get(f"/admin/cases/{case}", auth=OPERATOR).status_code == 404
+        assert not db.execute("SELECT 1 FROM transfers WHERE case_id=%s", (case,)).fetchone()
+        assert not db.execute("SELECT to_regclass('monthly_case_totals') AS archive").fetchone()["archive"]
+        assert db.execute("SELECT revision FROM setting_versions ORDER BY revision").fetchall() == revisions
 
 
 def test_disabled_linked_administrator_loses_telegram_rights(panel, monkeypatch):

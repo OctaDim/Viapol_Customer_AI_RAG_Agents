@@ -4,7 +4,7 @@ import os
 import re
 import uuid
 from concurrent.futures import Future, TimeoutError
-from datetime import datetime,timezone
+from datetime import UTC, datetime
 from threading import Lock, Thread, Timer
 from time import monotonic
 from zoneinfo import ZoneInfo
@@ -110,7 +110,7 @@ def reopened_question(db, case, profile, text):
     if not topic or not chosen.get('route') or not chosen.get('date'):
         return None
     match = db.execute("""
-        SELECT t.id,t.requested,t.alert_at,t.due_at FROM assistant_resolutions r
+        SELECT t.id,t.due_at FROM assistant_resolutions r
             JOIN transfers t ON t.id=r.transfer
         WHERE t.case_id=%s AND r.corrected_at IS NULL AND r.topic=%s AND r.route=%s AND r.departure=%s
         ORDER BY t.opened DESC,t.id DESC LIMIT 1 FOR UPDATE OF r
@@ -227,18 +227,56 @@ def record_probe(db, inc, successful, cfg):
     return 'recovered' if done else 'checking'
 
 
-def recover(db,cfg):
-    kb=cfg['knowledge_base']
-    if not kb['enabled']:return 'disabled'
-    inc=db.execute('SELECT * FROM kb_incidents WHERE closed IS NULL FOR UPDATE').fetchone()
-    if not inc:return 'healthy'
-    from time import monotonic
-    start=monotonic()
-    try:
-        items=search(cfg,{'question':kb['recovery_probe_query']})
-        ok=any(i['document_id']==kb['recovery_probe_document_id'] for i in items) and monotonic()-start<=cfg['timeouts']['knowledge_base_initial_seconds']
-    except (httpx.HTTPError,ValueError,KeyError):ok=False
-    return record_probe(db, inc, ok, cfg)
+def recovery_policy(cfg):
+    kb = cfg["knowledge_base"]
+    if source := source_policy(cfg):
+        return store.digest(json.dumps([source, kb["recovery_probe_query"], kb["recovery_probe_document_id"],
+                                       cfg["timeouts"]["knowledge_base_initial_seconds"]]))
+
+
+def probe_recovery_source(cfg):
+    policy = recovery_policy(cfg)
+    kb = cfg["knowledge_base"]
+    ok = False
+    if policy:
+        start = monotonic()
+        try:
+            items = search(cfg, {"question": kb["recovery_probe_query"]})
+            ok = (any(item["document_id"] == kb["recovery_probe_document_id"] for item in items)
+                  and monotonic() - start <= cfg["timeouts"]["knowledge_base_initial_seconds"])
+        except (httpx.HTTPError, ValueError, TypeError, KeyError):
+            pass
+    return {"source": policy, "checked_at": datetime.now(UTC).isoformat(), "successful": ok}
+
+
+def recover(db, cfg):
+    policy = recovery_policy(cfg)
+    if not policy:
+        return "disabled"
+    inc = db.execute("SELECT * FROM kb_incidents WHERE closed IS NULL FOR UPDATE").fetchone()
+    if not inc:
+        return "healthy"
+    from . import source_mcp
+
+    if source_mcp.enabled():
+        import asyncio
+
+        from . import domain_mcp
+
+        try:
+            result = asyncio.run(domain_mcp.call_tool("probe_knowledge", {}, {"probe_knowledge"},
+                                 cfg["timeouts"]["knowledge_base_deadline_seconds"] + 2)).model_dump()
+        except (ValueError, ExceptionGroup):
+            current = store.config(db)
+            if recovery_policy(current) == policy:
+                record_probe(db, inc, False, current)
+            return "unavailable"
+    else:
+        result = probe_recovery_source(cfg)
+    current = store.config(db)
+    if result["source"] != policy or recovery_policy(current) != policy:
+        return "settings changed"
+    return record_probe(db, inc, result["successful"], current)
 
 
 def mark_late(query_id):

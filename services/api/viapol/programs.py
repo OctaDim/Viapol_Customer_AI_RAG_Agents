@@ -3,9 +3,12 @@
 import re
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
+from zoneinfo import ZoneInfo
 
 import httpx
 from psycopg.types.json import Jsonb
+from pydantic import NonNegativeInt
+from viapol_mcp.models import MCPModel
 from viapol_mcp.site import parse_program as parse_program  # noqa: PLC0414 - existing parser interface
 from viapol_mcp.site import program_url, read_program
 
@@ -28,23 +31,39 @@ def save(db, result):
     """, (result.source, result.checked_at, Jsonb(result.data.model_dump())))
 
 
-def refresh(db, cfg):
+class ProgramRefresh(MCPModel):
+    fresh: NonNegativeInt
+    cached: NonNegativeInt
+    unavailable: NonNegativeInt
+
+
+def upcoming_urls(db, cfg):
+    day = datetime.now(ZoneInfo(cfg["work_calendar"]["timezone"])).date().isoformat()
     sources = db.execute("""
         SELECT DISTINCT row->>'url' AS url
         FROM snapshots CROSS JOIN LATERAL jsonb_array_elements(rows) row
-        WHERE row->>'date' >= to_char(current_date, 'YYYY-MM-DD')
-    """).fetchall()
-    urls = list(dict.fromkeys(filter(None, (program_url(source["url"]) for source in sources))))
+        WHERE row->>'date' >= %s AND source=ANY(%s)
+    """, (day, list(set(cfg["source"].values())))).fetchall()
+    return sorted({url for row in sources if (url := program_url(row["url"]))})
+
+
+def cached_urls(db, urls):
+    return {row["url"] for row in db.execute("SELECT url FROM program_snapshots WHERE url=ANY(%s)", (urls,))}
+
+
+def refresh(db, cfg):
+    urls = upcoming_urls(db, cfg)
     timeout = cfg["timeouts"]["viapol_website_seconds"]
     workers = cfg["programs"]["parallel_requests"]
-    saved = 0
+    failed = []
     with ThreadPoolExecutor(max_workers=workers) as pool:
-        for data in pool.map(lambda url: fetch(url, timeout), urls):
-            if not data:
-                continue
-            save(db, data)
-            saved += 1
-    return {"checked": len(urls), "saved": saved, "unavailable": len(urls)-saved}
+        for url, data in zip(urls, pool.map(lambda url: fetch(url, timeout), urls), strict=True):
+            if data is None:
+                failed.append(url)
+            else:
+                save(db, data)
+    cached = len(cached_urls(db, failed))
+    return ProgramRefresh(fresh=len(urls) - len(failed), cached=cached, unavailable=len(failed) - cached)
 
 
 def observation(db, url, cfg, *, prefer_saved=False):

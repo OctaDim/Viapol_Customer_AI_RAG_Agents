@@ -53,7 +53,6 @@ staff_bot_username = ""
 
 [team]
 administrator_telegram_ids = []
-escalation_reasons = ["Вне рабочего времени","Пропустили обращение"]
 
 [scheduler]
 maintenance_minutes = 1

@@ -270,11 +270,10 @@ def deliver_summary(db,c,transfer,chat,*,admin_summary=False):
     buttons=[[{'text':'Переписка','callback_data':'/history'},{'text':'Взять диалог','callback_data':f"/take {c['assignment_version']}"}]]
     cfg = config(db)
     due = transfer['due_at']
-    urgent = due is not None and due <= datetime.now(due.tzinfo)
     text = transfer_summary(db, c, transfer["requested"], due, cfg)
     staff_text(db,chat,c['id'],text,buttons,transfer=transfer['id'],admin_summary=admin_summary,translatable_summary=True)
-    db.execute("INSERT INTO tasks(case_id,staff_id,kind,urgent) VALUES(%s,%s,'reply',%s) ON CONFLICT DO NOTHING",
-               (c['id'],chat,urgent))
+    db.execute("INSERT INTO tasks(case_id,staff_id,kind) VALUES(%s,%s,'reply') ON CONFLICT DO NOTHING",
+               (c['id'],chat))
 
 
 def transfer_summary(db, case, request, due, cfg):
@@ -313,33 +312,49 @@ def deliver_to_recipients(db, case, transfer, cfg, day):
     return bool(recipients)
 
 
-def handoff(db,c,p,request,cfg,*,reopening=None):
-    from .calendar import deadlines
-    today=datetime.now(ZoneInfo(cfg['work_calendar']['timezone']))
-    c=db.execute("UPDATE cases SET mode='waiting',owner=NULL,state=%s,assignment_version=assignment_version+1 WHERE id=%s RETURNING *",(Jsonb(p),c['id'])).fetchone()
-    alert,due,remaining=deadlines(cfg,today)
-    if reopening:
-        extra = timedelta(minutes=cfg['handoff']['reopened_question_extra_minutes'])
-        alert = reopening['alert_at'] + extra if reopening['alert_at'] else None
-        due = reopening['due_at'] + extra if reopening['due_at'] else None
-        remaining = None
-    transfer=db.execute("INSERT INTO transfers(id,case_id,requested,alert_at,due_at,revision) VALUES(%s,%s,%s,%s,%s,(SELECT revision FROM settings)) RETURNING *",(uuid.uuid4(),c['id'],request,alert,due)).fetchone()
-    has_recipient = deliver_to_recipients(db, c | {"state": p}, transfer, cfg, today.date())
-    if not has_recipient and not cfg['staff']['telegram_ids']:
-        body = ('Your request has been saved. Staff delivery is currently unavailable.' if c['lang']=='en'
-                else 'Обращение сохранено. Сейчас передать его сотруднику не удаётся.')
-        public(db,c,'system',body)
-    elif due and due > today:
-        due=due.astimezone(today.tzinfo)
-        label=due.strftime('%d.%m.%Y %H:%M %Z')
-        body=('A member of staff will contact you. Expected by ' if c['lang']=='en' else 'Сотрудник свяжется с вами в ближайшее время. Ориентир ответа — до ')+label+'.'
-        if remaining is not None:
-            body+=(f' The office closes in {remaining} min; staff may reply today.' if c['lang']=='en' else f' До закрытия {remaining} мин. Если сотрудники успеют, ответят сегодня.')
-        public(db,c,'system',body)
-    elif due:
-        body = ('I’m sending your clarification to staff. The original response window has passed.' if c['lang']=='en'
-                else 'Передаю уточнение сотруднику. Первоначальный срок ответа уже прошёл.')
-        public(db,c,'system',body)
+def handoff(db,c,p,request,*,reopening=None):
+    from .calendar import ReplyDeadline, deadline
+
+    settings = db.execute("SELECT revision,value FROM settings WHERE id").fetchone()
+    cfg = settings["value"]
+    today = datetime.now(ZoneInfo(cfg["work_calendar"]["timezone"]))
+    c = db.execute("""
+        UPDATE cases SET mode='waiting',owner=NULL,state=%s,assignment_version=assignment_version+1,inactivity_due_at=NULL
+        WHERE id=%s RETURNING *
+    """, (Jsonb(p), c["id"])).fetchone()
+    promised = deadline(cfg, today)
+    if reopening and reopening["due_at"]:
+        extra = cfg["handoff"]["reopened_question_extra_minutes"]
+        promised = ReplyDeadline(due_at=reopening["due_at"] + timedelta(minutes=extra),
+                                 basis_at=reopening["due_at"], basis="clarification", wait_minutes=extra)
+    transfer = db.execute("""
+        INSERT INTO transfers(id,case_id,requested,due_at,revision,basis_at,deadline_basis,wait_minutes)
+        VALUES (%s,%s,%s,%s,%s,%s,%s,%s) RETURNING *
+    """, (uuid.uuid4(), c["id"], request, promised.due_at, settings["revision"], promised.basis_at,
+          promised.basis, promised.wait_minutes)).fetchone()
+    has_recipient = deliver_to_recipients(db, c, transfer, cfg, today.date())
+    english = c["lang"] == "en"
+    if not has_recipient and not cfg["staff"]["telegram_ids"]:
+        body = ("Your request has been saved. Staff delivery is currently unavailable." if english
+                else "Обращение сохранено. Сейчас передать его сотруднику не удаётся.")
+    elif promised.due_at and promised.due_at > today:
+        label = promised.due_at.astimezone(today.tzinfo).strftime("%d.%m.%Y %H:%M %Z")
+        body = ("A member of staff will contact you. Expected by " if english
+                else "Сотрудник Виаполя свяжется с вами. Ориентир ответа — до ") + label + "."
+    elif promised.due_at:
+        body = ("I’m sending your clarification to staff. The original response window has passed." if english
+                else "Передаю уточнение сотруднику. Первоначальный срок ответа уже прошёл.")
+    else:
+        body = ("Your request has been saved. Staff will confirm when they can respond." if english
+                else "Обращение принято. Сотрудник уточнит время ответа.")
+    if promised.remaining_minutes is not None:
+        minutes = promised.remaining_minutes
+        body += (f" The office closes in {minutes} min; staff may reply today." if english else
+                 f" До закрытия {minutes} мин. Если сотрудники успеют, ответят сегодня.")
+    if promised.basis == "opening":
+        label = promised.basis_at.strftime("%d.%m.%Y %H:%M %Z")
+        body += (" The office next opens at " if english else " Ближайшее открытие — ") + label + "."
+    public(db, c, "system", body)
     return transfer['id']
 
 
@@ -450,7 +465,7 @@ def publish_turn(db,c,text,cfg,turn,*,message_id=None):
     elif turn.get('handoff'):
         from .knowledge import reopened_question
         reopening = reopened_question(db,c,p,text)
-        handoff(db,c,p,turn.get('handoff_request',text),cfg,reopening=reopening)
+        handoff(db,c,p,turn.get('handoff_request',text),reopening=reopening)
         return reply_id
     db.execute('UPDATE cases SET state=%s WHERE id=%s',(Jsonb(p),c['id']))
     return reply_id
