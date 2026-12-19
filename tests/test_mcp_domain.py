@@ -293,6 +293,7 @@ def test_live_official_catalog_through_both_levels(client, monkeypatch):
         with serve(build_app()[0]) as source:
             monkeypatch.setenv("VIAPOL_MCP_SOURCE_URL", source + "/mcp")
             live = read_catalog()
+            assert set(live.complete_sources) == set(sources.values())
             assert {row.source for row in live.rows if not row.cached} == set(sources.values())
             for name, address in sources.items():
                 dates = [row.date for row in live.rows if row.source == address]

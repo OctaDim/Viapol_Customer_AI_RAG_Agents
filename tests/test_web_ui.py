@@ -18,6 +18,7 @@ import psycopg
 import pytest
 from psycopg import sql
 
+from tests.test_telegram_isolation import client as client  # noqa: PLC0414
 from tests.test_telegram_processes import TOKENS, Providers, free_port, start_process
 from tests.test_telegram_processes import test_providers as provider_server
 
@@ -37,9 +38,9 @@ def wait_ready(url, status=200):
     pytest.fail(f"HTTP service did not become ready: {url}")
 
 
-def start_web_servers(stack, api_url):
+def start_web_servers(stack, api_url, roles=("widget", "pwa")):
     servers = {}
-    for role in ("widget", "pwa"):
+    for role in roles:
         port = free_port()
         folder = ROOT / "services" / role
         env = dict(os.environ, PORT=str(port), VIAPOL_API_URL=api_url, VIAPOL_BIND="127.0.0.1")
@@ -376,7 +377,7 @@ def send_text(page, label, button, text):
 
 
 @pytest.fixture
-def dialogue_services(tmp_path):
+def dialogue_services(tmp_path, request):
     dsn = os.getenv("VIAPOL_TEST_DATABASE_URL")
     if not dsn:
         pytest.skip("Requires an isolated VIAPOL_TEST_DATABASE_URL")
@@ -401,12 +402,15 @@ def dialogue_services(tmp_path):
         local.mkdir(exist_ok=True)
         office_date = datetime.now(ZoneInfo("Europe/Minsk")).date()
         widget_url, pwa_url = servers["widget"], servers["pwa"]
+        show_website_link = "true" if getattr(request, "param", False) else "false"
         (local / "web-test.toml").write_text(f'''
 [channels]
 pwa_url = "{pwa_url}/"
 widget_url = "{widget_url}/"
 [web]
 origins = ["{widget_url}", "{pwa_url}"]
+[catalog]
+show_website_link = {show_website_link}
 [staff]
 telegram_ids = [700]
 [team]
@@ -662,3 +666,178 @@ def test_real_processes_show_one_catalog_status_in_each_channel(browser, dialogu
             methods = [method for role, method, args in provider.sent if role == "public" and args.get("chat_id") == telegram_id]
         assert methods.count("deleteMessage") == 1 and "sendMessageDraft" not in methods
         assert methods.index("deleteMessage") < methods.index("sendPhoto")
+
+
+@pytest.mark.parametrize("dialogue_services", [False, True], indirect=True, ids=["demo", "website-link"])
+def test_cards_preserve_content_and_order_when_photo_fails(browser, dialogue_services, request):
+    from playwright.sync_api import expect
+
+    provider, _, servers = dialogue_services
+    show_link = request.node.callspec.params["dialogue_services"]
+    photo = "https://viapol.by/fixture-good.png"
+    broken = "https://viapol.by/fixture-broken.png"
+    provider.schedule_photos = {0: photo, 2: broken}
+    provider.rejected_photo = broken
+    chat = 1171
+    text = "Несвиж, нас 2 " + provider.day
+    titles = [f"Несвиж {idx}" for idx in range(3)]
+
+    with browser.new_context(service_workers="block") as context:
+        context.route(re.compile(r"^https?://(?!127\.0\.0\.1(?=[:/]))"), lambda route: route.abort())
+        context.route(photo, lambda route: route.fulfill(content_type="image/svg+xml", body=(
+            '<svg xmlns="http://www.w3.org/2000/svg" width="3" height="3"/>')))
+        context.route(broken, lambda route: route.fulfill(status=404))
+        views = [open_website(context, servers, role)[1] for role in ("widget", "pwa")]
+        provider.push("public", chat, text)
+        for view in views:
+            send_text(view, "Ваше сообщение", "Отправить", text)
+        for view in views:
+            cards = view.locator("#options article")
+            expect(cards.locator("h3")).to_have_text(titles, timeout=25000)
+            for idx in range(3):
+                card = cards.nth(idx)
+                card.scroll_into_view_if_needed()
+                expect(card.get_by_text("180 BYN", exact=False)).to_be_visible()
+                expect(card.get_by_role("button", name="Хочу поехать")).to_be_visible()
+                expect(card.locator("img")).to_have_count(int(idx == 0))
+                if idx == 0:
+                    expect(card.locator("img")).to_have_js_property("naturalWidth", 3)
+                if show_link:
+                    expect(card.locator("a")).to_have_attribute("href", f"https://viapol.by/t{idx}")
+                else:
+                    expect(card.locator("a")).to_have_count(0)
+
+        def cards_sent():
+            return [(method, msg) for role, method, msg in provider.sent if role == "public"
+                    and msg.get("chat_id") == chat and msg.get("reply_markup", {}).get("inline_keyboard")]
+
+        with provider.changed:
+            assert provider.changed.wait_for(lambda: len(cards_sent()) >= 4, timeout=20)
+            delivered = cards_sent()
+        assert [method for method, _ in delivered] == ["sendPhoto", "sendMessage", "sendPhoto", "sendMessage"]
+        assert [msg.get("caption", msg.get("text")).splitlines()[0] for _, msg in delivered] == titles + [titles[-1]]
+        assert delivered[-2][1]["caption"] == delivered[-1][1]["text"]
+        for idx, (_, msg) in zip((0, 1, 2, 2), delivered, strict=True):
+            controls = msg["reply_markup"]["inline_keyboard"]
+            assert controls[0][0]["text"] == "Хочу поехать"
+            assert [button["url"] for row in controls for button in row if "url" in button] == (
+                [f"https://viapol.by/t{idx}"] if show_link else [])
+
+
+@pytest.mark.parametrize(("lang", "width"), [("ru", 390), ("en", 768), ("ru", 1440),
+                                              ("en", 390), ("ru", 768), ("en", 1440)])
+def test_widget_keeps_its_history_on_another_program_page(browser, web_servers, lang, width):
+    from playwright.sync_api import expect
+
+    fixture = ApiFixture()
+    start, minimize, label, send = (("Find a trip", "Minimize", "Your message", "Send") if lang == "en"
+                                    else ("Подобрать поездку", "Свернуть", "Ваше сообщение", "Отправить"))
+    first = "Nesvizh, please" if lang == "en" else "Хочу в Несвиж"
+    second = "What about Mir?" if lang == "en" else "А что по Миру?"
+    with browser.new_context(viewport={"width": width, "height": 800}, service_workers="block") as context:
+        fixture.install(context)
+        def program_page(route):
+            slug = urlsplit(route.request.url).path.removeprefix("/fixture-")
+            route.fulfill(
+                content_type="text/html; charset=utf-8", body=f'''<!doctype html><html lang="{lang}">
+                <body><main style="height:1500px"><h1>{slug}</h1>
+                <a style="position:absolute;top:450px" href="/fixture-mir">Mir</a></main>
+                <script src="/embed.js" data-program="https://viapol.by/{slug}.htm"></script>
+                <script src="/embed.js"></script></body></html>''')
+
+        context.route(web_servers["widget"] + "/fixture-*", program_page)
+        page = context.new_page()
+        page.goto(web_servers["widget"] + "/fixture-nesvizh")
+        page.evaluate("scrollTo(0, 380)")
+        launch = page.get_by_role("button", name=start)
+        expect(page.locator("[data-viapol-widget]")).to_have_count(1)
+        launch.focus()
+        page.keyboard.press("Enter")
+        view = page.frame_locator("iframe")
+        view.locator("body[data-ready]").wait_for()
+        if lang == "en":
+            view.locator("#lang").select_option("en")
+        expect(view.get_by_role("textbox", name=label)).to_be_focused()
+        send_text(view, label, send, first)
+        expect(view.get_by_role("log")).to_contain_text(first)
+        view.get_by_role("button", name=minimize).click()
+        expect(launch).to_be_focused()
+        assert page.evaluate("scrollY") == 380
+
+        page.get_by_role("link", name="Mir").click()
+        expect(page.locator("[data-viapol-widget]")).to_have_count(1)
+        launch.focus()
+        page.keyboard.press("Enter")
+        expect(view.get_by_role("log")).to_contain_text(first)
+        expect(view.locator("#options img")).to_have_count(0)
+        send_text(view, label, send, second)
+        expect(view.get_by_role("log")).to_contain_text(second)
+        assert len(fixture.sessions) == 1
+        assert [(call["text"], call["context"], call["lang"]) for call in fixture.calls] == [
+            (first, "https://viapol.by/nesvizh.htm", lang), (second, "https://viapol.by/mir.htm", lang),
+        ]
+
+
+def test_browser_origin_is_revoked_and_survives_api_and_web_relocation(browser, client, tmp_path):
+    from services.api.viapol import store
+    from services.api.viapol.app import app
+    from tests.test_mcp_domain import serve
+
+    owner = ("fixture-web-owner", "fixture-web-owner-password")
+    with store.connect() as db:
+        db.execute("INSERT INTO accounts(login,password,role) VALUES (%s,%s,'super')",
+                   (owner[0], store.password_hash(owner[1])))
+
+    def save_origin(api, origin):
+        with httpx.Client(base_url=api, auth=owner, timeout=15, trust_env=False) as panel:
+            revision = panel.get("/admin/config").raise_for_status().json()["revision"]
+            payload = {"revision": revision, "patch": {"web": {"origins": [origin]},
+                                                       "channels": {"pwa_url": origin + "/"}}}
+            preview = panel.post("/admin/preview", json=payload).raise_for_status().json()
+            assert panel.post("/admin/apply", json=payload | {
+                "preview": preview["preview"], "password": owner[1],
+            }).raise_for_status().json()["changed"]
+
+    def browser_may_start_session(page, api):
+        return page.evaluate("""async url => {
+          try {
+            const response = await fetch(url, {method: 'POST', headers: {'Content-Type': 'application/json'},
+              body: JSON.stringify({channel: 'pwa', lang: 'ru'})});
+            return response.ok && typeof (await response.json()).token === 'string';
+          } catch (error) {
+            if (error instanceof TypeError) return false;
+            throw error;
+          }
+        }""", api + "/v1/sessions?test=" + uuid4().hex)
+
+    with ExitStack() as services, browser.new_context(service_workers="block") as context:
+        old = start_web_servers(services, API_ORIGIN, roles=("pwa",))["pwa"]
+        folder = shutil.copytree(ROOT / "services/pwa", tmp_path / "moved-pwa",
+                                 ignore=shutil.ignore_patterns(".venv", "*.local.toml", ".env"))
+        port = free_port()
+        moved = f"http://127.0.0.1:{port}"
+        env = dict(os.environ, PORT=str(port), VIAPOL_API_URL=API_ORIGIN, VIAPOL_BIND="127.0.0.1")
+        stop = start_process(services, [sys.executable, "main.py"], folder, env)
+        wait_ready(moved + "/runtime.json")
+        old_page, moved_page = context.new_page(), context.new_page()
+        old_page.goto(old + "/runtime.json")
+        moved_page.goto(moved + "/runtime.json")
+        with serve(app) as api:
+            save_origin(api, old)
+            assert browser_may_start_session(old_page, api)
+            assert not browser_may_start_session(moved_page, api)
+            save_origin(api, moved)
+            assert browser_may_start_session(moved_page, api)
+            assert not browser_may_start_session(old_page, api)
+        with serve(app) as restarted_api:
+            assert browser_may_start_session(moved_page, restarted_api)
+            assert not browser_may_start_session(old_page, restarted_api)
+            stop()
+            later_folder = shutil.copytree(folder, tmp_path / "relocated-pwa")
+            start_process(services, [sys.executable, "main.py"], later_folder,
+                          env | {"VIAPOL_API_URL": restarted_api})
+            wait_ready(moved + "/runtime.json")
+            moved_page.goto(moved)
+            moved_page.get_by_role("textbox", name="Ваше сообщение").wait_for()
+            assert browser_may_start_session(moved_page, restarted_api)
+            assert not browser_may_start_session(old_page, restarted_api)

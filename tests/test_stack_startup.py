@@ -14,7 +14,11 @@ from zoneinfo import ZoneInfo
 import httpx
 import psycopg
 import pytest
+from starlette.applications import Starlette
+from starlette.responses import Response
+from starlette.routing import Route
 
+from tests.test_mcp_domain import serve
 from tests.test_telegram_processes import Providers, ROOT, TOKENS, free_port, test_providers
 
 pytestmark = pytest.mark.skipif(
@@ -113,6 +117,128 @@ def verify_airflow_resume(directory, env, dsn):
             SELECT count(*) FROM inbox WHERE bot='job:programs' AND created_at>%s
                 AND event->'result' ? 'fresh' AND event->'result' ? 'cached'
         """, (resumed_after,)).fetchone() == (1,)
+
+
+def apply_settings(client, api, admin, patch):
+    revision = client.get(api + "/admin/config", auth=admin).raise_for_status().json()["revision"]
+    body = {"revision": revision, "patch": patch}
+    preview = client.post(api + "/admin/preview", auth=admin, json=body).raise_for_status().json()
+    result = client.post(api + "/admin/apply", auth=admin, json=body | {
+        "preview": preview["preview"], "password": admin[1],
+    }).raise_for_status().json()
+    assert result["changed"]
+
+
+def verify_airflow_metadata_move(root, tag, env, environments, ports, client, api, admin, run_id, backup):
+    """Move a stopped Airflow owner to a second database, address and Compose project."""
+    source = root / "services/airflow"
+    target = shutil.copytree(source, root / "moved-airflow", ignore=shutil.ignore_patterns(".env", "compose.override.yaml"))
+    db_target = target / "metadata-db"
+    database_port = free_port()
+    airflow_port = free_port()
+    assert len({*ports.values(), database_port, airflow_port}) == len(ports) + 2
+    source_db = environments["airflow/metadata-db"]
+    password = source_db["AIRFLOW_DB_PASSWORD"]
+    target_db = source_db | {"AIRFLOW_DB_PORT": database_port, "COMPOSE_PROJECT_NAME": tag + "-moved-db"}
+    for path, subnet in zip((db_target, target), unused_subnets()[:2], strict=True):
+        (path / "compose.override.yaml").write_text(f"networks:\n  default:\n    ipam:\n      config:\n        - subnet: {subnet}\n")
+    with (target / "compose.override.yaml").open("a") as override:
+        override.write(f"  metadata:\n    external: true\n    name: {tag}-moved-db_default\nservices:\n")
+        for service in ("init", "api", "parser", "scheduler"):
+            override.write(f"  {service}:\n    networks: [default, metadata]\n")
+
+    def write_env(folder, values):
+        config = folder / ".env"
+        config.write_text("".join(f"{key}={json.dumps(str(value))}\n" for key, value in values.items()))
+        config.chmod(0o600)
+
+    def dsn(port):
+        return f"host=127.0.0.1 port={port} dbname=airflow user=airflow password={password}"
+
+    target_airflow = environments["airflow"] | {
+        "COMPOSE_PROJECT_NAME": tag + "-moved-airflow", "AIRFLOW_PORT": airflow_port,
+        "AIRFLOW_DB_HOST": "metadata-db", "AIRFLOW_DB_PORT": 5432,
+        "AIRFLOW_BACKUP_DATABASE_URL": environments["airflow"]["AIRFLOW_BACKUP_DATABASE_URL"].replace(
+            f"@host.docker.internal:{ports['metadata']}/", "@metadata-db:5432/"),
+    }
+    write_env(db_target, target_db)
+    write_env(target, target_airflow)
+    archive_env = env | {key: value for key, value in environments["airflow"].items()
+                         if key.startswith("AIRFLOW_BACKUP_")}
+    archive_env.update({f"AIRFLOW_BACKUP_{key.upper()}": str(backup[key])
+                        for key in ("bucket", "installation", "retention_days")})
+    archive_env.update(AIRFLOW_BACKUP_ENDPOINT=f"http://127.0.0.1:{ports['minio']}",
+                       AIRFLOW_BACKUP_DATABASE_URL=dsn(ports["metadata"]), MOVED_AIRFLOW_DB=dsn(database_port))
+    home = ROOT / "services/airflow/backup"
+    archive = [str(home / ".venv/bin/python"), str(home / "archive.py")]
+    try:
+        subprocess.run(["docker", "compose", "stop", "api", "parser", "scheduler"], cwd=source, env=env,
+                       check=True, timeout=60)
+        with psycopg.connect(dsn(ports["metadata"])) as db:
+            installation = db.execute("SELECT installation_id FROM viapol_airflow_installation").fetchone()[0]
+            previous = db.execute("SELECT id, state, start_date, end_date FROM dag_run WHERE run_id=%s AND dag_id=%s",
+                                  (run_id, "viapol_catalog")).fetchone()
+            assert previous and previous[1] == "success" and previous[2] and previous[3]
+        snapshot = subprocess.check_output([*archive, "create", "--operation", "frozen-metadata-move"],
+                                           env=archive_env, timeout=90)
+        archive_id = json.loads(snapshot)["archive_id"]
+        subprocess.run(["./run"], cwd=db_target, env=env, check=True, timeout=60)
+        subprocess.run([*archive, "restore", "--archive-id", archive_id, "--target-env", "MOVED_AIRFLOW_DB"],
+                       env=archive_env, check=True, timeout=90)
+        with psycopg.connect(dsn(database_port)) as db:
+            assert db.execute("SELECT id, state, start_date, end_date FROM dag_run WHERE run_id=%s AND dag_id=%s",
+                              (run_id, "viapol_catalog")).fetchone() == previous
+        subprocess.run(["./run", "adopt-metadata", str(installation)], cwd=target, env=env, check=True, timeout=120)
+        subprocess.run(["./run"], cwd=target, env=env, check=True, timeout=240)
+        new_airflow = f"http://127.0.0.1:{airflow_port}"
+        apply_settings(client, api, admin, {"airflow": {"url": new_airflow}})
+        assert all(not job["unavailable"] and job["airflow_url"] == new_airflow
+                   for job in client.get(api + "/admin/jobs", auth=admin).raise_for_status().json())
+        new_token = client.post(new_airflow + "/auth/token", json={"username": "viapol", "password": password})
+        headers = {"Authorization": "Bearer " + new_token.raise_for_status().json()["access_token"]}
+        runs = new_airflow + "/api/v2/dags/viapol_catalog/dagRuns"
+        assert client.get(f"{runs}/{run_id}", headers=headers).raise_for_status().json()["state"] == "success"
+        operator = ("fixture-operator", secrets.token_urlsafe(24))
+        client.post(api + "/admin/accounts", auth=admin, json={"login": operator[0], "password": operator[1]}).raise_for_status()
+        assert client.get(api + "/admin/accounts", auth=operator).status_code == 403
+        assert {job["name"] for job in client.get(api + "/admin/jobs", auth=operator).raise_for_status().json()} >= {"viapol_catalog"}
+        trigger = api + "/admin/jobs/viapol_catalog"
+        operation = {"Idempotency-Key": "catalog-after-metadata-move"}
+        dag = new_airflow + "/api/v2/dags/viapol_catalog"
+        client.patch(dag, headers=headers, json={"is_paused": True}).raise_for_status()
+        expect_ready(client, runs + "?state=queued&state=running", headers=headers,
+                     predicate=lambda data: not data["dag_runs"])
+        created = []
+
+        async def drop_create_response(request):
+            forward = {name: request.headers[name] for name in ("authorization", "content-type")
+                       if name in request.headers}
+            async with httpx.AsyncClient(base_url=new_airflow, timeout=15, trust_env=False) as upstream:
+                reply = await upstream.request(request.method, request.url.path, params=request.query_params,
+                                               headers=forward, content=await request.body())
+            if request.method == "POST" and request.url.path.endswith("/dagRuns") and reply.is_success:
+                created.append(reply.json()["dag_run_id"])
+                return Response(status_code=503)
+            return Response(reply.content, reply.status_code, media_type="application/json")
+
+        proxy = Starlette(routes=[Route("/{path:path}", drop_create_response, methods=["GET", "POST"])])
+        with serve(proxy) as proxy_url:
+            apply_settings(client, api, admin, {"airflow": {"url": proxy_url}})
+            lost = client.post(trigger, auth=operator, headers=operation)
+            assert lost.status_code == 503 and len(created) == 1
+            new_id = client.post(trigger, auth=operator, headers=operation).raise_for_status().json()["dag_run_id"]
+            assert created == [new_id] and new_id != run_id
+            assert client.post(trigger, auth=operator, headers=operation).raise_for_status().json()["dag_run_id"] == new_id
+            apply_settings(client, api, admin, {"airflow": {"url": new_airflow}})
+        client.patch(dag, headers=headers, json={"is_paused": False}).raise_for_status()
+        completed = expect_ready(client, f"{runs}/{new_id}", headers=headers,
+                                 predicate=lambda data: data["state"] in {"success", "failed"})
+        assert completed["state"] == "success"
+        assert client.post(trigger, auth=operator, headers=operation).raise_for_status().json()["state"] == "success"
+    finally:
+        for folder in (target, db_target):
+            subprocess.run(["docker", "compose", "down", "--volumes", "--remove-orphans"], cwd=folder, env=env,
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False, timeout=60)
 
 
 def test_full_stack_up_and_repeat_use_the_same_installation(tmp_path):
@@ -325,6 +451,8 @@ def test_full_stack_up_and_repeat_use_the_same_installation(tmp_path):
                     completed = expect_ready(client, f"{airflow}/api/v2/dags/{job}/dagRuns/{run_id}", headers=auth_headers)
                     assert completed["state"] == "success"
                 verify_airflow_resume(root / "services/airflow", env, dsn)
+                verify_airflow_metadata_move(root, tag, env, environments, ports, client, api, admin,
+                                             finished_runs["viapol_catalog"], settings["backup"]["metadata"])
         finally:
             for process in processes:
                 try:

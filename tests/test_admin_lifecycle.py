@@ -1,7 +1,9 @@
 import os
+import tomllib
 import uuid
 
 import pytest
+import tomli_w
 from fastapi.testclient import TestClient
 from psycopg import sql
 
@@ -278,6 +280,8 @@ def test_cli_can_confirm_full_replacement(panel, monkeypatch, tmp_path):
 
 def test_personal_roles_restore_and_soft_delete(panel):
     accounts = panel.get("/admin/accounts", auth=CHIEF).json()
+    dates = {"created_at", "updated_at", "enabled_at", "disabled_at", "deleted_at"}
+    assert all(dates <= account.keys() for account in accounts)
     admin_id = next(a["id"] for a in accounts if a["login"] == OPERATOR[0])
     chief_id = next(a["id"] for a in accounts if a["login"] == CHIEF[0])
     assert panel.get("/admin/accounts", auth=OPERATOR).status_code == 403
@@ -290,6 +294,116 @@ def test_personal_roles_restore_and_soft_delete(panel):
     row = result.json()
     assert row["enabled"] and row["deleted"] and row["disabled_at"] == row["deleted_at"]
     assert panel.get("/admin/config", auth=OPERATOR).status_code == 401
+
+
+def test_superadministrator_recovery_keeps_revoked_access_closed(panel, monkeypatch, capsys):
+    from services.api.viapol import cli
+
+    def console(login, first, repeat=None):
+        passwords = iter((first, first if repeat is None else repeat))
+        monkeypatch.setattr("builtins.input", lambda _: login)
+        monkeypatch.setattr(cli.getpass, "getpass", lambda _: next(passwords))
+        cli.main(["superadmin"])
+
+    second = ("fixture-second-chief", "fixture-second-pass")
+    console(*second)
+    rows = panel.get("/admin/accounts", auth=CHIEF).raise_for_status().json()
+    peer = next(account for account in rows if account["login"] == second[0])
+    person = f"/admin/accounts/{peer['id']}"
+    changed = panel.patch(person, auth=CHIEF, json={"display_name": "Второй администратор"}).raise_for_status().json()
+    assert changed["login"] == second[0] and changed["display_name"] == "Второй администратор"
+    assert all(field in changed for field in ("created_at", "updated_at", "enabled_at", "disabled_at", "deleted_at"))
+    assert panel.delete(person, auth=second).status_code == 403
+
+    with pytest.raises(SystemExit, match="Проверьте введённые данные"):
+        console(second[0], "fixture-mismatched-a", "fixture-mismatched-b")
+    assert panel.get("/admin/config", auth=second).status_code == 200
+    working = (second[0], "fixture-changed-pass")
+    console(*working)
+    assert panel.get("/admin/config", auth=second).status_code == 401
+    assert panel.get("/admin/config", auth=working).status_code == 200
+    assert panel.get("/admin/config", auth=CHIEF).status_code == 200
+
+    preserved = ("enabled", "deleted", "disabled_at", "deleted_at")
+    for deleted in (False, True):
+        with TestClient(app) as browser:
+            opened = browser.post("/admin/session", headers={"Origin": "http://testserver"}, json={
+                "login": working[0], "password": working[1],
+            }).raise_for_status()
+            assert opened.cookies["viapol_admin"]
+            action = (panel.delete(person, auth=CHIEF) if deleted
+                      else panel.patch(person, auth=CHIEF, json={"enabled": False}))
+            before = action.raise_for_status().json()
+            assert browser.get("/admin/config").status_code == 401
+        working = (second[0], "fixture-after-deletion" if deleted else "fixture-after-disable")
+        console(*working)
+        current = next(row for row in panel.get("/admin/accounts", auth=CHIEF).json() if row["id"] == peer["id"])
+        assert {key: current[key] for key in preserved} == {key: before[key] for key in preserved}
+        assert panel.get("/admin/config", auth=working).status_code == 401
+        if not deleted:
+            panel.patch(person, auth=CHIEF, json={"enabled": True}).raise_for_status()
+            assert panel.get("/admin/config", auth=working).status_code == 200
+        else:
+            assert current["enabled"] and current["deleted"] and current["disabled_at"] == current["deleted_at"]
+
+    chief_id = next(row["id"] for row in rows if row["login"] == CHIEF[0])
+    panel.patch(f"/admin/accounts/{chief_id}", auth=CHIEF, json={"enabled": False}).raise_for_status()
+    emergency = ("fixture-new-chief", "fixture-emergency-pass")
+    console(*emergency)
+    assert panel.get("/admin/config", auth=emergency).status_code == 200
+    accounts = panel.get("/admin/accounts", auth=emergency).raise_for_status().json()
+    assert not next(row for row in accounts if row["id"] == chief_id)["enabled"]
+    assert next(row for row in accounts if row["id"] == peer["id"])["deleted"]
+    log = capsys.readouterr()
+    visible = str(accounts) + panel.get("/admin/export", auth=emergency).text + log.out + log.err
+    with store.connect() as db:
+        assert all(row["password"] not in visible for row in db.execute("SELECT password FROM accounts"))
+    assert all(credential[1] not in visible for credential in (CHIEF, second, working, emergency))
+
+
+def test_full_import_permission_is_personal_and_checked_again_on_confirmation(panel):
+    other = ("fixture-other-admin", "fixture-other-pass")
+    second = panel.post("/admin/accounts", auth=CHIEF, json={"login": other[0], "password": other[1]})
+    assert not second.raise_for_status().json()["can_replace"]
+    first_id = next(row["id"] for row in panel.get("/admin/accounts", auth=CHIEF).json() if row["login"] == OPERATOR[0])
+    account_path = f"/admin/accounts/{first_id}"
+    assert panel.patch(account_path, auth=OPERATOR, json={"can_replace": True}).status_code == 403
+    panel.patch(account_path, auth=CHIEF, json={"can_replace": True}).raise_for_status()
+
+    config = panel.get("/admin/config", auth=CHIEF).raise_for_status().json()
+    exported = tomllib.loads(panel.get("/admin/export", auth=CHIEF).raise_for_status().text)
+    original_wait = exported["handoff"]["quoted_wait_minutes"]
+    exported["handoff"]["quoted_wait_minutes"] = original_wait + 1
+    payload = {"revision": config["revision"], "text": tomli_w.dumps(exported), "replace": True}
+
+    with TestClient(app) as browser:
+        origin = {"Origin": "http://testserver"}
+        session = browser.post("/admin/session", headers=origin, json={
+            "login": OPERATOR[0], "password": OPERATOR[1],
+        }).raise_for_status().json()
+        headers = origin | {"X-CSRF-Token": session["csrf"]}
+        granted = browser.post("/admin/preview", headers=headers, json=payload).raise_for_status().json()
+        denied = panel.post("/admin/preview", auth=other, json=payload).raise_for_status().json()
+        assert granted["can_apply"] and not denied["can_apply"]
+        assert "preview" not in denied
+        assert panel.post("/admin/apply", auth=other, json=payload | {
+            "preview": granted["preview"], "password": other[1],
+        }).status_code == 403
+        assert browser.post("/admin/apply", headers=headers, json=payload | {
+            "preview": granted["preview"], "password": OPERATOR[1],
+        }).raise_for_status().json()["changed"]
+        applied_revision = panel.get("/admin/config", auth=CHIEF).json()["revision"]
+        exported["handoff"]["quoted_wait_minutes"] = original_wait
+        reverted_payload = payload | {"revision": applied_revision, "text": tomli_w.dumps(exported)}
+        granted = browser.post("/admin/preview", headers=headers, json=reverted_payload).raise_for_status().json()
+        assert granted["can_apply"]
+        panel.patch(account_path, auth=CHIEF, json={"can_replace": False}).raise_for_status()
+        assert browser.post("/admin/apply", headers=headers, json=reverted_payload | {
+            "preview": granted["preview"], "password": OPERATOR[1],
+        }).status_code == 403
+    after = panel.get("/admin/config", auth=CHIEF).raise_for_status().json()
+    assert after["revision"] == applied_revision
+    assert tomllib.loads(panel.get("/admin/export", auth=CHIEF).text)["handoff"]["quoted_wait_minutes"] == original_wait + 1
 
 
 def test_setting_history_restore_uses_personal_permissions_and_keeps_staff(panel):
@@ -390,20 +504,24 @@ def test_airflow_panel_keeps_last_confirmed_status_after_failure(panel, monkeypa
     from services.api.viapol import admin
 
     online = True
+    observations = {"catalog": (False, "running"), "programs": (True, "success"),
+                    "retention": (False, "failed"), "inactivity": (False, None)}
 
     def airflow(method, path):
         if not online:
             raise HTTPException(503, "Airflow недоступен")
         if path.startswith("dags?"):
-            return {"dags": [{"dag_id": "viapol_catalog", "is_paused": False},
-                             {"dag_id": "viapol_programs", "is_paused": True}], "total_entries": 2}
-        return {"dag_runs": [{"dag_run_id": "scheduled-test", "state": "success"}]
-                if "viapol_catalog" in path else []}
+            return {"dags": [{"dag_id": f"viapol_{job}", "is_paused": paused}
+                             for job, (paused, _) in observations.items()], "total_entries": len(observations)}
+        job = path.split("/")[1].removeprefix("viapol_")
+        state = observations[job][1]
+        return {"dag_runs": [{"dag_run_id": f"scheduled-{job}", "state": state}] if state else []}
 
     monkeypatch.setattr(admin, "airflow_request", airflow)
-    first = panel.get("/admin/jobs", auth=OPERATOR).raise_for_status().json()
-    assert first[0]["run_id"] == "scheduled-test" and first[0]["latest"] == "success"
-    assert first[1]["latest"] is None and first[1]["paused"]
+    for account in (OPERATOR, CHIEF):
+        first = panel.get("/admin/jobs", auth=account).raise_for_status().json()
+        assert {row["name"].removeprefix("viapol_"): (row["paused"], row["latest"]) for row in first} == observations
+        assert not any(row["unavailable"] for row in first)
     online = False
     failed = panel.get("/admin/jobs", auth=OPERATOR).raise_for_status().json()
     assert failed == [job | {"unavailable": True} for job in first]

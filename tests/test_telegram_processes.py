@@ -40,6 +40,8 @@ class Providers:
         self.schedule_released = Event()
         self.schedule_released.set()
         self.schedule_photo = None
+        self.schedule_photos: dict[int, str] = {}
+        self.rejected_photo = None
         self.schedule_reads = 0
         self.model_calls = []
         self.release_model_chunk = Event()
@@ -133,7 +135,8 @@ class Providers:
         assert self.schedule_released.wait(40), "Test did not release the schedule"
         rows = []
         for idx, route in enumerate(["Несвиж"] * 3 + ["Мир"] * 3):
-            photo = f'<img src="{self.schedule_photo}">' if self.schedule_photo else ""
+            address = self.schedule_photos.get(idx, self.schedule_photo)
+            photo = f'<img src="{address}">' if address else ""
             rows.append(f'<tr class="tourTrbelassmb"><td><a id="VApublish_ahref_t{idx}" '
                         f'href="https://viapol.by/t{idx}">{route} {idx}</a>{photo}'
                         f'<div id="VApublish_pldc_{self.day}">5</div>'
@@ -147,8 +150,8 @@ def test_providers(state):
         def log_message(self, *args):
             pass
 
-        def reply(self, content, content_type):
-            self.send_response(200)
+        def reply(self, content, content_type, status=200):
+            self.send_response(status)
             self.send_header("Content-Type", content_type)
             self.send_header("Content-Length", str(len(content)))
             self.end_headers()
@@ -240,7 +243,12 @@ def test_providers(state):
             else:
                 token, method = self.path.strip("/").split("/")
                 role = next(name for name, value in TOKENS.items() if "bot" + value == token)
-                response = {"ok": True, "result": state.telegram(role, method, fields)}
+                result = state.telegram(role, method, fields)
+                if method == "sendPhoto" and fields.get("photo") == state.rejected_photo:
+                    error = {"ok": False, "error_code": 400, "description": "Bad Request: failed to get HTTP URL content"}
+                    self.reply(json.dumps(error).encode(), "application/json", status=400)
+                    return
+                response = {"ok": True, "result": result}
             self.reply(json.dumps(response).encode(), "application/json")
 
     with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
