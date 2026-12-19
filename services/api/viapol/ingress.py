@@ -292,7 +292,7 @@ def authorized_turn(db, case, item):
 
 def acknowledge_preferences(case, context, item, provisional, result):
     before, after = context["state"], result["profile"]
-    if (result["intent"] != "plan" or result.get("same_search") is False
+    if (result["intent"] not in ("plan", "program_availability") or result.get("same_search") is False
             or not (before.get("options") or provisional) or not preferences_changed(before, after)):
         return
     with store.connect() as db:
@@ -348,7 +348,7 @@ def forward_deferred(db, case, row):
 
 
 def defer_search(db, case, item, turn):
-    if turn["intent"] != "plan":
+    if turn["intent"] not in ("plan", "program_availability"):
         return False
     next_item = db.execute("""
         SELECT bot,event,work_text FROM inbox WHERE case_id=%s AND NOT done AND attempt_id IS NULL
@@ -357,7 +357,7 @@ def defer_search(db, case, item, turn):
     """, (case["id"], item["created_at"], item["seq"], item["bot"])).fetchone()
     if not next_item or not assistant_free_form(case | {"state": turn["profile"]}, next_item):
         return False
-    result = {key: turn[key] for key in ("intent", "profile", "reply", "cards", "actions", "card_evidence", "fact_candidates") if key in turn}
+    result = {key: turn[key] for key in ("intent", "profile", "reply", "cards", "actions", "card_evidence", "fact_candidates", "program_observation") if key in turn}
     db.execute("""
         UPDATE inbox SET event=event || jsonb_build_object('deferred_search', %s::jsonb) WHERE bot=%s AND seq=%s
     """, (Jsonb(result), item["bot"], item["seq"]))
@@ -368,7 +368,7 @@ def finish_previous(db, current, deferred, item, turn, cfg):
     earlier = deferred["event"]["deferred_search"] if deferred else None
     model_turn = assistant_free_form(current, item)
     if earlier:
-        same_search = model_turn and turn["intent"] == "plan" and turn.get("same_search") is not False
+        same_search = model_turn and turn["intent"] in ("plan", "program_availability") and turn.get("same_search") is not False
         if not same_search:
             if preferences_changed(current["state"], earlier["profile"]):
                 increase_selection_version(db, current)
@@ -418,6 +418,7 @@ def calculate(case, cfg, item, *, published_profile=None, on_interpretation=None
             on_reply = reply_stream.reporter(io, origin, item)
         with catalog.report_progress(progress):
             return dialogue.build_graph(io, on_interpretation=on_interpretation, on_reply=on_reply).invoke({
+                "previous_program": case["snapshot"].previous_program if case.get("snapshot") else None,
                 "channel": case.get("origin_channel", item["bot"]),
                 "versions": {"context": case["snapshot"].context_version if case.get("snapshot") else 0,
                              "selection": case["selection_version"], "assignment": case["assignment_version"]},
@@ -512,6 +513,8 @@ def execute(item):
         else:
             profile = {key: value for key, value in earlier["profile"].items() if key not in PUBLISHED_LISTS}
         profile.update({key: published[key] for key in PUBLISHED_LISTS if key in published})
+        if use_context and snapshot.previous_program and published.get("chosen"):
+            profile["chosen"] = published["chosen"]
         context = context | {"state": profile}
     model_turn = assistant_free_form(context, item)
     with heartbeat(item), case_context.authorized_reads(case, item):
@@ -520,7 +523,7 @@ def execute(item):
             nonlocal pending
             if pending is None and result["intent"] in {"program", "company"}:
                 pending = knowledge.begin(cfg, context, item["work_text"])
-            if result["intent"] == "plan":
+            if result["intent"] in ("plan", "program_availability"):
                 acknowledge_preferences(case, context, item, earlier, result)
 
         turn=calculate(context,cfg,item,published_profile=published if earlier else None,

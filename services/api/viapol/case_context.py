@@ -113,6 +113,7 @@ class Snapshot(MCPModel):
     booking_confirmed: bool | None = None
     booking: Record | None = None
     provisional: Changes | None = None
+    previous_program: Record | None = None
 
     def profile(self):
         return Changes(
@@ -222,6 +223,7 @@ def read(command):
             earlier := ingress.deferred_search(db, case)
         ):
             pending = earlier["event"]["deferred_search"]["profile"]
+            extras["previous_program"] = earlier["event"]["deferred_search"].get("program_observation")
             extras["provisional"] = project(
                 {
                     k: v

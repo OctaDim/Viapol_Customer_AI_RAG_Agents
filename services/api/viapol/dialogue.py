@@ -54,6 +54,8 @@ DECISION_DATE = re.compile(
 class Turn(TypedDict, total=False):
     channel: str
     versions: dict
+    program_observation: dict | None
+    previous_program: dict | None
     agenda: agenda.Agenda
     case_id: int
     case_mode: str

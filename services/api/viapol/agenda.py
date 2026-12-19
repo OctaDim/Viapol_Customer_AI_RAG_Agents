@@ -1,6 +1,7 @@
 """Request-local execution state shared by every dialogue graph node."""
 
-from concurrent.futures import Future, ThreadPoolExecutor
+from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
+from contextvars import copy_context
 from dataclasses import dataclass, field
 from time import monotonic
 
@@ -45,6 +46,35 @@ class Agenda:
         self.tasks[key] = task
         return task
 
+    def ready(self):
+        return [task for key, task in self.tasks.items()
+                if key not in self.completed and key not in self.pending
+                and set(task.depends_on) <= self.completed.keys()]
+
+    def dispatch(self, execute):
+        if self.executor is None:
+            self.executor = ThreadPoolExecutor(max_workers=self.workers)
+        for task in self.ready()[:self.workers - len(self.pending)]:
+            self.pending[task.id] = self.executor.submit(copy_context().run, execute, task)
+        if not self.pending and len(self.completed) != len(self.tasks):
+            raise ValueError("No eligible next task")
+
+    def receive(self):
+        ready, _ = wait(self.pending.values(), return_when=FIRST_COMPLETED, timeout=max(0, self.deadline - monotonic()))
+        if not ready:
+            raise TimeoutError("Dialogue read deadline reached")
+        key = next(key for key, future in self.pending.items() if future in ready)
+        self.completed[key] = self.pending.pop(key).result()
+        return key
+
+    def decide(self):
+        if self.ready():
+            self.next_step = "dispatch"
+        elif self.pending:
+            self.next_step = "receive"
+        else:
+            self.next_step = "answer"
+
     def close(self):
         if self.executor:
             self.executor.shutdown(wait=False, cancel_futures=True)
@@ -59,6 +89,8 @@ def plan(turn):
     intent = turn["intent"]
     # Mandatory confirmations and user actions cannot be replaced by proposals.
     if intent in ("program", "plan", "program_availability") and {"read_program", "read_catalog"} <= names:
+        intent = "program_availability"
+    if turn.get("previous_program") and intent == "plan" and turn.get("same_search") is not False:
         intent = "program_availability"
     if not flow.tasks:
         if intent == "plan":

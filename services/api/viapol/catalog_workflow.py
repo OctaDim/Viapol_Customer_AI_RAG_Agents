@@ -3,13 +3,19 @@
 import asyncio
 import json
 import re
-from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
-from contextvars import copy_context
 from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, ValidationError
 
-from . import catalog, domain_mcp, programs, questions, tool_plan, verification
+from . import (
+    case_context,
+    catalog,
+    domain_mcp,
+    programs,
+    questions,
+    tool_plan,
+    verification,
+)
 
 TICKET = re.compile(r"входн\w*\s+билет\w*|admission(?:\s+ticket)?|entrance\s+ticket", re.IGNORECASE)
 INCLUDED = re.compile(r"включ[её]н\w*|вход(?:ит|ят)\s+в\s+стоимость|included|includes", re.IGNORECASE)
@@ -45,7 +51,7 @@ def definitions(t):
     return tool_plan.expose(tools, allowed)
 
 
-def program_identity(t):
+def program_identity(t, catalogue=None):
     profile = t["profile"]
     route = profile.get("route", "").casefold()
     page = t.get("program_context") or {}
@@ -60,8 +66,8 @@ def program_identity(t):
     if url := candidate(page) or candidate(chosen):
         return url
     identities = {url for row in options if (url := candidate(row))}
-    if not identities and route:
-        identities = {url for row in read(t, "read_catalog", {}).rows if (url := candidate(row.model_dump()))}
+    if not identities and route and catalogue:
+        identities = {url for row in catalogue.rows if (url := candidate(row.model_dump()))}
     return next(iter(identities)) if len(identities) == 1 else None
 
 
@@ -112,38 +118,70 @@ def prepare(t):
                             "Which date and group size should I check?")}
     catalog.phase("searching")
     url = program_identity(t)
-    if url is None:
-        flow.missing = ["program"]
-        return {"reply": tr(t, "Какую именно программу вы имеете в виду?", "Which tour program do you mean?")}
-    flow.evidence.update(url=url, day=day, group=p["people"])
-    proposed = list(flow.tasks.values())
+    flow.evidence.update(day=day, group=p["people"])
     flow.tasks = {}
-    # Bind the actual date and program to authoritative context.
+    if not url and p.get("route"):
+        lookup = flow.add("read_catalog", {})
+        flow.evidence["lookup"] = lookup.id
+    else:
+        return bind_program(t, url)
+    return {"agenda": flow}
+
+
+def bind_program(t, url):
+    from .dialogue import tr
+
+    flow = t["agenda"]
+    if not url:
+        flow.missing = ["program"]
+        flow.next_step = "finalize"
+        return {"agenda": flow, "reply": tr(t, "Какую именно программу вы имеете в виду?",
+                                             "Which tour program do you mean?")}
+    day = flow.evidence["day"]
+    flow.evidence.update(url=url)
+    # Reconcile proposals with the current card and Minsk date. A program
+    # identity lookup is a distinct prerequisite, never a seat confirmation.
+    bound = []
     for name, args in (("read_program", {"url": url}), ("read_catalog", {"start": day, "end": day})):
-        task = next((task for task in proposed if task.tool == name and task.arguments.items() <= args.items()), None)
-        if task:
-            flow.tasks[task.id] = task.model_copy(update={"arguments": args})
+        proposal = next((task for task in t.get("tasks", []) if task.tool == name
+                         and task.arguments.items() <= args.items() and task.id not in flow.tasks), None)
+        if proposal:
+            task = proposal.model_copy(update={"arguments": args, "depends_on": list(proposal.depends_on)})
+            flow.tasks[task.id] = task
         else:
-            flow.add(name, args)
-    flow.executor = ThreadPoolExecutor(max_workers=flow.workers)
-    for task in flow.tasks.values():
-        flow.pending[task.id] = flow.executor.submit(copy_context().run, read, t, task.tool, task.arguments)
+            task = flow.add(name, args)
+        bound.append(task)
+    for task in bound:
+        task.depends_on = [k for k in task.depends_on if k in flow.tasks]
+        if lookup := flow.evidence.get("lookup"):
+            task.depends_on = list(dict.fromkeys([*task.depends_on, lookup]))
+    flow.next_step = "dispatch"
+    return {"agenda": flow}
+
+
+def execute(t, task):
+    case_context.check_active()
+    try:
+        if task.tool == "read_program" and (prior := t.get("previous_program")):
+            saved = domain_mcp.ProgramObservation.model_validate(prior)
+            if t.get("same_search") is not False and saved.source == task.arguments["url"]:
+                return saved
+        return read(t, task.tool, task.arguments)
+    except domain_mcp.ToolResultUnavailable:
+        if task.tool != "read_program":
+            raise
+        return None
+
+
+def dispatch(t):
+    flow = t["agenda"]
+    flow.dispatch(lambda task: execute(t, task))
     return {"agenda": flow}
 
 
 def receive(t):
     flow = t["agenda"]
-    ready, _ = wait(flow.pending.values(), return_when=FIRST_COMPLETED)
-    key = next(key for key, future in flow.pending.items() if future in ready)
-    future = flow.pending.pop(key)
-    try:
-        value = future.result()
-    except domain_mcp.ToolResultUnavailable:
-        if flow.tasks[key].tool != "read_program":
-            raise
-        value = None
-    flow.completed[key] = value
-    flow.evidence["arrived"] = key
+    flow.evidence["arrived"] = flow.receive()
     return {"agenda": flow}
 
 
@@ -154,7 +192,11 @@ def evaluate(t):
     state = flow.evidence
     key = state["arrived"]
     value = flow.completed[key]
-    flow.next_step = "receive" if flow.pending else "answer"
+    case_context.check_active()
+    if key == state.get("lookup"):
+        flow.sources[key] = list(dict.fromkeys((row.source, row.checked) for row in value.rows))
+        return bind_program(t, program_identity(t, value))
+    flow.decide()
     if flow.tasks[key].tool == "read_program":
         state["program"] = value
         state["ticket"] = ticket_evidence(value) if value else "unconfirmed"
@@ -176,17 +218,19 @@ def semantic(t):
     flow = t["agenda"]
     state = flow.evidence
     state["ticket"] = semantic_ticket_check(t, state["program"], approved_fragments, _call_model)
-    flow.next_step = "receive" if flow.pending else "answer"
+    flow.decide()
     return {"agenda": flow}
 
 
 def install(graph):
     graph.add_node("program_availability", prepare)
+    graph.add_node("dispatch", dispatch)
+    graph.add_edge("dispatch", "receive")
     graph.add_node("receive", receive)
     graph.add_node("evaluate", evaluate)
     graph.add_node("semantic", semantic)
     graph.add_node("answer", answer)
-    graph.add_conditional_edges("program_availability", lambda t: "finalize" if t.get("reply") else "receive")
+    graph.add_conditional_edges("program_availability", lambda t: "finalize" if t.get("reply") else "dispatch")
     graph.add_edge("receive", "evaluate")
     for node in ("evaluate", "semantic"):
         graph.add_conditional_edges(node, lambda t: t["agenda"].next_step)
@@ -228,4 +272,5 @@ def answer(t):
         reply += tr(t, f"\nНа {day} не удалось подтвердить нужное число мест.",
                     f"\nI could not confirm enough places for {day}.")
     answer_basis = {"program": url} if program else {}
-    return {"profile": p, "cards": cards, "reply": reply, "answer_basis": answer_basis}
+    return {"profile": p, "cards": cards, "reply": reply, "answer_basis": answer_basis,
+            "program_observation": program.model_dump() if program else None}

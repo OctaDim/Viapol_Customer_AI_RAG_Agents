@@ -94,3 +94,87 @@ def test_one_graph_from_discovery_to_published_answer(client, tools, monkeypatch
     assert flow.next_step == "publish"
     with store.connect() as db:
         assert db.execute("SELECT count(*) AS n FROM messages WHERE author='ai' AND primary_answer").fetchone()["n"] == 1
+
+
+def test_revised_date_keeps_the_description_but_not_old_availability(client, tools, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    configure_telegram_models()
+    ident, send = channel_session(client, "telegram", "ru")
+    with store.connect() as db:
+        db.execute("UPDATE cases SET state=%s WHERE id=%s",
+                   (Jsonb({"chosen": {"url": URL, "title": "Несвиж", "route": "Несвиж"}}), ident))
+    waiting, release = Event(), Event()
+    days, programs = [], []
+    revised = "2032-01-10"
+
+    def model(settings, role, instruction, content):
+        if role == "controller":
+            return "SAFE"
+        correcting = revised in content
+        day = revised if correcting else DAY
+        return json.dumps({"intent": "plan" if correcting else "program_availability", "same_search": True,
+                           "people": 2, "date_options": [{"start": day, "end": day}]})
+
+    def catalogue(query):
+        days.append(query.start)
+        if query.start == DAY:
+            waiting.set()
+            assert release.wait(10)
+        return observation(query.start, "2" if query.start == DAY else "1")
+
+    def program(query):
+        programs.append(query.url)
+        return domain_mcp.ProgramObservation.model_validate({
+            "source": URL, "checked_at": STAMP, "cached": False,
+            "data": {"title": "Несвиж", "included": ["Admission included"], "description": []},
+        })
+
+    monkeypatch.setattr(dialogue, "_call_model", model)
+    monkeypatch.setattr(dialogue.privacy, "entity_spans", lambda *args: [])
+    monkeypatch.setattr(domain_mcp, "catalog_for_period", catalogue)
+    monkeypatch.setattr(domain_mcp, "published_program", program)
+    with ThreadPoolExecutor(1) as pool:
+        future = pool.submit(send, 1, "Что входит в Несвиж и есть ли 2 места 2032-01-03?")
+        try:
+            assert waiting.wait(8)
+            send(2, "Перенесите на " + revised)
+        finally:
+            release.set()
+        future.result(timeout=15)
+    assert days == [DAY, revised] and programs == [URL]
+    with store.connect() as db:
+        answers = db.execute("SELECT body FROM messages WHERE primary_answer AND author='ai'").fetchall()
+        assert len(answers) == 1 and revised in answers[0]["body"] and DAY not in answers[0]["body"]
+        assert not db.execute("SELECT 1 FROM outbox WHERE args ? 'published_card'").fetchone()
+
+
+def test_dependencies_release_a_ready_task_while_an_unrelated_read_is_pending():
+    from threading import Event
+
+    from services.api.viapol.agenda import Agenda
+
+    flow = Agenda.start({"cfg": {}})
+    slow = flow.add("read_comparison", {"url": "https://example.org"})
+    early = flow.add("read_catalog", {})
+    later = flow.add("read_program", {"url": URL}, [early.id])
+    blocked = Event()
+    started = []
+
+    def execute(task):
+        started.append(task.id)
+        if task == slow:
+            assert blocked.wait(4)
+        return task.id
+
+    try:
+        flow.dispatch(execute)
+        assert flow.receive() == early.id
+        assert later.id not in started
+        flow.dispatch(execute)
+        assert flow.receive() == later.id
+        assert slow.id in flow.pending
+    finally:
+        blocked.set()
+        flow.close()
