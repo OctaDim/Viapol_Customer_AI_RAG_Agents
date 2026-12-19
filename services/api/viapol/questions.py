@@ -246,7 +246,7 @@ def selected_card(text, cards):
 
 
 def shown_cards(db, turn, cards):
-    if not turn.get("telegram") or not turn.get("case_id"):
+    if turn.get("context_read") or not turn.get("telegram") or not turn.get("case_id"):
         return cards
     return [card for card in cards if "_telegram_version" not in card or db.execute("""
         SELECT 1 FROM outbox WHERE bot='public' AND case_id=%s AND selection_version=%s
@@ -402,7 +402,7 @@ def remember_confirmation(db, case, text, message):
 def answer(db, turn, profile, card, text):
     condition = condition_kind(text)
     if condition and turn.get("case_id"):
-        booking = db.execute("SELECT departure FROM bookings WHERE case_id=%s AND status!='cancelled'",
+        booking = turn.get("booking") if source_mcp.enabled() else db.execute("SELECT departure FROM bookings WHERE case_id=%s AND status!='cancelled'",
                              (turn["case_id"],)).fetchone()
         evidence = profile.get("confirmed_conditions", {}).get(condition)
         if booking and evidence and evidence['departure'] == booking["departure"]:

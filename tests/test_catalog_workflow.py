@@ -151,7 +151,9 @@ def test_unavailable_assistant_can_transfer_original_question(client, monkeypatc
             "text": text, "lang": lang, "case": case, "operation": str(UUID(int=identifier)),
         })
 
-    assert send(11, question).is_success
+    with serve(domain_mcp.build_app()[0]) as endpoint:
+        monkeypatch.setenv("VIAPOL_MCP_DOMAIN_URL", endpoint + "/mcp")
+        assert send(11, question).is_success
     with store.connect() as db:
         assert db.execute("SELECT count(*) AS n FROM transfers").fetchone()["n"] == 0
         profile = db.execute("SELECT state FROM cases WHERE id=%s", (case,)).fetchone()["state"]

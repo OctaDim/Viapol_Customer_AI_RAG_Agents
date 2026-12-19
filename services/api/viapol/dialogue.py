@@ -71,6 +71,9 @@ class Turn(TypedDict, total=False):
     handoff: bool
     handoff_request: str
     booking_confirmed: bool
+    booking: dict | None
+    conversation: list | None
+    context_read: bool
     actions: list
     continue_search: bool
     primary_answer: bool
@@ -623,7 +626,11 @@ def build_graph(db, *, on_interpretation=None, on_reply=None):
         profile = dict(t["profile"])
         ident = profile.get("fallback_question")
         if ident is not None and t["text"] == f"staff-question:{ident}":
-            row = db.execute("""
+            if source_mcp.enabled():
+                row = next((m.model_dump() for m in t.get("conversation") or []
+                            if m.id == ident and m.author == "tourist"), None)
+            else:
+                row = db.execute("""
                 SELECT body FROM messages WHERE id=%s AND case_id=%s AND author='tourist' AND public
             """, (ident, t["case_id"])).fetchone()
             if row:

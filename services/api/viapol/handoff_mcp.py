@@ -42,15 +42,20 @@ class HandoffStage(MCPModel):
     probe_ok: bool
 
 
-def stage(db, case, item, turn, bump, pending, fragment, delayed):
+def prepare(case, item, turn, bump, pending, fragment, delayed):
     key = HandoffKey(case=case["id"], bot=item["bot"], sequence=item["seq"], ticket=uuid4().hex)
     prepared = HandoffStage(
         ticket=key.ticket, attempt=str(item["attempt_id"]), version=case["assignment_version"], selection=case["selection_version"],
         mode=case["mode"], profile=case["state"], bump_selection=bump, query=pending[0] if pending else None,
         fragment=fragment, delayed=delayed, probe_ok=bool(pending and not delayed and pending[1].result()),
         turn={field: turn[field] for field in ("profile", "reply", "actions", "primary_answer", "intent",
-                                               "handoff", "handoff_request", "cards", "card_evidence", "fact_candidates", "company_reply") if field in turn},
+                                               "handoff", "handoff_request", "cards", "card_evidence", "fact_candidates", "company_reply", "same_search") if field in turn},
     )
+    return key, prepared
+
+
+def stage(db, case, item, turn, bump, pending, fragment, delayed):
+    key, prepared = prepare(case, item, turn, bump, pending, fragment, delayed)
     db.execute("UPDATE inbox SET event=event || %s WHERE bot=%s AND seq=%s AND attempt_id=%s",
                (Jsonb({"staff_handoff": prepared.model_dump()}), key.bot, key.sequence, item["attempt_id"]))
     return key
@@ -58,9 +63,11 @@ def stage(db, case, item, turn, bump, pending, fragment, delayed):
 
 def authorize(db, case, item):
     if item["bot"] == "public":
-        return case["origin_channel"] == "telegram" and case["origin_identity"] == item["stream_key"]
+        return (case["origin_channel"] == "telegram" and case["origin_identity"] == item["stream_key"]
+                and bool(db.execute("""SELECT 1 FROM channels WHERE kind='telegram' AND identity=%s
+                    AND case_id=%s FOR SHARE""", (item["stream_key"],case["id"])).fetchone()))
     identity = item["event"].get("identity")
-    return case["origin_identity"] == identity and bool(db.execute("""
+    return item["stream_key"] == str(case["id"]) and case["origin_identity"] == identity and bool(db.execute("""
         SELECT 1 FROM web_sessions WHERE identity=%s AND channel=%s FOR SHARE
     """, (identity, case["origin_channel"])).fetchone())
 
@@ -84,8 +91,40 @@ def verify_reservation(case, item, prepared):
         raise ToolError("Selected departure conditions have changed")
 
 
-def execute(key):
+def publish(db, cfg, case, item, prepared):
     from . import ingress, knowledge, routing
+    from .case_context import project
+
+    # Preserve private API fields without exposing them to the planner.
+    if item["work_text"] == "/staff":
+        prepared.turn["profile"] = dict(case["state"])
+    visible = project(case["state"]).profile()
+    for key, value in case["state"].items():
+        if key not in visible and key != "manual":
+            prepared.turn["profile"].setdefault(key, value)
+    if ingress.finish_previous(db, case, ingress.deferred_search(db, case), item, prepared.turn, cfg):
+        return None
+    if prepared.query and not knowledge.current_source(cfg, prepared.query):
+        raise ToolError("Knowledge source changed")
+    if prepared.bump_selection:
+        ingress.increase_selection_version(db, case)
+    # JSON staging breaks object identity. Keep publication metadata on the
+    # stored selection as well as the card queued for delivery.
+    cards = {card["key"]: card for card in prepared.turn.get("cards", [])}
+    options = prepared.turn["profile"].get("options")
+    if options and cards:
+        prepared.turn["profile"]["options"] = [cards.get(row["key"], row) for row in options]
+    turn_id = item["event"].get("public_input_id")
+    answer = routing.publish_turn(db, case, item["work_text"], cfg, prepared.turn, message_id=turn_id)
+    query_id = None
+    if prepared.query and turn_id:
+        query_id = knowledge.persist_observation(db, case, cfg, prepared.query, prepared.fragment,
+            prepared.delayed, prepared.probe_ok, answer, turn_id)
+    return query_id
+
+
+def execute(key):
+    from . import ingress
 
     with store.connect() as db:
         store.require_operational(db)
@@ -112,18 +151,11 @@ def execute(key):
         ) or case["mode"] == "human":
             raise ToolError("The conversation changed before handoff")
         verify_reservation(case, item, prepared)
-        if prepared.bump_selection:
-            ingress.increase_selection_version(db, case)
-        turn_id = item["event"].get("public_input_id")
-        answer = routing.publish_turn(db, case, item["work_text"], cfg, prepared.turn, message_id=turn_id)
+        query_id = publish(db, cfg, case, item, prepared)
         transfer = db.execute("SELECT id FROM transfers WHERE case_id=%s ORDER BY opened DESC,id DESC LIMIT 1",
                               (case["id"],)).fetchone()
         if not transfer:
             raise ToolError("Handoff could not be recorded")
-        query_id = None
-        if prepared.query and turn_id:
-            query_id = knowledge.persist_observation(db, case, cfg, prepared.query, prepared.fragment,
-                prepared.delayed, prepared.probe_ok, answer, turn_id)
         receipt = {"ticket": key.ticket, "transfer": str(transfer["id"]), "knowledge_query": str(query_id) if query_id else None}
         db.execute("UPDATE inbox SET event=(event-'staff_handoff') || %s WHERE bot=%s AND seq=%s",
                    (Jsonb({"staff_handoff_receipt": receipt}), key.bot, key.sequence))

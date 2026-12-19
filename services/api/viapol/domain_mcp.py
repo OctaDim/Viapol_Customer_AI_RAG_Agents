@@ -25,6 +25,7 @@ from viapol_mcp.protocol import (
 )
 
 from . import (
+    case_context,
     catalog,
     company_facts,
     competitors,
@@ -169,6 +170,23 @@ def build_app():
     server = create_server("Viapol domain operations", "DOMAIN", 8110, progress=True)
 
     @server.tool()
+    async def read_case_context(case_id: int, attempt: str, sections: list[case_context.Section],
+                                expected_version: int | None = None) -> case_context.Snapshot:
+        """Read authorized sections for the current conversation and return their versions."""
+        query = case_context.Read(case_id=case_id, attempt=attempt, sections=sections, expected_version=expected_version)
+        return await asyncio.to_thread(case_context.read, query)
+
+    @server.tool()
+    async def update_case_context(case_id: int, bot: str, sequence: str, operation_id: str, expected_version: int,
+                                  operation: case_context.Operation, changes: case_context.Changes) -> case_context.Receipt:
+        """Commit the API-prepared context change, answer and deliveries exactly once."""
+        command = case_context.Update.model_validate({
+            "case_id": case_id, "bot": bot, "sequence": sequence, "operation_id": operation_id,
+            "expected_version": expected_version, "operation": operation, "changes": changes,
+        })
+        return await asyncio.to_thread(case_context.update, command)
+
+    @server.tool()
     async def read_catalog(start: DepartureDate | None = None, end: DepartureDate | None = None) -> CatalogResult:
         """Read published departures for an optional inclusive date range."""
         return await asyncio.to_thread(catalog_for_period, CatalogQuery(start=start, end=end))
@@ -243,6 +261,8 @@ def build_app():
 
 
 TOOLS: dict[str, tuple[type[MCPModel], type[MCPModel]]] = {
+    "read_case_context": (case_context.Read, case_context.Snapshot),
+    "update_case_context": (case_context.Update, case_context.Receipt),
     "read_comparison": (ComparisonQuery, competitors.Offer),
     "read_facts": (NoArguments, company_facts.Facts),
     "search_knowledge": (Lookup, SearchResult),

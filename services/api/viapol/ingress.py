@@ -8,6 +8,7 @@ from uuid import uuid4
 from psycopg.types.json import Jsonb
 
 from . import (
+    case_context,
     catalog,
     catalog_progress,
     dialogue,
@@ -282,6 +283,13 @@ def increase_selection_version(db, case):
     """, (case["id"],)).fetchone()["selection_version"]
 
 
+def authorized_turn(db, case, item):
+    return handoff_mcp.authorize(db, case, item) and bool(db.execute(
+        f"SELECT 1 FROM cases c WHERE c.id=%s AND ({case_context.CASE_NOT_EXPIRED})",
+        (case["id"], *case_context.retention_parameters(store.config(db))),
+    ).fetchone())
+
+
 def acknowledge_preferences(case, context, item, provisional, result):
     before, after = context["state"], result["profile"]
     if (result["intent"] != "plan" or result.get("same_search") is False
@@ -294,6 +302,8 @@ def acknowledge_preferences(case, context, item, provisional, result):
                 or current["mode"] == "human" or current["assignment_version"] != case["assignment_version"]
                 or current["selection_version"] != case["selection_version"]
                 or current["state"] != case["state"]):
+            return
+        if source_mcp.enabled() and not authorized_turn(db, current, saved):
             return
         t = {"lang": case["lang"]}
         sizes = after.get("party_sizes")
@@ -341,9 +351,10 @@ def defer_search(db, case, item, turn):
     if turn["intent"] != "plan":
         return False
     next_item = db.execute("""
-        SELECT bot,event,work_text FROM inbox WHERE case_id=%s AND NOT done AND (bot,seq)!=(%s,%s)
+        SELECT bot,event,work_text FROM inbox WHERE case_id=%s AND NOT done AND attempt_id IS NULL
+            AND (created_at,seq::numeric,bot)>(%s,%s::numeric,%s)
         ORDER BY created_at,seq::numeric,bot LIMIT 1
-    """, (case["id"], item["bot"], item["seq"])).fetchone()
+    """, (case["id"], item["created_at"], item["seq"], item["bot"])).fetchone()
     if not next_item or not assistant_free_form(case | {"state": turn["profile"]}, next_item):
         return False
     result = {key: turn[key] for key in ("intent", "profile", "reply", "cards", "actions", "card_evidence", "fact_candidates") if key in turn}
@@ -351,6 +362,32 @@ def defer_search(db, case, item, turn):
         UPDATE inbox SET event=event || jsonb_build_object('deferred_search', %s::jsonb) WHERE bot=%s AND seq=%s
     """, (Jsonb(result), item["bot"], item["seq"]))
     return True
+
+
+def finish_previous(db, current, deferred, item, turn, cfg):
+    earlier = deferred["event"]["deferred_search"] if deferred else None
+    model_turn = assistant_free_form(current, item)
+    if earlier:
+        same_search = model_turn and turn["intent"] == "plan" and turn.get("same_search") is not False
+        if not same_search:
+            if preferences_changed(current["state"], earlier["profile"]):
+                increase_selection_version(db, current)
+            routing.publish_turn(db,current,deferred["work_text"],cfg,earlier,
+                                 message_id=deferred["event"].get("public_input_id"))
+            current["state"] = earlier["profile"]
+            if earlier["profile"].get("contact_offered"):
+                turn["profile"]["contact_offered"] = True
+            if earlier["profile"].get("phone"):
+                turn["profile"].setdefault("phone", earlier["profile"]["phone"])
+            if "cards" in turn and turn["intent"] == "plan":
+                if earlier["profile"].get("options"):
+                    turn["profile"]["previous_options"] = earlier["profile"]["options"]
+            else:
+                for field in PUBLISHED_LISTS:
+                    if field in earlier["profile"]:
+                        turn["profile"][field] = earlier["profile"][field]
+        clear_deferred(db, deferred)
+    return model_turn and defer_search(db, current, item, turn)
 
 
 def calculate(case, cfg, item, *, published_profile=None, on_interpretation=None, origin=None):
@@ -372,7 +409,7 @@ def calculate(case, cfg, item, *, published_profile=None, on_interpretation=None
         text = "/manual"
     with store.connect() as io:
         io.autocommit=True
-        booked = io.execute("SELECT 1 FROM bookings WHERE case_id=%s AND status!='cancelled'", (case["id"],)).fetchone()
+        booked = case.get("booking") if installed else io.execute("SELECT 1 FROM bookings WHERE case_id=%s AND status!='cancelled'", (case["id"],)).fetchone()
         def progress(phase):
             catalog_progress.report(io, case, item, phase)
         on_reply = None
@@ -382,7 +419,7 @@ def calculate(case, cfg, item, *, published_profile=None, on_interpretation=None
         with catalog.report_progress(progress):
             return dialogue.build_graph(io, on_interpretation=on_interpretation, on_reply=on_reply).invoke({
                 "text":text, "posted_at":posted_at, "lang":case["lang"], "profile":profile,"cfg":cfg,
-                "case_id":case["id"], "case_mode":case["mode"], "message_id":message_id,
+                "case_id":case["id"], "case_mode":case["mode"], "booking": booked, "conversation": case.get("conversation"), "context_read": installed, "message_id":message_id,
                 "program_context":item["event"].get("program_context"),
                 "program_card":item["event"].get("program_card"),
                 "telegram":item["bot"] == "public", "model_messages":model_messages, "booking_confirmed":bool(booked),
@@ -423,8 +460,12 @@ def execute(item):
         return True
     with store.connect() as db:
         case=db.execute("SELECT * FROM cases WHERE id=%s FOR UPDATE",(case_id,)).fetchone()
-        if not case or not held(db,item):
+        saved = held(db, item) if case else None
+        if not saved:
             return False
+        if source_mcp.enabled() and not authorized_turn(db, case, saved):
+            complete(db, item)
+            return True
         requested_lang = item["event"].get("lang") if item["bot"] == "web" else None
         if item["work_text"].lower() in ("/ru","/en"):
             requested_lang = item["work_text"][1:].lower()
@@ -440,12 +481,35 @@ def execute(item):
             complete(db,item)
             return True
         cfg=store.config(db)
+        retry = case_context.resume(db, case, saved) if source_mcp.enabled() else None
+    if retry:
+        return commit_context(cfg, item, retry)
+    use_context = source_mcp.enabled()
     earlier = deferred["event"]["deferred_search"] if deferred else None
     context = case
+    if use_context and not earlier and item["work_text"] == "/staff":
+        # Direct contact needs no profile read. The handoff tool retains it under lock.
+        context = case | {"state": {}, "booking": None}
+    elif use_context:
+        sections = ["preferences", "current_selection", "previous_selection", "chosen_departure",
+                    "pending_questions", "case_mode"]
+        if item["work_text"].startswith("staff-question:"):
+            sections.append("conversation")
+        with heartbeat(item):
+            snapshot = case_context.invoke(cfg, case_context.Read(
+                case_id=case_id, attempt=str(item["attempt_id"]), expected_version=case_context.version(case),
+                sections=sections,
+            ))
+        context = case | {"state": snapshot.profile(), "mode": snapshot.case_mode, "booking": snapshot.booking,
+                          "conversation": snapshot.conversation, "snapshot": snapshot}
+    published = context["state"]
     if earlier:
-        profile = {key: value for key, value in earlier["profile"].items() if key not in PUBLISHED_LISTS}
-        profile.update({key: case["state"][key] for key in PUBLISHED_LISTS if key in case["state"]})
-        context = case | {"state": profile}
+        if use_context:
+            profile = snapshot.provisional.profile() if snapshot.provisional else {}
+        else:
+            profile = {key: value for key, value in earlier["profile"].items() if key not in PUBLISHED_LISTS}
+        profile.update({key: published[key] for key in PUBLISHED_LISTS if key in published})
+        context = context | {"state": profile}
     model_turn = assistant_free_form(context, item)
     pending = None if model_turn else knowledge.begin(cfg, context, item["work_text"])
     with heartbeat(item):
@@ -456,11 +520,11 @@ def execute(item):
             if result["intent"] == "plan":
                 acknowledge_preferences(case, context, item, earlier, result)
 
-        turn=calculate(context,cfg,item,published_profile=case["state"] if earlier else None,
+        turn=calculate(context,cfg,item,published_profile=published if earlier else None,
                        on_interpretation=on_interpretation, origin=case)
         fragment, delayed = knowledge.read_initial(cfg, pending)
     after_publish = None
-    handoff_key = None
+    handoff_key = context_key = None
     with store.connect() as db:
         current = db.execute("SELECT * FROM cases WHERE id=%s FOR UPDATE", (case_id,)).fetchone()
         saved = held(db,item) if current else None
@@ -476,32 +540,12 @@ def execute(item):
             db.execute("UPDATE inbox SET attempt_id=NULL,attempt_until=NULL WHERE bot=%s AND seq=%s",
                        (item["bot"],item["seq"]))
             finish_progress(db, item)
-            return False
+            return "recalculate" if use_context else False
         else:
-            if earlier:
-                same_search = model_turn and turn["intent"] == "plan" and turn.get("same_search") is not False
-                if not same_search:
-                    if preferences_changed(current["state"], earlier["profile"]):
-                        increase_selection_version(db, current)
-                    routing.publish_turn(db,current,deferred["work_text"],cfg,earlier,
-                                         message_id=deferred["event"].get("public_input_id"))
-                    current["state"] = earlier["profile"]
-                    if earlier["profile"].get("contact_offered"):
-                        turn["profile"]["contact_offered"] = True
-                    if earlier["profile"].get("phone"):
-                        turn["profile"].setdefault("phone", earlier["profile"]["phone"])
-                    if "cards" in turn and turn["intent"] == "plan":
-                        if earlier["profile"].get("options"):
-                            turn["profile"]["previous_options"] = earlier["profile"]["options"]
-                    else:
-                        for field in PUBLISHED_LISTS:
-                            if field in earlier["profile"]:
-                                turn["profile"][field] = earlier["profile"][field]
-                clear_deferred(db, deferred)
-            if model_turn and defer_search(db, current, item, turn):
+            if not use_context and finish_previous(db, current, deferred, item, turn, cfg):
                 complete(db,item)
                 return True
-            bump_selection = (item["bot"] == "public" and not saved["event"].get("preference_acknowledged")
+            bump_selection = (item["work_text"] != "/staff" and item["bot"] == "public" and not saved["event"].get("preference_acknowledged")
                               and preferences_changed(current["state"], turn["profile"]))
             if pending and not knowledge.current_source(store.config(db), pending[0]):
                 fragment, delayed, pending = None, False, None
@@ -530,6 +574,8 @@ def execute(item):
             revisions_for_staff = current["mode"] == "waiting" and routing.waiting_terms_changed(current["state"], turn["profile"])
             if source_mcp.enabled() and (turn.get("handoff") or revisions_for_staff):
                 handoff_key = handoff_mcp.stage(db, current, item, turn, bump_selection, pending, fragment, delayed)
+            elif use_context:
+                context_key = case_context.stage(db, current, item, turn, bump_selection, pending, fragment, delayed)
             else:
                 if bump_selection:
                     increase_selection_version(db, current)
@@ -537,12 +583,30 @@ def execute(item):
                                               message_id=item["event"].get("public_input_id"))
                 after_publish = knowledge.persist(db,current,cfg,pending,fragment,delayed,answer,
                                                   item["event"].get("public_input_id"))
-        if handoff_key is None:
+        if handoff_key is None and context_key is None:
             complete(db,item)
     if handoff_key is not None:
         return handoff_mcp.invoke(cfg, item, handoff_key, pending, delayed)
+    if context_key is not None:
+        return commit_context(cfg, item, context_key, pending, delayed)
     if after_publish:
         after_publish()
+    return True
+
+
+def commit_context(cfg, item, context_key, pending=None, delayed=False):
+    with heartbeat(item):
+        receipt = case_context.invoke(cfg, context_key)
+    if receipt.status == "conflict":
+        with store.connect() as db:
+            if held(db, item):
+                db.execute("UPDATE inbox SET attempt_id=NULL,attempt_until=NULL WHERE bot=%s AND seq=%s",
+                           (item["bot"], item["seq"]))
+                finish_progress(db, item)
+        return "recalculate"
+    if pending and delayed and receipt.knowledge_query:
+        from uuid import UUID
+        knowledge.watch_request(cfg, UUID(receipt.knowledge_query), pending[1], pending[2])()
     return True
 
 

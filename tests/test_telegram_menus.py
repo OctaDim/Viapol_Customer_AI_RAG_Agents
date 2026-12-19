@@ -3,6 +3,7 @@ import pytest
 from psycopg.types.json import Jsonb
 
 from services.api.viapol import store
+from tests.test_case_context import tools as tools  # noqa: PLC0414 - pytest fixture
 from tests.test_telegram_isolation import client as client  # noqa: PLC0414 - pytest fixture
 from tests.test_telegram_isolation import update
 
@@ -38,9 +39,8 @@ def outgoing(client, role):
      "Choose by preferences", "My requests"),
 ])
 def test_tourist_start_uses_a_persistent_menu_and_legacy_button_asks_about_the_trip(
-    client, monkeypatch, language, welcome, parameters, requests,
+    client, tools, language, welcome, parameters, requests,
 ):
-    monkeypatch.setenv("VIAPOL_MCP_REQUIRED", "1")
     incoming(client, "public", 1, 120, "/start", lang=language)
     [start] = outgoing(client, "public")
     assert start["text"] == welcome
@@ -62,6 +62,9 @@ def test_tourist_start_uses_a_persistent_menu_and_legacy_button_asks_about_the_t
     assert question["text"].startswith(expected)
     with store.connect() as db:
         assert not db.execute("SELECT state FROM cases").fetchone()["state"].get("manual")
+        assert db.execute("SELECT event->'context_receipt'->>'status' AS status FROM inbox WHERE seq='3'").fetchone() == {
+            "status": "applied",
+        }
 
 
 def test_requests_keyboard_opens_the_same_accessible_cases_as_command(client):
