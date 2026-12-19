@@ -141,7 +141,7 @@ const fieldNames = {
   photo_caption_characters: 'Максимальная длина подписи к фото в Telegram',
 };
 const fieldHelp = {
-  photo_caption_characters: 'При превышении лимита бот отправляет карточку текстом. · символы',
+  photo_caption_characters: 'При превышении лимита бот отправляет фото с краткой подписью, затем полный текст. · символы',
 };
 
 function* entries(tree, path = []) {

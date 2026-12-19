@@ -177,18 +177,28 @@ def claim_command(bot):
                 UPDATE outbox SET status='expired' WHERE bot='public' AND method='sendMessageDraft'
                     AND status='ready' AND send_started AND deadline<now()
             """)
-        while cmd := db.execute("""SELECT o.* FROM outbox o WHERE o.bot=%s AND o.status='ready'
-            AND (o.deadline IS NULL OR o.deadline<now())
+        # An uncertain card part keeps its lease for a late acknowledgement.
+        # Hold later parts of that selection without blocking other conversations.
+        while cmd := db.execute("""WITH ready AS NOT MATERIALIZED (
+            SELECT d.* FROM outbox d WHERE d.bot=%s AND d.status='ready' AND (d.bot<>'public' OR NOT EXISTS (
+                SELECT FROM outbox held WHERE held.bot=d.bot AND held.target=d.target AND held.id<=d.id
+                    AND held.status='ready' AND held.failure_outcome='unknown' AND held.args ? 'published_card'
+                    AND (held.id=d.id OR held.public_message=d.public_message
+                         OR (held.case_id=d.case_id AND held.selection_version=d.selection_version))
+            ))
+        )
+        SELECT o.* FROM outbox o JOIN ready candidate ON candidate.id=o.id
+        WHERE o.status='ready' AND (o.deadline IS NULL OR o.deadline<now())
             AND NOT (o.method='sendMessage' AND o.args ? 'catalog_progress' AND o.send_started)
             AND NOT (o.method='sendMessageDraft' AND o.send_started)
             AND (NOT o.in_topic OR EXISTS (
                 SELECT FROM topics t WHERE t.staff_id=o.target AND t.case_id=o.case_id AND t.thread IS NOT NULL))
-            AND NOT EXISTS (SELECT FROM outbox p WHERE p.bot=o.bot AND p.target=o.target
+            AND NOT EXISTS (SELECT FROM ready p WHERE p.target=o.target
               AND (o.bot='public' OR p.case_id IS NOT DISTINCT FROM o.case_id)
               AND (NOT (p.args ? 'catalog_progress') OR (o.method='editMessageText'
                    AND p.args->'catalog_progress'->>'origin'=o.args->'catalog_progress'->>'origin'))
               AND (p.method!='sendMessageDraft' OR (p.send_started AND p.deadline>now()))
-              AND o.method!='createForumTopic' AND p.status='ready' AND p.method!='answerCallbackQuery'
+              AND o.method!='createForumTopic' AND p.method!='answerCallbackQuery'
               AND ((p.id<o.id AND NOT (o.args ? 'topic_recovery'))
                 OR (p.args ? 'topic_recovery' AND (p.id<o.id OR NOT (o.args ? 'topic_recovery')))))
             ORDER BY (o.args ? 'topic_recovery') DESC,o.id LIMIT 1 FOR UPDATE OF o SKIP LOCKED""", (bot,)).fetchone():
@@ -205,6 +215,7 @@ def claim_command(bot):
         args.pop("navigation_scope", None)
         args.pop("topic_recovery", None)
         args.pop("published_card", None)
+        card_photo = args.pop("card_photo", None)
         if cmd['method'] == reply_stream.METHOD:
             args.pop(reply_stream.FIELD)
         thread = None
@@ -220,7 +231,10 @@ def claim_command(bot):
         lease=uuid.uuid4()
         db.execute("""UPDATE outbox SET lease=%s,send_started=false,dispatched_thread=%s,
             deadline=now()+%s*interval '1 second' WHERE id=%s""", (lease,thread,cfg['transport']['lease_seconds'],cmd['id']))
-        return {'id':cmd['id'],'lease':str(lease),'method':cmd['method'],'args':args}
+        result = {'id':cmd['id'],'lease':str(lease),'method':cmd['method'],'args':args}
+        if card_photo in ("full", "preview"):
+            result["card_photo"] = card_photo
+        return result
 
 
 class Ack(BaseModel):
@@ -283,7 +297,7 @@ def begin(bot:Bot,command:int,body:Ack):
 
 
 class SendFailure(Ack):
-    outcome:Literal['unknown','retry','topic_gone','message_gone','chat_unavailable']
+    outcome:Literal['unknown','retry','topic_gone','message_gone','chat_unavailable','photo_unavailable']
 
 
 def defer_delivery(db, cmd, policy, outcome, *, keep_receipt=False):
@@ -299,6 +313,7 @@ def defer_delivery(db, cmd, policy, outcome, *, keep_receipt=False):
             UPDATE outbox SET deadline=GREATEST(deadline,%s),reported_lease=lease,failure_outcome=%s
             WHERE bot=%s AND target=%s AND id<>%s AND status='ready' AND NOT send_started
                 AND method<>'answerCallbackQuery'
+                AND NOT (args ? 'published_card' AND failure_outcome IS NOT DISTINCT FROM 'unknown')
         """, (deferred['deadline'], outcome, cmd['bot'], cmd['target'], cmd['id']))
 
 
@@ -315,6 +330,13 @@ def send_failed(bot:Bot,command:int,body:SendFailure):
             raise HTTPException(409)
         if cmd['status']!='ready' or not cmd['send_started']:
             return {'recorded':False}
+        if body.outcome == "photo_unavailable":
+            if bot != "public" or cmd["method"] != "sendPhoto" or cmd["args"].get("card_photo") not in ("full", "preview"):
+                raise HTTPException(422, "This command has no queued photo fallback")
+            db.execute("""UPDATE outbox SET status='expired',failure_outcome='photo_unavailable',reported_lease=lease
+                          WHERE id=%s""", (command,))
+            db.execute("SELECT pg_notify('viapol_delivery','')")
+            return {"recorded": True}
         if (cmd['method'] == reply_stream.METHOD
                 or catalog_progress.is_command(cmd) and cmd["method"] != "deleteMessage"):
             db.execute("UPDATE outbox SET status='expired',failure_outcome=%s,reported_lease=lease WHERE id=%s",
@@ -347,7 +369,10 @@ def send_failed(bot:Bot,command:int,body:SendFailure):
             if cmd['method'] in ('editMessageText', 'pinChatMessage'):
                 db.execute("UPDATE outbox SET status='superseded',reported_lease=lease WHERE id=%s", (command,))
                 return {'recorded':True}
-        defer_delivery(db, cmd, store.config(db)['telegram_delivery'], body.outcome)
+        uncertain_card = body.outcome == "unknown" and "published_card" in cmd["args"]
+        defer_delivery(db, cmd, store.config(db)['telegram_delivery'], body.outcome, keep_receipt=uncertain_card)
+        if uncertain_card:
+            db.execute("SELECT pg_notify('viapol_delivery','')")
         return {'recorded':True}
 
 
@@ -362,6 +387,11 @@ def ack(bot:Bot,command:int,body:Ack):
         cmd=db.execute('SELECT * FROM outbox WHERE id=%s AND bot=%s AND lease=%s FOR UPDATE',(command,bot,body.lease)).fetchone()
         if not cmd:raise HTTPException(409)
         if cmd['status']=='sent':return {'sent':True}
+        card = bot == "public" and "published_card" in cmd["args"]
+        if card and (cmd["status"] != "ready" or not (cmd["send_started"] or cmd["failure_outcome"] == "unknown")):
+            raise HTTPException(409)
+        if card and body.message_id is None:
+            raise HTTPException(422, "A card receipt requires a Telegram message ID")
         if body.message_id is not None:
             from .failure_cycles import receipt
             receipt(db,command,body.message_id)
@@ -370,8 +400,13 @@ def ack(bot:Bot,command:int,body:Ack):
                 acknowledge_incident(db, command, body.message_id)
                 from .staff_navigation import acknowledge_card
                 acknowledge_card(db,cmd,body.message_id)
-        if bot == "public" and body.message_id is not None and "published_card" in cmd["args"]:
+        if card:
             db.execute("UPDATE outbox SET telegram_message_id=%s WHERE id=%s", (body.message_id, command))
+            if cmd["args"].get("card_photo") == "full":
+                db.execute("""
+                    UPDATE outbox SET status='superseded' WHERE bot='public' AND target=%s AND public_message=%s
+                        AND method='sendMessage' AND status='ready'
+                """, (cmd["target"], cmd["public_message"]))
         if cmd['transfer']:
             first=db.execute('INSERT INTO deliveries(transfer,case_id) VALUES(%s,%s) ON CONFLICT DO NOTHING RETURNING transfer',(cmd['transfer'],cmd['case_id'])).fetchone()
             if first:

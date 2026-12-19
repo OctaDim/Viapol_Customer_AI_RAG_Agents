@@ -144,6 +144,8 @@ def resolve_telegram(client, command, *, message_id=None, outcome=None):
     if outcome:
         response = client.post(path + "/fail", json=body | {"outcome": outcome})
     else:
+        if message_id is None and command["method"] in {"sendMessage", "sendPhoto"}:
+            message_id = 1000 + command["id"]
         response = client.post(path + "/ack", json=body | {"message_id": message_id})
     assert response.status_code == 200, response.text
 

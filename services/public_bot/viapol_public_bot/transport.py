@@ -20,6 +20,10 @@ METHODS = {
     "sendMessageDraft": SendMessageDraft,
     "sendPhoto": SendPhoto,
 }
+PHOTO_LOAD_ERRORS = (
+    "failed to get http url content", "wrong type of the web page content", "wrong type of web page content",
+    "wrong file identifier/http url specified", "webpage_curl_failed", "image_process_failed", "photo_invalid_dimensions",
+)
 log = logging.getLogger(__name__)
 
 
@@ -136,16 +140,23 @@ async def deliver_one(cmd, bot, api, *, retry_seconds, request_timeout):
     if not permission.get("send"):
         return
     try:
-        method = METHODS[cmd["method"]](**cmd["args"])
+        name = cmd["method"]
+        method = METHODS[name](**cmd["args"])
         try:
             result = await bot(method, request_timeout=request_timeout)
         except TelegramBadRequest as error:
             detail = error.message.casefold()
-            if cmd["method"] == "deleteMessage" and "message to delete not found" in detail:
+            if name == "deleteMessage" and "message to delete not found" in detail:
                 result = True
-            elif cmd["method"] == "editMessageText" and "message is not modified" in detail:
+            elif name == "editMessageText" and "message is not modified" in detail:
                 result = True
-            elif cmd["method"] == "sendPhoto":
+            elif name == "sendPhoto" and cmd.get("card_photo") in ("full", "preview"):
+                if not any(reason in detail for reason in PHOTO_LOAD_ERRORS):
+                    raise
+                receipt["outcome"] = "photo_unavailable"
+                result = None
+            elif name == "sendPhoto":
+                # Commands already queued before the upgrade have no separate text fallback.
                 args = cmd["args"]
                 fallback = SendMessage(chat_id=args["chat_id"], text=args["caption"],
                                        reply_markup=args.get("reply_markup"))
@@ -155,7 +166,7 @@ async def deliver_one(cmd, bot, api, *, retry_seconds, request_timeout):
         message_id = getattr(result, "message_id", None)
         if isinstance(message_id, int):
             receipt["message_id"] = message_id
-    except (TelegramNetworkError, TelegramServerError, TimeoutError):
+    except (ClientDecodeError, TelegramNetworkError, TelegramServerError, TimeoutError):
         receipt["outcome"] = "unknown"
     except (TelegramAPIError, ValueError, KeyError):
         receipt["outcome"] = "retry"

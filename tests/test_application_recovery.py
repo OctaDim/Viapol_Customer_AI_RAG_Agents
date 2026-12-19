@@ -9,7 +9,8 @@ from psycopg import sql
 from psycopg.conninfo import make_conninfo
 from psycopg.types.json import Jsonb
 
-from services.api.viapol import cli, domain_mcp, ingress, store
+from services.api.viapol import cli, domain_mcp, ingress, routing, store
+from services.api.viapol.app import claim_command
 from tests.test_mcp_domain import serve
 from tests.test_telegram_isolation import client as client  # noqa: PLC0414
 
@@ -49,6 +50,12 @@ def test_old_snapshot_stays_offline_until_reconciliation(monkeypatch):
                     INSERT INTO outbox(bot,target,method,args,case_id,send_started)
                     VALUES ('public',700,'sendMessage','{}',%s,true) RETURNING id
                 """, (case,)).fetchone()["id"]
+                tourist = store.channel_case(db, "telegram", "800", "ru")
+                note = store.message(db, tourist["id"], "ai", "Карточка экскурсии")
+                card_command = routing.queue(db, "public", 800, "sendMessage", {
+                    "text": "Карточка экскурсии", "published_card": {"key": "fixture-excursion"},
+                }, tourist["id"], selection_version=tourist["selection_version"], public_message=note)
+                db.execute("UPDATE outbox SET send_started=true WHERE id=%s", (card_command,))
                 db.execute("""
                     INSERT INTO inbox(bot,seq,event,case_id,attempts,next_attempt)
                     VALUES('public','14','{}',%s,%s,now()+interval '1 day')
@@ -75,14 +82,19 @@ def test_old_snapshot_stays_offline_until_reconciliation(monkeypatch):
                 assert db.execute("SELECT 1 FROM cases WHERE id=%s", (expired,)).fetchone() is None
                 assert db.execute("SELECT 1 FROM cases WHERE id=%s", (case,)).fetchone()
                 assert db.execute("SELECT status FROM outbox WHERE id=%s", (delivery,)).fetchone()["status"] == "restore_review"
+                assert db.execute("SELECT status,failure_outcome FROM outbox WHERE id=%s", (card_command,)).fetchone() == {
+                    "status": "restore_review", "failure_outcome": "unknown",
+                }
             with pytest.raises(SystemExit, match="остались задания"):
                 cli.main(["recovery", "resume"])
             cli.main(["recovery", "delivery", str(delivery), "discard"])
+            cli.main(["recovery", "delivery", str(card_command), "retry"])
             cli.main(["recovery", "update", "public", "14", "retry"])
             cli.main(["recovery", "resume"])
             store.setup()
             with store.connect() as db:
                 assert db.execute("SELECT status FROM outbox WHERE id=%s", (delivery,)).fetchone()["status"] == "revoked"
+            assert claim_command("public")["id"] == card_command
             claimed = ingress.claim("public")
             assert claimed is not None and claimed["seq"] == "14"
         finally:

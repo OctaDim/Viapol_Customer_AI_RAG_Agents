@@ -568,7 +568,8 @@ def test_admin_import_browser_round_trip(panel, width):
         hint = caption.locator("..").locator("small")
         expect(hint).to_be_visible()
         expect(hint).to_have_text(
-            "При превышении лимита бот отправляет карточку текстом. · символы · transport.photo_caption_characters"
+            "При превышении лимита бот отправляет фото с краткой подписью, затем полный текст."
+            " · символы · transport.photo_caption_characters"
         )
         assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
 

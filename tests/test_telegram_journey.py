@@ -60,8 +60,12 @@ class TelegramJourney(unittest.TestCase):
                 sent=[]
                 while cmd:=post(bot+'/next'):
                     ack={'lease':cmd['lease']}
+                    path=bot+'/'+str(cmd['id'])
+                    self.assertEqual(post(path+'/begin',ack),{'send':True})
                     if cmd['method']=='createForumTopic':ack['thread']=cmd['id']
-                    post(bot+'/'+str(cmd['id'])+'/ack',ack);sent.append(cmd)
+                    if bot=='public' and cmd['method'] in {'sendMessage','sendPhoto'}:
+                        ack['message_id']=1000+cmd['id']
+                    post(path+'/ack',ack);sent.append(cmd)
                 return sent
             from services.api.viapol import jobs
             from datetime import datetime

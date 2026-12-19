@@ -97,8 +97,10 @@ def decide(db, args):
     if args.recovery_action == "delivery":
         target = str(args.command_id)
         updated = db.execute("""
-            UPDATE outbox SET status=%s WHERE id=%s AND status='restore_review' RETURNING id
-        """, ("ready" if retry else "revoked", args.command_id)).fetchone()
+            UPDATE outbox SET status=%s,
+                failure_outcome=CASE WHEN %s AND args ? 'published_card' THEN NULL ELSE failure_outcome END
+            WHERE id=%s AND status='restore_review' RETURNING id
+        """, ("ready" if retry else "revoked", retry, args.command_id)).fetchone()
     else:
         target = args.bot + ":" + args.event
         updated = db.execute("""

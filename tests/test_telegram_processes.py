@@ -42,6 +42,7 @@ class Providers:
         self.schedule_photo = None
         self.schedule_photos: dict[int, str] = {}
         self.rejected_photo = None
+        self.delivery_faults: dict[tuple[str, str], str] = {}
         self.schedule_reads = 0
         self.model_calls = []
         self.release_model_chunk = Event()
@@ -243,7 +244,17 @@ def test_providers(state):
             else:
                 token, method = self.path.strip("/").split("/")
                 role = next(name for name, value in TOKENS.items() if "bot" + value == token)
+                with state.changed:
+                    fault = state.delivery_faults.pop((method, fields.get("text", fields.get("caption", ""))), None)
+                if fault == "retry":
+                    error = {"ok": False, "error_code": 429, "description": "Too Many Requests: retry after 1",
+                             "parameters": {"retry_after": 1}}
+                    self.reply(json.dumps(error).encode(), "application/json", status=429)
+                    return
                 result = state.telegram(role, method, fields)
+                if fault == "lost_response":
+                    self.close_connection = True
+                    return
                 if method == "sendPhoto" and fields.get("photo") == state.rejected_photo:
                     error = {"ok": False, "error_code": 400, "description": "Bad Request: failed to get HTTP URL content"}
                     self.reply(json.dumps(error).encode(), "application/json", status=400)

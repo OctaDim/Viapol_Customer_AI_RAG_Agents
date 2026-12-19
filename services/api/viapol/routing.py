@@ -95,7 +95,7 @@ def queue(db, bot, chat, method, args, case=None, topic=False, transfer=None, se
     return result['id']
 
 
-def public(db,c,author,body,buttons=None,selection_version=None,actor=None,*,primary_answer=False,published_card=None):
+def public(db,c,author,body,buttons=None,selection_version=None,actor=None,*,primary_answer=False):
     actor = actor if actor is not None else c.get("owner") if author == "staff" else None
     ident = message(db,c['id'],author,body,actor=actor,primary_answer=primary_answer)
     origin = db.execute("SELECT origin_channel FROM cases WHERE id=%s", (c["id"],)).fetchone()
@@ -107,8 +107,6 @@ def public(db,c,author,body,buttons=None,selection_version=None,actor=None,*,pri
         if not telegram_public_message_allowed(db, ident, channel["identity"]):
             continue
         args={'text':body}
-        if published_card is not None:
-            args['published_card'] = published_card
         if buttons:args['reply_markup']={'inline_keyboard':buttons}
         queue(db,'public',int(channel['identity']),'sendMessage',args,c['id'],
               selection_version=selection_version,public_message=ident)
@@ -181,6 +179,41 @@ def card_text(card,lang):
                      explanation(group.get("cost_estimate"), lang))
     if card.get('cached'):lines.append(('Last checked: ' if en else 'Сохранённые данные от ')+card['checked'])
     return '\n'.join(lines)
+
+
+def publish_departure_card(db, case, card, body, buttons, limits, selection_version):
+    ident = message(db, case["id"], "ai", body)
+    markup = {"reply_markup": {"inline_keyboard": buttons}}
+    context = {"published_card": card}
+    # Keep configured limits within the Bot API limits for plain text.
+    caption_limit = min(limits["photo_caption_characters"], 1024)
+    text_limit = max(1, min(limits["message_characters"], 4096))
+    photo = card.get("photo")
+    fits_caption = len(body) <= caption_limit
+    parts = []
+    remaining = body
+    while len(remaining) > text_limit:
+        # Keep the original whitespace and prefer a word boundary near the limit.
+        end = max(remaining.rfind(" ", text_limit // 2, text_limit),
+                  remaining.rfind("\n", text_limit // 2, text_limit)) + 1 or text_limit
+        parts.append(remaining[:end])
+        remaining = remaining[end:]
+    parts.append(remaining)
+    for channel in db.execute("SELECT identity FROM channels WHERE kind='telegram' AND case_id=%s", (case["id"],)):
+        chat = int(channel["identity"])
+        if not telegram_public_message_allowed(db, ident, chat):
+            continue
+        if photo:
+            caption = body if fits_caption else body[:max(0, caption_limit - 1)].rstrip() + ("…" if caption_limit else "")
+            args = context | {"photo": photo, "caption": caption, "card_photo": "full" if fits_caption else "preview"}
+            queue(db, "public", chat, "sendPhoto", args | (markup if fits_caption else {}), case["id"],
+                  selection_version=selection_version, public_message=ident)
+        # For a complete caption these rows also provide the text-only fallback.
+        # Acknowledging the photo cancels them before another worker can claim them.
+        for index, text in enumerate(parts):
+            args = context | {"text": text}
+            queue(db, "public", chat, "sendMessage", args | (markup if index == len(parts) - 1 else {}), case["id"],
+                  selection_version=selection_version, public_message=ident)
 
 
 def handoff_request_text(c, p, request):
@@ -467,14 +500,7 @@ def publish_turn(db,c,text,cfg,turn,*,message_id=None):
         card_buttons = [[{'text':label,'callback_data':'pick:'+card['key']}]]
         if cfg["catalog"]["show_website_link"] and card.get("url"):
             card_buttons.append([{"text": "Viapol website" if en else "На сайт Виаполь", "url": card["url"]}])
-        if card.get("photo") and len(body) <= cfg["transport"]["photo_caption_characters"]:
-            ident = message(db,c['id'],'ai',body)
-            for channel in db.execute("SELECT identity FROM channels WHERE kind='telegram' AND case_id=%s",(c['id'],)):
-                queue(db,'public',int(channel['identity']),'sendPhoto',
-                      {'photo':card['photo'],'caption':body,'reply_markup':{'inline_keyboard':card_buttons},'published_card':card},
-                      c['id'],selection_version=selection_version,public_message=ident)
-        else:
-            public(db,c,'ai',body,card_buttons,selection_version=selection_version,published_card=card)
+        publish_departure_card(db, c, card, body, card_buttons, cfg["transport"], selection_version)
     if applied:
         company_facts.remember(db, reply_id, applied)
     transfer = None
