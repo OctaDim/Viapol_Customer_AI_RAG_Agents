@@ -7,7 +7,7 @@ import subprocess
 import sys
 import time
 from contextlib import ExitStack
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 from uuid import uuid4
@@ -25,11 +25,11 @@ ROOT = Path(__file__).resolve().parents[1]
 API_ORIGIN = "http://viapol-api.test"
 
 
-def wait_ready(url):
+def wait_ready(url, status=200):
     deadline = time.monotonic() + 45
     while time.monotonic() < deadline:
         try:
-            if httpx.get(url, timeout=1, trust_env=False).is_success:
+            if httpx.get(url, timeout=1, trust_env=False).status_code == status:
                 return
         except httpx.TransportError:
             pass
@@ -212,6 +212,57 @@ def test_pwa_english_comparison_and_lost_receipt(browser, web_servers):
         assert page.locator("#history article.tourist").count() == 1
 
 
+@pytest.mark.parametrize("width", [390, 768, 1440])
+@pytest.mark.parametrize("channel", ["pwa", "widget"])
+def test_keyboard_comparison_fits_at_each_width(browser, web_servers, width, channel):
+    from playwright.sync_api import expect
+
+    fixture = ApiFixture()
+    with browser.new_context(viewport={"width": width, "height": 800}, service_workers="block") as context:
+        fixture.install(context)
+        errors = []
+        context.on("page", lambda page: page.on("pageerror", lambda error: errors.append(str(error))))
+        page, view = open_website(context, web_servers, channel)
+        intro = view.get_by_role("heading", name="Куда поедем?")
+        expect(intro).to_be_visible()
+        composer = view.get_by_role("textbox", name="Ваше сообщение")
+        composer.focus()
+        expect(composer).to_be_focused()
+        assert composer.evaluate("node => getComputedStyle(node).outlineWidth") == "3px"
+        page.keyboard.insert_text("Хочу в Несвиж")
+        page.keyboard.press("Tab")
+        expect(view.get_by_role("button", name="Отправить", exact=True)).to_be_focused()
+        page.keyboard.press("Enter")
+        expect(view.locator("#options article")).to_have_count(2)
+
+        context.set_offline(True)
+        composer.fill("Нас четверо, на 2 апреля")
+        composer.press("Tab")
+        page.keyboard.press("Enter")
+        expect(view.locator("#pending")).to_contain_text("Ожидает отправки")
+        context.set_offline(False)
+        expect(view.get_by_role("log")).to_contain_text("Нас четверо, на 2 апреля")
+
+        toggle = view.get_by_role("button", name="Сравнить")
+        toggle.focus()
+        page.keyboard.press("Enter")
+        expect(toggle).to_be_focused()
+        expect(toggle).to_have_attribute("aria-pressed", "true")
+        expect(view.get_by_role("table").get_by_text("125 BYN")).to_be_visible()
+        assert page.evaluate("document.documentElement.scrollWidth === innerWidth")
+        assert view.locator("#comparison").evaluate("""node => {
+          const bounds = node.getBoundingClientRect();
+          return bounds.left >= 0 && bounds.right <= innerWidth &&
+            (node.scrollWidth <= node.clientWidth || getComputedStyle(node).overflowX === 'auto');
+        }""")
+        pick = view.get_by_role("button", name="Хочу поехать").first
+        pick.focus()
+        page.keyboard.press("Enter")
+        expect(view.get_by_role("log")).to_contain_text("Запрос передан.")
+        assert [call["text"] for call in fixture.calls] == ["Хочу в Несвиж", "Нас четверо, на 2 апреля", "pick:a"]
+        assert not errors
+
+
 @pytest.mark.parametrize("channel", ["pwa", "widget"])
 def test_unsent_text_lives_only_in_open_chat_and_sent_text_recovers(browser, web_servers, channel):
     from playwright.sync_api import expect
@@ -348,7 +399,7 @@ def dialogue_services(tmp_path):
         servers = start_web_servers(stack, api_url)
         local = api_folder / "config/local"
         local.mkdir(exist_ok=True)
-        office_date = datetime.now(ZoneInfo("Europe/Minsk")).date().isoformat()
+        office_date = datetime.now(ZoneInfo("Europe/Minsk")).date()
         widget_url, pwa_url = servers["widget"], servers["pwa"]
         (local / "web-test.toml").write_text(f'''
 [channels]
@@ -360,8 +411,6 @@ origins = ["{widget_url}", "{pwa_url}"]
 telegram_ids = [700]
 [team]
 administrator_telegram_ids = [800]
-[work_calendar.exceptions."{office_date}"]
-hours = ["00:00-23:59"]
 [source]
 excursions = "{provider_url}/schedule"
 tours = "{provider_url}/schedule"
@@ -383,17 +432,49 @@ url = "{provider_url}/v1"
 name = "primary"
 [models.controller]
 name = "controller"
-''')
+''' + "".join(f'\n[work_calendar.exceptions."{office_date + timedelta(days=offset)}"]\n'
+              'hours = ["00:00-23:59"]\n' for offset in (-1, 0, 1)))
         clean = {k: v for k, v in os.environ.items() if not k.startswith(
             ("VIAPOL_", "OPENAI_", "LANGSMITH_", "LANGCHAIN_", "PYTHONPATH"))}
         api_python = ROOT / "services/api/.venv/bin/python"
         python = str(api_python) if api_python.is_file() else sys.executable
+        domain_port, source_port = free_port(), free_port()
+        domain = f"http://127.0.0.1:{domain_port}/mcp"
+        source = f"http://127.0.0.1:{source_port}/mcp"
         env = dict(clean, VIAPOL_DATABASE_URL=dsn, PGOPTIONS=f"-c search_path={schema}",
                    VIAPOL_AIRFLOW_SERVICE_TOKEN="airflow-fixture", VIAPOL_STAFF_SERVICE_TOKEN="staff-fixture",
-                   VIAPOL_PUBLIC_SERVICE_TOKEN="public-fixture", VIAPOL_LLM_PRIMARY_KEY="test-provider")
+                   VIAPOL_PUBLIC_SERVICE_TOKEN="public-fixture", VIAPOL_LLM_PRIMARY_KEY="test-provider",
+                   VIAPOL_MCP_REQUIRED="1", VIAPOL_MCP_DOMAIN_PORT=str(domain_port),
+                   VIAPOL_MCP_DOMAIN_URL=domain, VIAPOL_MCP_SOURCE_URL=source,
+                   VIAPOL_MCP_DOMAIN_TOKEN="domain-fixture", VIAPOL_MCP_SOURCE_TOKEN="source-fixture")
         start_process(stack, [python, "-m", "uvicorn", "viapol.app:app", "--port", str(api_port), "--no-access-log"],
                       api_folder, env)
         wait_ready(api_url + "/health")
+        source_env = dict(clean, VIAPOL_MCP_SOURCE_TOKEN="source-fixture", VIAPOL_MCP_SOURCE_PORT=str(source_port),
+                          VIAPOL_MCP_CATALOG_LOOPBACK_ORIGIN=provider_url)
+        # Keep canonical program addresses in cards while serving their HTML from the test provider.
+        source_command = '''
+import os
+from urllib.parse import urlsplit
+
+import server
+import uvicorn
+
+read = server.read_program_page
+
+def fixture_program(url, timeout):
+    path = urlsplit(url).path
+    result = read(os.environ["VIAPOL_MCP_CATALOG_LOOPBACK_ORIGIN"] + path, timeout)
+    return result.model_copy(update={"source": url})
+
+server.read_program_page = fixture_program
+app, settings = server.build_app()
+uvicorn.run(app, host=settings.host, port=settings.port)
+'''
+        start_process(stack, [sys.executable, "-c", source_command], ROOT / "services/mcp_sources", source_env)
+        start_process(stack, [python, "-m", "viapol.domain_mcp"], api_folder, env)
+        wait_ready(source, status=401)
+        wait_ready(domain, status=401)
         for role, interpreter in bot_pythons.items():
             bot_env = dict(clean, VIAPOL_API_URL=api_url)
             bot_env[f"VIAPOL_{role.upper()}_SERVICE_TOKEN"] = f"{role}-fixture"
@@ -424,41 +505,109 @@ def open_website(context, servers, role, lang="ru"):
     return page, view
 
 
-def test_replies_return_to_three_independent_original_channels(browser, dialogue_services):
+def test_widget_budget_comparison_and_staff_recipient(browser, dialogue_services):
     from playwright.sync_api import expect
 
     provider, api_url, servers = dialogue_services
     check_in_employee(provider, api_url)
+    with browser.new_context(viewport={"width": 390, "height": 780}, service_workers="block") as context:
+        _, chat = open_website(context, servers, "widget")
+        send_text(chat, "Ваше сообщение", "Отправить", f"Несвиж, нас 4 {provider.day}")
+        replies = chat.get_by_role("log").get_by_text("Вот подходящие выезды.", exact=False)
+        expect(replies).to_have_count(1, timeout=20_000)
+        send_text(chat, "Ваше сообщение", "Отправить", "До 1000 BYN за всех")
+        expect(replies).to_have_count(2, timeout=20_000)
+        chat.get_by_role("button", name="Сравнить").click()
+        expect(chat.get_by_role("table").get_by_role("columnheader")).to_have_count(4)
+        expect(chat.get_by_role("table").get_by_text("180 BYN", exact=False).first).to_be_visible()
+        chat.get_by_role("button", name="Хочу поехать").first.click()
+        summary, = provider.wait_for("staff", 700, lambda item: "Участники: 4" in item["text"]
+                                     and "Бюджет туриста: 1000 BYN" in item["text"])
+        provider.push("staff", 700, "Посадка у вокзала", topic=summary["message_thread_id"])
+        expect(chat.get_by_role("log").get_by_text("Посадка у вокзала", exact=False)).to_have_count(1, timeout=15_000)
+
+
+@pytest.mark.parametrize("widget_lang,telegram_id", [("ru", 101), ("en", 102)])
+def test_replies_return_to_three_independent_original_channels(browser, dialogue_services, widget_lang, telegram_id):
+    from playwright.sync_api import expect
+
+    provider, api_url, servers = dialogue_services
+    check_in_employee(provider, api_url)
+    pwa_lang = "en" if widget_lang == "ru" else "ru"
+    expected_translation = {"ru": "Translated request for the employee.",
+                            "en": "Перевод запроса для сотрудника."}
+
+    def staff_summary(lang, size):
+        label = f"Участники: {size}" if lang == "ru" else f"Group: {size}"
+        return provider.wait_for("staff", 700, lambda msg: msg["text"].startswith(("Просьба:", "Request:"))
+                                 and label in msg["text"])[0]
+
     with browser.new_context(service_workers="block") as context:
         context.route(re.compile(r"^https?://(?!127\.0\.0\.1(?=[:/]))"), lambda route: route.abort())
-        _, widget = open_website(context, servers, "widget")
-        _, pwa = open_website(context, servers, "pwa", "en")
-        send_text(widget, "Ваше сообщение", "Отправить", f"Несвиж, нас 4 {provider.day}")
-        widget.get_by_role("button", name="Хочу поехать").first.click()
-        ru = provider.wait_for("staff", 700, lambda m: m["text"].startswith("Просьба:") and "Участники: 4" in m["text"])[0]
-        send_text(pwa, "Your message", "Send", f"Mir, 2 adults {provider.day}")
-        pwa.get_by_role("button", name="I want to go").first.click()
-        en = provider.wait_for("staff", 700, lambda m: m["text"].startswith("Request:"))[0]
-        provider.push("public", 101, f"Несвиж, нас 3 {provider.day}")
-        card = provider.wait_for("public", 101, lambda m: provider.day in m["text"] and "reply_markup" in m)[0]
-        provider.push("public", 101, callback=card["reply_markup"]["inline_keyboard"][0][0]["callback_data"])
-        tg = provider.wait_for("staff", 700, lambda m: m["text"].startswith("Просьба:") and "Участники: 3" in m["text"])[0]
-        assert len({record["message_thread_id"] for record in (ru, en, tg)}) == 3
+        channels = [("widget", widget_lang, 4), ("pwa", pwa_lang, 2)]
+        chats, summaries, replies = [], [], []
+        for channel, lang, size in channels:
+            page, view = open_website(context, servers, channel, lang)
+            en = lang == "en"
+            textbox, send = ("Your message", "Send") if en else ("Ваше сообщение", "Отправить")
+            arrival = "Here are matching departures." if en else "Вот подходящие выезды."
+            initial = "Mir, 1 adults" if en else "Несвиж, нас 1"
+            correction = f"{size} adults" if en else f"нас {size}"
+            start_reads = provider.schedule_reads
+            send_text(view, textbox, send, f"{initial} {provider.day}")
+            # A cold worker loads the local privacy model and then reads through both MCP processes.
+            expect(view.get_by_role("log").get_by_text(arrival, exact=False)).to_have_count(1, timeout=20_000)
+            send_text(view, textbox, send, correction)
+            expect(view.get_by_role("log").get_by_text(arrival, exact=False)).to_have_count(2, timeout=20_000)
+            assert provider.schedule_reads > start_reads
+            pick = view.get_by_role("button", name="I want to go" if en else "Хочу поехать").first
+            before_pick = provider.schedule_reads
+            pick.click()
+            summaries.append(staff_summary(lang, size))
+            assert provider.schedule_reads > before_pick
+            chats.append((page, view))
+            replies.append(("Meet at the station" if en else "Сбор в гостинице") + f" {size}")
 
-        replies = ("Сбор в гостинице", "Meet at the station", "Сбор у касс")
-        for summary, reply in zip((ru, en, tg), replies, strict=True):
+        initial = "Mir, 1 adults" if widget_lang == "en" else "Несвиж, нас 1"
+        pick_label = "I want to go" if widget_lang == "en" else "Хочу поехать"
+        provider.push("public", telegram_id, f"{initial} {provider.day}")
+
+        def has_pick(message):
+            return any(button.get("text") == pick_label
+                       for row in message.get("reply_markup", {}).get("inline_keyboard", []) for button in row)
+
+        provider.wait_for("public", telegram_id, has_pick, count=3)
+        provider.push("public", telegram_id, "3 adults" if widget_lang == "en" else "нас 3")
+        card = provider.wait_for("public", telegram_id, has_pick, count=4)[3]
+        before_pick = provider.schedule_reads
+        provider.push("public", telegram_id, callback=card["reply_markup"]["inline_keyboard"][0][0]["callback_data"])
+        summaries.append(staff_summary(widget_lang, 3))
+        assert provider.schedule_reads > before_pick
+        assert len({record["message_thread_id"] for record in summaries}) == 3
+        replies.append("Meet by the ticket office" if widget_lang == "en" else "Сбор у касс")
+
+        for summary, lang in zip(summaries, (widget_lang, pwa_lang, widget_lang), strict=True):
+            topic = summary["message_thread_id"]
+            provider.push("staff", 700, "/translate-summary", topic=topic)
+            translation, = provider.wait_for("staff", 700, lambda msg, current=topic: msg.get("message_thread_id") == current
+                                             and msg["text"].startswith("Оригинал\n"))
+            assert summary["text"] in translation["text"] and expected_translation[lang] in translation["text"]
+
+        for summary, reply in zip(summaries, replies, strict=True):
             provider.push("staff", 700, reply, topic=summary["message_thread_id"])
+        (_, widget), (_, pwa) = chats
         expect(widget.locator("#history")).to_contain_text(replies[0])
         expect(pwa.locator("#history")).to_contain_text(replies[1])
-        provider.wait_for("public", 101, lambda m: replies[2] in m["text"])
+        provider.wait_for("public", telegram_id, lambda m: replies[2] in m["text"])
         for view, foreign in ((widget, replies[1:]), (pwa, (replies[0], replies[2]))):
             assert all(view.get_by_text(text, exact=False).count() == 0 for text in foreign)
-        assert not any(text in fields.get("text", "") for text in replies[:2]
+            assert all(view.get_by_text(text, exact=False).count() == 0 for text in expected_translation.values())
+        assert not any(text in fields.get("text", "") for text in (*replies[:2], *expected_translation.values())
                        for role, _, fields in provider.sent if role == "public")
 
         context.set_offline(True)
         replay = ("Ответ после обрыва один", "Ответ после обрыва два")
-        for summary in (ru, en):
+        for summary in summaries[:2]:
             for suffix in replay:
                 provider.push("staff", 700, suffix, topic=summary["message_thread_id"])
         context.set_offline(False)
@@ -468,6 +617,10 @@ def test_replies_return_to_three_independent_original_channels(browser, dialogue
             assert sum(replay[0] in entry for entry in entries) == 1
             assert sum(replay[1] in entry for entry in entries) == 1
             assert entries[-2].endswith(replay[0]) and entries[-1].endswith(replay[1])
+        for (page, _), (channel, lang, _), reply in zip(chats, channels, replies[:2], strict=True):
+            page.close()
+            _, reopened = open_website(context, servers, channel, lang)
+            expect(reopened.get_by_role("log")).to_contain_text(reply)
         assert not any("/shown" in str(args.get("reply_markup", "")) for _, _, args in provider.sent)
 
 

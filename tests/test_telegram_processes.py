@@ -40,6 +40,7 @@ class Providers:
         self.schedule_released = Event()
         self.schedule_released.set()
         self.schedule_photo = None
+        self.schedule_reads = 0
         self.model_calls = []
         self.release_model_chunk = Event()
         self.release_model_chunk.set()
@@ -127,6 +128,8 @@ class Providers:
             return matches()
 
     def schedule(self):
+        with self.changed:
+            self.schedule_reads += 1
         assert self.schedule_released.wait(40), "Test did not release the schedule"
         rows = []
         for idx, route in enumerate(["Несвиж"] * 3 + ["Мир"] * 3):
@@ -175,7 +178,13 @@ def test_providers(state):
                 pass
 
         def do_GET(self):
-            self.reply(state.schedule(), "text/html; charset=utf-8")
+            if re.fullmatch(r"/t[0-5]", self.path):
+                page = ('<div class="psubtitle">Программа</div>'
+                        '<div class="ptourtextbr">Посещение замка</div>'
+                        '<div class="ptextcostinclude">Автобус</div>')
+                self.reply(page.encode(), "text/html; charset=utf-8")
+            else:
+                self.reply(state.schedule(), "text/html; charset=utf-8")
 
         def do_POST(self):
             body = self.rfile.read(int(self.headers.get("Content-Length", 0)))
@@ -196,6 +205,10 @@ def test_providers(state):
                     return
                 if fields["model"] == "controller":
                     result = "SAFE"
+                elif fields["messages"][0]["content"].startswith("Translate the supplied plain text into English"):
+                    result = "Translated request for the employee."
+                elif fields["messages"][0]["content"].startswith("Translate the supplied plain text into Russian"):
+                    result = "Перевод запроса для сотрудника."
                 else:
                     user_content = fields["messages"][-1]["content"]
                     try:
@@ -211,6 +224,9 @@ def test_providers(state):
                         group = re.search(r"(?:нас[ ,]+(\d+)|(\d+) (?:adults|человека))", request)
                         if group:
                             details["people"] = int(group[1] or group[2])
+                        budget = re.search(r"(?:до|budget)\s+(\d+)\s+BYN", request, re.IGNORECASE)
+                        if budget:
+                            details["budget"] = {"amount": budget[1], "currency": "BYN", "basis": "group"}
                         day = re.search(r"\d{4}-\d{2}-\d{2}", request)
                         selected = day[0] if day else state.day if "завтра" in request else None
                         if selected:
@@ -304,7 +320,7 @@ def verify_mixed_receivers(pg, schema, api_base, state, topics):
                     assert len(state.wait_for("public", 101, lambda message, text=reply: text in message["text"])) == 1
 
 
-def test_two_isolated_bots_keep_the_original_chats_after_restart(tmp_path):
+def test_two_isolated_bots_keep_the_original_chats_after_restart(tmp_path, monkeypatch):
     dsn = os.getenv("VIAPOL_TEST_DATABASE_URL")
     if not dsn:
         pytest.skip("Requires an isolated VIAPOL_TEST_DATABASE_URL")
@@ -469,11 +485,33 @@ name = "controller"
             chosen = "Хочу поехать" if chat == 101 else "I want to go"
             assert "pick:" not in history
             assert f"Турист · {chosen}" in history
-        for chat, answer in [(101,"Сколько лет ребёнку?"), (102,"Meeting point?")]:
-            state.push("staff", 700, answer, topic=topics[chat])
+        delayed, release = Event(), Event()
+        telegram = state.telegram
+
+        def delay_nesvizh_reply(role, method, args):
+            if role == "public" and method == "sendMessage" and "Сколько лет ребёнку?" in args.get("text", ""):
+                delayed.set()
+                assert release.wait(15)
+            return telegram(role, method, args)
+
+        with monkeypatch.context() as by_topic:
+            by_topic.setattr(state, "telegram", delay_nesvizh_reply)
+            try:
+                state.push("staff", 700, "Сколько лет ребёнку?", topic=topics[101])
+                assert delayed.wait(10)
+                state.push("public", 102, "We can leave from the centre.")
+                update, = state.wait_for("staff", 700, lambda msg: msg["text"] == "We can leave from the centre.")
+                assert update["message_thread_id"] == topics[102]
+                assert all("Сколько лет ребёнку?" not in item.get("text", "")
+                           for role, _, item in state.sent if role == "public")
+            finally:
+                release.set()
+        state.push("staff", 700, "Meeting point?", topic=topics[102])
         for chat, answer in [(102,"Meeting point?"), (101,"Сколько лет ребёнку?")]:
-            received = state.wait_for("public", chat, lambda msg: answer in msg["text"])
+            received = state.wait_for("public", chat, lambda msg, expected=answer: expected in msg["text"])
             assert len(received) == 1
+            assert all(answer not in item["text"] for role, method, item in state.sent
+                       if role == "public" and method == "sendMessage" and item["chat_id"] != chat)
         for chat, answer in [(101,"Семь лет"), (102,"At the station?")]:
             state.push("public", chat, answer)
             try:
