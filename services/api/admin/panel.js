@@ -123,7 +123,7 @@ const sectionNames = {
   transport: 'Доставка и соединения', web: 'Источники веб-интерфейсов', models: 'Модели',
   privacy: 'Обезличивание', staff: 'Сотрудники', team: 'Команда', source: 'Каталог Виаполя',
   airflow: 'Airflow', channels: 'Адреса каналов', scheduler: 'Плановые операции',
-  backup: 'Резервные копии', knowledge_base: 'База знаний', itinerary: 'Сочетания экскурсий',
+  backup: 'Резервные копии', knowledge_base: 'База знаний', itinerary: 'Подбор поездок',
   telegram_delivery: 'Повторы доставки Telegram', telegram_ingress: 'Обработка Telegram',
   conversation: 'Переписка', catalog: 'Обновление каталога', handoff: 'Передача сотруднику',
   timeouts: 'Время ожидания внешних сервисов',
@@ -137,6 +137,11 @@ const fieldNames = {
   retention_days: 'Хранение резервной копии',
   webhook_url: 'Публичный HTTPS-адрес webhook',
   min_gap_minutes: 'Минимальный интервал между экскурсиями',
+  recommended_options: 'Максимальное число вариантов в подборке',
+  photo_caption_characters: 'Максимальная длина подписи к фото в Telegram',
+};
+const fieldHelp = {
+  photo_caption_characters: 'При превышении лимита бот отправляет карточку текстом. · символы',
 };
 
 function* entries(tree, path = []) {
@@ -161,7 +166,7 @@ function settingInput(path, value) {
     key.endsWith('_hours') ? 'часы' : key.endsWith('_days') ? 'дни' : '';
   const name = path.length === 2 ? (fieldNames[key] || key) :
     path.slice(1, -1).join(' · ') + ' · ' + (fieldNames[key] || key);
-  const info = [unit, Array.isArray(value) ? 'список JSON' : '', path.join('.')].filter(Boolean).join(' · ');
+  const info = [fieldHelp[key], unit, Array.isArray(value) ? 'список JSON' : '', path.join('.')].filter(Boolean).join(' · ');
   const read = () => {
     if (boolean) return field.checked;
     if (Array.isArray(value)) {

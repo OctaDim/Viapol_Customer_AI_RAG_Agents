@@ -527,15 +527,17 @@ def test_airflow_panel_keeps_last_confirmed_status_after_failure(panel, monkeypa
     assert failed == [job | {"unavailable": True} for job in first]
 
 
-def test_admin_import_browser_round_trip(panel):
+@pytest.mark.parametrize("width", [390, 1440])
+def test_admin_import_browser_round_trip(panel, width):
     executable = os.environ.get("VIAPOL_TEST_CHROMIUM")
     if not executable:
         pytest.skip("Set VIAPOL_TEST_CHROMIUM to the local Chromium executable")
     from playwright.sync_api import expect, sync_playwright
 
+    current = tomllib.loads(panel.get("/admin/export", auth=CHIEF).raise_for_status().text)
     with sync_playwright() as playwright:
         browser = playwright.chromium.launch(executable_path=executable)
-        page = browser.new_page(viewport={"width": 390, "height": 740})
+        page = browser.new_page(viewport={"width": width, "height": 740})
         page_errors = []
         page.on("pageerror", lambda error: page_errors.append(str(error)))
 
@@ -551,6 +553,25 @@ def test_admin_import_browser_round_trip(panel):
         page.get_by_role("textbox", name="Логин").fill(CHIEF[0])
         page.get_by_label("Пароль", exact=True).fill(CHIEF[1])
         page.get_by_role("button", name="Войти").click()
+
+        selection = page.get_by_text("Подбор поездок", exact=True)
+        expect(selection).to_be_visible()
+        selection.click()
+        expect(page.get_by_text("Сочетания экскурсий", exact=True)).to_have_count(0)
+        recommended = page.get_by_role("spinbutton", name="Максимальное число вариантов в подборке")
+        expect(recommended).to_be_visible()
+        expect(recommended).to_have_value(str(current["itinerary"]["recommended_options"]))
+        page.get_by_text("Доставка и соединения", exact=True).click()
+        caption = page.get_by_role("spinbutton", name="Максимальная длина подписи к фото в Telegram")
+        expect(caption).to_be_visible()
+        expect(caption).to_have_value(str(current["transport"]["photo_caption_characters"]))
+        hint = caption.locator("..").locator("small")
+        expect(hint).to_be_visible()
+        expect(hint).to_have_text(
+            "При превышении лимита бот отправляет карточку текстом. · символы · transport.photo_caption_characters"
+        )
+        assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
+
         page.get_by_role("button", name="Импорт и экспорт").click()
         page.get_by_role("textbox", name="Текст файла для импорта").fill(
             "[handoff]\nquoted_wait_minutes = 52\n"
