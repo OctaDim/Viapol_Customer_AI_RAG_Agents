@@ -64,6 +64,8 @@ class Turn(TypedDict, total=False):
     lang: str
     profile: dict
     cfg: dict
+    tasks: list
+    available_tools: list
     intent: str
     reply: str
     cards: list
@@ -283,7 +285,8 @@ def interpret_telegram(t):
             answer = _call_model(t["cfg"], role, telegram_intent.INSTRUCTION, content)
             if answer and (result := telegram_intent.apply(
                     answer, profile, dates[-1], ROUTES, independent_profile=t.get("published_profile"),
-                    contact=callback_contact)):
+                    contact=callback_contact, definitions=request.get("available_tools", []))):
+                result["available_tools"] = request.get("available_tools", [])
                 if result["intent"] == "compare" and (
                     not profile.get("options") or any(
                         result["profile"].get(key) != profile.get(key) for key in ("start", "end", "date_options")

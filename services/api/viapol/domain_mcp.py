@@ -287,9 +287,11 @@ async def call_tool(name: str, arguments: dict, allowed: Collection[str], timeou
         raise ValueError("MCP operation is not allowed for this request")
     input_model, output_model = TOOLS[name]
     command = input_model.model_validate(arguments)
+    await asyncio.to_thread(case_context.check_active)
     async with session(peer("DOMAIN", 8110), timeout) as client:
         if name not in {tool.name for tool in await discover(client)}:
             raise ValueError("MCP tool is unavailable")
+        await asyncio.to_thread(case_context.check_active)
         response = await client.call_tool(name, command.model_dump(exclude_none=True), progress_callback=progress)
     try:
         return decode(response, output_model).structured_content

@@ -5,6 +5,7 @@ import os
 import re
 import uuid
 from concurrent.futures import Future, TimeoutError
+from contextvars import copy_context
 from datetime import UTC, datetime
 from threading import Event, Lock, Thread, Timer
 from time import monotonic
@@ -520,7 +521,7 @@ def begin(cfg, case, text):
             with _search_lock:
                 _active_searches -= 1
 
-    Thread(target=run_search, name="viapol-knowledge-request", daemon=True).start()
+    Thread(target=copy_context().run, args=(run_search,), name="viapol-knowledge-request", daemon=True).start()
     return query, future, dispatched
 
 

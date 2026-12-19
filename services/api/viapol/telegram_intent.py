@@ -2,8 +2,9 @@
 from datetime import date, timedelta
 from typing import Annotated, Literal
 
-from pydantic import BaseModel, Field, PositiveInt, StringConstraints, ValidationError
+from pydantic import BaseModel, Field, PositiveInt, StringConstraints
 
+from . import tool_plan
 from .pricing import CURRENCY, Budget
 
 TravelPreference = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=180,
@@ -16,6 +17,7 @@ class DateOption(BaseModel):
 
 
 class Interpretation(BaseModel):
+    tasks: list[tool_plan.Proposal] = Field(default_factory=list)
     intent: Literal["plan", "staff", "compare", "program", "program_availability", "company", "move", "clarify"]
     route: str | None = None
     people: PositiveInt | None = None
@@ -74,15 +76,20 @@ basis (person, group, or null). Use budget_basis alone to clarify an existing bu
 Omit unknown details. Do not include sensitive placeholders in trip preferences.
 Set callback_contact to true when the tourist supplies their own redacted phone
 (<телефон>) as a contact. Never include a phone number in the response.
+When available_tools is present, propose useful tasks in a tasks array. Each item is
+{"id":"lookup","depends_on":[],"tool":"read_catalog","arguments":{}}. Use only advertised
+tools and their exact argument schemas. Dependencies are other task ids, never cycles.
+Leave unknown arguments to the API by omitting that task. Do not invent identifiers.
 Give the reply intent and any clarification topic. The API will render the answer
 and check dates, prices and availability against the published timetable.
 """.strip()
 
 
-def apply(reply, profile, today, routes, *, independent_profile=None, contact=None):
+def apply(reply, profile, today, routes, *, independent_profile=None, contact=None, definitions=()):
     try:
         data = Interpretation.model_validate_json(reply, strict=True)
-    except ValidationError:
+        tool_plan.validate(data.tasks, definitions)
+    except ValueError:
         return None
     p = dict(independent_profile if data.same_search is False and independent_profile is not None else profile)
     if data.callback_contact and contact:
@@ -155,4 +162,4 @@ def apply(reply, profile, today, routes, *, independent_profile=None, contact=No
     intent = "staff" if data.intent == "move" else data.intent
     if data.intent == "move":
         p = dict(profile)
-    return {"profile": p, "intent": intent, "clarification": data.clarification, "same_search": data.same_search}
+    return {"profile": p, "intent": intent, "tasks": data.tasks, "clarification": data.clarification, "same_search": data.same_search}

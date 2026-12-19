@@ -2,6 +2,8 @@
 
 import asyncio
 import json
+from contextlib import contextmanager
+from contextvars import ContextVar
 from typing import Literal
 from uuid import UUID
 
@@ -391,3 +393,33 @@ def invoke(cfg, command):
     return asyncio.run(
         domain_mcp.call_tool(name, command.model_dump(), {name}, cfg["transport"]["request_timeout_seconds"])
     )
+
+
+# The guard follows graph nodes and their workers without putting authorization
+# credentials into model input or serialized LangGraph state.
+_active: ContextVar[tuple[dict, dict] | None] = ContextVar("active_turn", default=None)
+
+
+@contextmanager
+def authorized_reads(case, item):
+    token = _active.set((case, item))
+    try:
+        yield
+    finally:
+        _active.reset(token)
+
+
+def check_active():
+    from . import ingress
+
+    active = _active.get()
+    if active is None:
+        return
+    original, item = active
+    with store.connect() as db:
+        store.require_operational(db)
+        case = current_case(db, store.config(db), original["id"])
+        saved = ingress.held(db, item)
+        if (not saved or saved["case_id"] != original["id"] or not handoff_mcp.authorize(db, case, saved)
+                or version(case) != version(original)):
+            raise ValueError("Conversation authorization or version is obsolete")

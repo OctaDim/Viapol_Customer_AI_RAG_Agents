@@ -1,6 +1,7 @@
 """Resolve follow-up questions against the published card or confirmed program."""
 import re
 from concurrent.futures import ThreadPoolExecutor
+from contextvars import copy_context
 from datetime import date
 from urllib.parse import urlsplit
 
@@ -55,7 +56,8 @@ def published_details(db, turn, options, *, scheduled_cards=False):
 
     if source_mcp.enabled() and urls:
         with ThreadPoolExecutor(max_workers=min(len(urls), turn["cfg"]["programs"]["parallel_requests"])) as pool:
-            return dict(zip(urls, pool.map(read, urls), strict=True))
+            tasks = {url: pool.submit(copy_context().run, read, url) for url in urls}
+            return {url: task.result() for url, task in tasks.items()}
     return {url: read(url) for url in urls}
 
 

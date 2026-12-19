@@ -4,12 +4,13 @@ import asyncio
 import json
 import re
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+from contextvars import copy_context
 from typing import Literal, TypedDict
 
 from langgraph.graph import END, START, StateGraph
 from pydantic import BaseModel, ConfigDict, ValidationError
 
-from . import catalog, domain_mcp, programs, questions
+from . import catalog, domain_mcp, programs, questions, tool_plan
 
 TICKET = re.compile(r"входн\w*\s+билет\w*|admission(?:\s+ticket)?|entrance\s+ticket", re.IGNORECASE)
 INCLUDED = re.compile(r"включ[её]н\w*|вход(?:ит|ят)\s+в\s+стоимость|included|includes", re.IGNORECASE)
@@ -47,8 +48,9 @@ def recheck(t, previous):
 
 
 def definitions(t):
-    tools = asyncio.run(domain_mcp.list_tools(ALLOWED_TOOLS, timeout(t)))
-    return [{"name": tool.name, "description": tool.description, "inputSchema": tool.inputSchema} for tool in tools]
+    allowed = tool_plan.eligible(t)
+    tools = asyncio.run(domain_mcp.list_tools(allowed, timeout(t)))
+    return tool_plan.expose(tools, allowed)
 
 
 def program_identity(t):
@@ -123,8 +125,8 @@ def answer(t, approve, call_model, exact_seats, option):
 
     with ThreadPoolExecutor(max_workers=len(ALLOWED_TOOLS)) as pool:
         pending = {
-            pool.submit(read, t, "read_catalog", {"start": day, "end": day}): "catalog",
-            pool.submit(read, t, "read_program", {"url": url}): "program",
+            pool.submit(copy_context().run, read, t, "read_catalog", {"start": day, "end": day}): "catalog",
+            pool.submit(copy_context().run, read, t, "read_program", {"url": url}): "program",
         }
 
         def receive(_state):

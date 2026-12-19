@@ -511,8 +511,8 @@ def execute(item):
         profile.update({key: published[key] for key in PUBLISHED_LISTS if key in published})
         context = context | {"state": profile}
     model_turn = assistant_free_form(context, item)
-    pending = None if model_turn else knowledge.begin(cfg, context, item["work_text"])
-    with heartbeat(item):
+    with heartbeat(item), case_context.authorized_reads(case, item):
+        pending = None if model_turn else knowledge.begin(cfg, context, item["work_text"])
         def on_interpretation(result):
             nonlocal pending
             if pending is None and result["intent"] in {"program", "company"}:

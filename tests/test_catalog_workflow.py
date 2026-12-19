@@ -287,7 +287,9 @@ def test_telegram_compound_search_publishes_one_result_through_both_mcp_levels(c
             return "SAFE"
         if "ticket_inclusion" in instruction:
             return '{"missing":"ticket_inclusion"}'
-        assert {tool["name"] for tool in json.loads(content)["available_tools"]} == {"read_catalog", "read_program"}
+        assert {tool["name"] for tool in json.loads(content)["available_tools"]} == {
+            "read_catalog", "read_program", "read_case_context", "update_case_context",
+        }
         return '{"intent":"program_availability","route":"Несвиж","people":2,"weekday":"saturday"}'
 
     monkeypatch.setattr(dialogue.privacy, "entity_spans", lambda *args: [])
