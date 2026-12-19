@@ -5,7 +5,7 @@ from contextvars import copy_context
 from datetime import date
 from urllib.parse import urlsplit
 
-from . import company_facts, competitors, pricing, programs, source_mcp
+from . import clarifications, company_facts, competitors, pricing, programs, source_mcp
 
 CONDITIONS = {
     "pickup": re.compile(r"трансфер|забер\w*|посадк\w*|pickup|pick (?:me|us|you) up|hotel transfer", re.IGNORECASE),
@@ -145,6 +145,13 @@ def official_meal(program):
     return match or ("included" if programs.meal_included(program) else None)
 
 
+def request_detail(turn, profile, task, offline_ru, offline_en):
+    if turn.get("context_read") or turn.get("model_messages"):
+        routes = profile.get("comparison_question", {}).get("routes", [])
+        return clarifications.ask(turn | {"profile": profile}, task, evidence=", ".join(routes))
+    return {"profile": profile, "reply": translated(turn, offline_ru, offline_en)}
+
+
 def question(db, turn):
     profile = dict(turn["profile"])
     pending = profile.get("program_question", {})
@@ -163,9 +170,11 @@ def question(db, turn):
             profile["duration_days"] = 1
         if profile.get("route") or profile.get("interests"):
             return {"profile": profile, "continue_search": True}
-        return {"profile": profile, "reply": translated(
-            turn, "Не нахожу такой тур. Подберу поездку Виаполя по вашим пожеланиям. Какой маршрут вам интересен?",
-            "I could not find that tour. I can suggest a Viapol trip. Which route would you like?")}
+        return request_detail(
+            turn, profile, "Identify the preferred route after a failed match",
+            "Не нахожу такой тур. Подберу поездку Виаполя по вашим пожеланиям. Какой маршрут вам интересен?",
+            "I could not find that tour. I can suggest a Viapol trip. Which route would you like?",
+        )
     if direct := turn.get("program_card"):
         return answer(db, turn, profile, direct, text)
     if pending:
@@ -175,9 +184,11 @@ def question(db, turn):
             return answer(db, turn, profile, selected, pending["text"])
         if NEGATIVE.fullmatch(text):
             profile["program_question"] = {"unknown": True, "cards": [], "text": pending["text"]}
-            return {"profile": profile, "reply": translated(
-                turn, "Как называется нужная программа или какие места хотите посетить?",
-                "What is the name of the program, or which places would you like to visit?")}
+            return request_detail(
+                turn, profile, "Resolve the rejected program identification",
+                "Как называется нужная программа или какие места хотите посетить?",
+                "What is the name of the program, or which places would you like to visit?",
+            )
         if pending.get("unknown"):
             rows = stored_cards(db, None)
             wanted = text.casefold().strip()
@@ -191,15 +202,19 @@ def question(db, turn):
         routes = offer_routes({"text": text})
         if len(routes) > 1 and not profile.get("duration_days") and not profile.get("interests"):
             profile["comparison_question"] = {"routes": routes}
-            return {"profile": profile, "reply": translated(
-                turn, "Что важнее: посетить все названные места или уложиться в один день?",
-                "Is visiting all the named places or fitting the trip into one day more important?")}
+            return request_detail(
+                turn, profile, "Determine priorities for the itinerary",
+                "Что важнее: посетить все названные места или уложиться в один день?",
+                "Is visiting all the named places or fitting the trip into one day more important?",
+            )
         if profile.get("route") or profile.get("interests"):
             return {"profile": profile, "continue_search": True}
         profile["comparison_question"] = {"routes": routes}
-        return {"profile": profile, "reply": translated(
-            turn, "Как назывался тур или какие места и длительность вам понравились?",
-            "What was the tour called, or which places and duration appealed to you?")}
+        return request_detail(
+            turn, profile, "Identify the trip to match",
+            "Как назывался тур или какие места и длительность вам понравились?",
+            "What was the tour called, or which places and duration appealed to you?",
+        )
     options = profile.get("options", [])
     ordinal = ORDINAL.search(text)
     if ordinal:
@@ -211,8 +226,11 @@ def question(db, turn):
             return answer(db, turn, profile, candidates[0], text)
         if candidates:
             return confirm(turn, profile, candidates, text)
-        return {"reply": translated(turn, "Назовите маршрут и дату нужного выезда.",
-                                     "Which route and departure date did you mean?")}
+        return request_detail(
+            turn, profile, "Resolve the ambiguous departure",
+            "Назовите маршрут и дату нужного выезда.",
+            "Which route and departure date did you mean?",
+        )
     page = turn.get("program_context")
     candidates = [card for card in options if (page and card["title"] == page["title"])]
     selected = profile.get("chosen")
@@ -230,8 +248,11 @@ def question(db, turn):
         return answer(db, turn, profile, options[0], text)
     if options:
         return confirm(turn, profile, options, text)
-    return {"reply": translated(turn, "О какой программе или дате вы спрашиваете?",
-                                 "Which program or departure date did you mean?")}
+    return request_detail(
+        turn, profile, "Identify which program the traveller refers to",
+        "О какой программе или дате вы спрашиваете?",
+        "Which program or departure date did you mean?",
+    )
 
 
 def selected_card(text, cards):
@@ -281,6 +302,9 @@ def confirm(turn, profile, candidates, original):
     question = translated(turn, "Вы имеете в виду ", "Did you mean ")
     names = translated(turn, " или ", " or ").join(card_name(card, turn["lang"]) for card in candidates)
     buttons = [{"text": card_name(card, turn["lang"])[:64], "action": "inspect:" + choice_key(card)} for card in candidates]
+    if turn.get("context_read") or turn.get("model_messages"):
+        return clarifications.ask(turn | {"profile": profile}, "Confirm which program the tourist means",
+                                  evidence=names, actions=buttons)
     return {"reply": question + names + "?", "profile": profile, "actions": buttons}
 
 
@@ -351,12 +375,16 @@ def follow_link(db, turn, profile, raw):
             return {"profile": profile, "continue_search": True}
         profile["comparison_question"] = {"routes": routes}
         if len(routes) > 1:
-            return {"profile": profile, "reply": translated(
-                turn, "Вам важно посетить оба замка или уложиться в один день?",
-                "Is visiting both castles or fitting the trip into one day more important?")}
-        return {"profile": profile, "reply": translated(
-            turn, "Что понравилось в этой поездке: места, длительность или цена?",
-            "What appealed to you about the trip: the places, the duration or the price?")}
+            return request_detail(
+                turn, profile, "Resolve tradeoffs in the comparison",
+                "Вам важно посетить оба замка или уложиться в один день?",
+                "Is visiting both castles or fitting the trip into one day more important?",
+            )
+        return request_detail(
+            turn, profile, "Determine what matters about the reference trip",
+            "Что понравилось в этой поездке: места, длительность или цена?",
+            "What appealed to you about the trip: the places, the duration or the price?",
+        )
     rows = stored_cards(db, raw, exact=True) if urlsplit(raw).query else []
     chosen = profile.get("chosen")
     if not rows and chosen and chosen.get("date") and programs.program_url(chosen.get("url")) == canonical:
@@ -368,9 +396,11 @@ def follow_link(db, turn, profile, raw):
         card = {"url": canonical, "date": "", "title": published["title"], "schedule_unknown": True}
         return confirm(turn, profile, [card], original)
     profile["program_question"] = {"unknown": True, "cards": [], "text": original + "\n" + raw if raw not in original else original}
-    return {"profile": profile, "reply": translated(
-        turn, "Не нашёл программу по ссылке. Как назывался тур или какие места входили в маршрут?",
-        "I could not match that link. What was the tour called, or which places were on the route?")}
+    return request_detail(
+        turn, profile, "Identify the unmatched program",
+        "Не нашёл программу по ссылке. Как назывался тур или какие места входили в маршрут?",
+        "I could not match that link. What was the tour called, or which places were on the route?",
+    )
 
 
 def handoff(turn, profile, request):
@@ -434,6 +464,9 @@ def answer(db, turn, profile, card, text):
         if excerpt:
             reply = name + "\n" + excerpt[:turn["cfg"]["transport"]["message_characters"]-len(name)-100]
             if card.get("schedule_unknown"):
+                if turn.get("context_read") or turn.get("model_messages"):
+                    return clarifications.ask(turn | {"profile": profile}, "Resolve timing for an unscheduled program",
+                                              evidence=reply, prefix=reply + "\n")
                 reply += translated(turn, "\nВ расписании пока нет даты. На какую дату хотите уточнить выезд?",
                                     "\nThere is no scheduled date yet. Which date should we ask about?")
             return {"profile": profile, "reply": reply,

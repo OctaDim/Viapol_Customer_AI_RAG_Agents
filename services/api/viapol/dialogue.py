@@ -16,6 +16,7 @@ from . import (
     agenda,
     catalog,
     catalog_workflow,
+    clarifications,
     company_facts,
     pricing,
     privacy,
@@ -89,7 +90,7 @@ class Turn(TypedDict, total=False):
     answer_basis: dict
     telegram: bool
     model_messages: list[tuple[str, datetime]]
-    clarification: str
+    clarification: clarifications.Proposal | None
     provisional_search: bool
     same_search: bool | None
     published_profile: dict | None
@@ -237,8 +238,7 @@ def approved_fragments(t, fragments, *, replacements=None):
 
 
 def consult_model(t, missing):
-    permitted = {"group size", "dates or flexible dates"}
-    if not missing or not set(missing) <= permitted:
+    if not missing:
         return None
     profile = t["profile"]
     remembered = {field: profile[field] for field in ("route", "start", "end", "people") if field in profile}
@@ -264,7 +264,7 @@ def interpret_telegram(t):
     profile = t["profile"]
     fields = ("route", "start", "end", "date_options", "people", "party_sizes", "budget",
               "duration_days", "interests", "priority", "accommodation", "departure_city", "special_conditions",
-              "awaiting_people")
+              "awaiting_people", "pending_clarification", "earliest_departure")
     remembered = {field: profile[field] for field in fields if field in profile}
     for field in ("chosen", "options", "program_question"):
         if profile.get(field):
@@ -273,6 +273,10 @@ def interpret_telegram(t):
     fragments = [message for message, _ in messages]
     if remembered:
         fragments.append(json.dumps(remembered, ensure_ascii=False))
+    history = [m.body for m in t.get("conversation") or []
+               if m.author == "tourist" and m.id < (t.get("message_id") or 0)]
+    if history:
+        fragments.append(json.dumps({"earlier_tourist_answers": history[-3:]}, ensure_ascii=False))
     replacements = [[] for _ in messages]
     prepared = approved_fragments(t, fragments, replacements=replacements)
     if prepared is not None:
@@ -372,7 +376,7 @@ def understand(t):
         return {'profile': p, 'intent': 'fare_decision'}
     if low in {"/manual", "/ai"}:
         p.pop("manual", None)
-        return {"profile": p, "intent": "model_clarification", "clarification": "trip"}
+        return {"profile": p, "intent": "resume_assistant"}
     if low.startswith('keep:'):
         return {'profile': p, 'intent': 'retired_selection'}
     options = group_choices(low, p.get("people"))
@@ -431,6 +435,12 @@ def clarify(t):
     required=[]
     if not p.get('people'): required.append('group size')
     if not p.get('start'): required.append('dates or flexible dates')
+    if t.get("model_messages") or t.get("context_read"):
+        if p.get("budget") and not p["budget"]["basis"]:
+            required.append("budget basis")
+        if required or t.get("clarification"):
+            return clarifications.ask(t, "Continue planning. Unresolved constraints: " + ", ".join(required))
+        return {}
     if p.get('budget') and not p["budget"]["basis"]:
         return {"reply": tr(t, "Это бюджет на человека или на всех участников?",
                              "Is this your budget per person or for the whole group?"), "profile":p}
@@ -440,8 +450,6 @@ def clarify(t):
     prompts={'group size':tr(t,'Сколько человек поедет?','How many people are travelling?'),
              'dates or flexible dates':tr(t,'Какие даты вам удобны? Можно написать «завтра», «8 декабря», дату в формате ГГГГ-ММ-ДД или «ближайшие».',
                                           'Which dates work for you? You can enter “tomorrow”, YYYY-MM-DD or “next available”.')}
-    if t.get('model_messages') and not p.get('manual'):
-        return {'reply': ' '.join(prompts[field] for field in required), 'profile': p}
     consult = not (p.get('manual') or t.get('telegram') or t.get('provisional_reply'))
     reply = consult_model(t, required) if consult else None
     if not reply and consult and reply_stream_configured(t['cfg']):
@@ -454,22 +462,7 @@ def clarify(t):
 
 
 def model_clarification(t):
-    prompts = {
-        "route": ("Какой маршрут вас интересует?", "Which route interests you?"),
-        "group": ("Сколько человек поедет?", "How many people are travelling?"),
-        "dates": ("Какие даты вам удобны?", "Which dates work for you?"),
-        "duration": ("Сколько дней должна длиться поездка?", "How many days should the trip last?"),
-        "interests": ("Какие места или занятия вам интересны?", "Which places or activities interest you?"),
-        "accommodation": ("Что важно в размещении?", "What matters to you about the accommodation?"),
-        "budget": ("Какой у вас бюджет, в какой валюте и на всю ли группу?",
-                   "What is your budget and currency, and is it for the whole group?"),
-        "departure_city": ("Из какого города вы хотите выехать?", "Which city would you like to depart from?"),
-        "special_conditions": ("Какие ещё пожелания важно учесть?", "What other preferences should we consider?"),
-        "trip": ("Какую поездку хотите подобрать или обсудить?", "Which trip would you like to plan or discuss?"),
-    }
-    p = t["profile"]
-    p["awaiting_people"] = t["clarification"] == "group"
-    return {"reply": tr(t, *prompts[t["clarification"]]), "profile": p}
+    return clarifications.ask(t, "Resolve the outstanding travel preferences")
 
 
 def unavailable_reply(t):
@@ -553,6 +546,14 @@ def fare_preferences(profile):
     return {key: profile[key] for key in names if key in profile}
 
 
+def meets_transfer(row, profile):
+    earliest = profile.get("earliest_departure")
+    if not earliest:
+        return True
+    value = row.get("start_time") or ""
+    return bool(re.fullmatch(r"(?:[01]\d|2[0-3]):[0-5]\d", value)) and value >= earliest
+
+
 def _matching(rows, profile, limit):
     today = datetime.now(MINSK).date().isoformat()
     dates = profile.get("date_options") or [{"start": profile["start"], "end": profile.get("end")}]
@@ -567,6 +568,8 @@ def _matching(rows, profile, limit):
         if route not in (row["route"] + " " + row["title"]).casefold():
             continue
         if profile.get("duration_days") and profile["duration_days"] != row.get("duration_days"):
+            continue
+        if not meets_transfer(row, profile):
             continue
         if too_few(row["seats"], profile["people"]) or _identity(row) in seen:
             continue
@@ -854,6 +857,8 @@ def build_graph(db, *, on_interpretation=None, on_reply=None):
         'primary_answer': False,
     })
     graph.add_node('fare_decision', fare_decision)
+    graph.add_node('resume_assistant', lambda t: {
+        "reply": tr(t, "Какую поездку хотите подобрать или обсудить?", "Which trip would you like to plan or discuss?")})
     graph.add_node('model_clarification',model_clarification)
     graph.add_node('model_unavailable', unavailable_reply)
     graph.add_node('staff_question', staff_question)
@@ -861,7 +866,7 @@ def build_graph(db, *, on_interpretation=None, on_reply=None):
     graph.add_node('compare',lambda t:questions.compare(db,t))
     graph.add_conditional_edges('make_plan', lambda t: t['agenda'].next_step,
                                 {k:k for k in ('clarify','choose','retired_selection','fare_decision','staff','compare','program','program_availability','company',
-                                               'model_clarification','staff_question','model_unavailable')})
+                                               'model_clarification','resume_assistant','staff_question','model_unavailable')})
     final = 'finalize'
     if on_reply is not None:
         graph.add_node("public_reply", lambda t: stream_public_reply(t, on_reply))
@@ -872,7 +877,7 @@ def build_graph(db, *, on_interpretation=None, on_reply=None):
     graph.add_conditional_edges('clarify',lambda t:'done' if t.get('reply') else 'search',{'done':final,'search':'search'})
     graph.add_conditional_edges('program',lambda t:'search' if t.get('continue_search') else 'done',
                                 {'search':'clarify','done':final})
-    for node in ('search','choose','retired_selection','fare_decision','staff','compare','company','model_clarification','staff_question',
+    for node in ('search','choose','retired_selection','fare_decision','staff','compare','company','model_clarification','resume_assistant','staff_question',
                  'model_unavailable'):
         graph.add_edge(node, final)
     return _PrivateGraph(graph.compile())

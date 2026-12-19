@@ -23,7 +23,7 @@ from . import (
 
 SEARCH_FIELDS = ("route", "start", "end", "date_options", "people", "party_sizes",
                  "adults", "children", "budget", "duration_days", "interests", "priority", "accommodation",
-                 "departure_city", "special_conditions")
+                 "departure_city", "special_conditions", "earliest_departure")
 PUBLISHED_LISTS = ("options", "previous_options")
 
 
@@ -348,7 +348,7 @@ def forward_deferred(db, case, row):
 
 
 def defer_search(db, case, item, turn):
-    if turn["intent"] not in ("plan", "program_availability"):
+    if turn["intent"] not in ("plan", "program_availability") and not turn["profile"].get("pending_clarification"):
         return False
     next_item = db.execute("""
         SELECT bot,event,work_text FROM inbox WHERE case_id=%s AND NOT done AND attempt_id IS NULL
@@ -369,7 +369,7 @@ def finish_previous(db, current, deferred, item, turn, cfg):
     model_turn = assistant_free_form(current, item)
     if earlier:
         same_search = model_turn and turn["intent"] in ("plan", "program_availability") and turn.get("same_search") is not False
-        if not same_search:
+        if not same_search and not earlier["profile"].get("pending_clarification"):
             if preferences_changed(current["state"], earlier["profile"]):
                 increase_selection_version(db, current)
             routing.publish_turn(db,current,deferred["work_text"],cfg,earlier,
@@ -497,7 +497,7 @@ def execute(item):
     elif use_context:
         sections = ["preferences", "current_selection", "previous_selection", "chosen_departure",
                     "pending_questions", "case_mode"]
-        if item["work_text"].startswith("staff-question:"):
+        if item["work_text"].startswith("staff-question:") or assistant_free_form(case, item):
             sections.append("conversation")
         with heartbeat(item):
             snapshot = case_context.invoke(cfg, case_context.Read(

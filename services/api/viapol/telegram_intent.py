@@ -4,7 +4,7 @@ from typing import Annotated, Literal
 
 from pydantic import BaseModel, Field, PositiveInt, StringConstraints
 
-from . import tool_plan
+from . import clarifications, tool_plan
 from .pricing import CURRENCY, Budget
 
 TravelPreference = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=180,
@@ -37,8 +37,8 @@ class Interpretation(BaseModel):
     special_conditions: TravelPreference | None = None
     same_search: bool | None = None
     callback_contact: bool = False
-    clarification: Literal["route", "group", "dates", "duration", "interests", "accommodation", "budget",
-                           "departure_city", "special_conditions", "trip"] = "trip"
+    clarification: clarifications.Proposal | None = None
+    earliest_departure: Annotated[str, Field(pattern=r"^(?:[01]\d|2[0-3]):[0-5]\d$")] | None = None
 
 
 INSTRUCTION = """
@@ -55,8 +55,10 @@ availability. Supply the requested group size and the exact departure date when 
 For a single named weekday without an explicit date return its English name in weekday.
 The API calculates the next matching date using the local Minsk message date.
 Program and availability use separate published evidence.
-Use clarify when you need more information, with clarification: route, group, dates,
-duration, interests, accommodation, budget, departure_city, special_conditions, or trip.
+If you need clarification, include the structured object in clarification and use
+intent clarify, retaining program_availability for compound requests. Resolve
+pending_clarification from the reply. Include earliest_departure in HH:MM when
+the traveller specifies the earliest possible local meeting time.
 If a previous search is waiting for publication, set same_search to true if this
 message refines that request or false if this is a separate request.
 Include only supported information explicitly supplied by the tourist in these messages:
@@ -80,9 +82,8 @@ When available_tools is present, propose useful tasks in a tasks array. Each ite
 {"id":"lookup","depends_on":[],"tool":"read_catalog","arguments":{}}. Use only advertised
 tools and their exact argument schemas. Dependencies are other task ids, never cycles.
 Leave unknown arguments to the API by omitting that task. Do not invent identifiers.
-Give the reply intent and any clarification topic. The API will render the answer
-and check dates, prices and availability against the published timetable.
-""".strip()
+The API checks dates, prices and availability against the published timetable.
+""".strip() + "\n" + clarifications.INSTRUCTION
 
 
 def apply(reply, profile, today, routes, *, independent_profile=None, contact=None, definitions=()):
@@ -140,7 +141,7 @@ def apply(reply, profile, today, routes, *, independent_profile=None, contact=No
     if data.budget_basis and p.get("budget"):
         p["budget"] = p["budget"] | {"basis": data.budget_basis}
     p.update(data.model_dump(include={"duration_days", "interests", "priority", "accommodation", "departure_city",
-                                      "special_conditions"},
+                                      "special_conditions", "earliest_departure"},
                              exclude_none=True))
     date_options = data.date_options
     if data.weekday:
@@ -162,4 +163,9 @@ def apply(reply, profile, today, routes, *, independent_profile=None, contact=No
     intent = "staff" if data.intent == "move" else data.intent
     if data.intent == "move":
         p = dict(profile)
+    pending = p.get("pending_clarification", {})
+    if not data.clarification and intent != "clarify":
+        if intent == "plan" and data.same_search is not False and pending.get("task") == "program_availability":
+            intent = "program_availability"
+        p.pop("pending_clarification", None)
     return {"profile": p, "intent": intent, "tasks": data.tasks, "clarification": data.clarification, "same_search": data.same_search}

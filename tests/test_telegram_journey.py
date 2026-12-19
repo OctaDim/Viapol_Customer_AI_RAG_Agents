@@ -37,8 +37,10 @@ class TelegramJourney(unittest.TestCase):
         with (patch('services.api.viapol.catalog.refresh', return_value=rows),
               TestClient(app) as client, pytest.MonkeyPatch.context() as monkeypatch):
             fake_telegram_model(monkeypatch, {
-                'Подберите поездку': {'intent': 'clarify', 'clarification': 'group'},
-                'Help me choose a tour': {'intent': 'clarify', 'clarification': 'group'},
+                'Подберите поездку': {'intent': 'clarify', 'clarification': {
+                    'missing': ['group size'], 'question': 'Сколько человек планируют ехать?'}},
+                'Help me choose a tour': {'intent': 'clarify', 'clarification': {
+                    'missing': ['group size'], 'question': 'How many people are travelling?'}},
                 f'Несвиж, нас 4, {day}': {'intent': 'plan', 'route': 'Несвиж', 'people': 4,
                                         'date_options': [{'start': day, 'end': day}]},
                 f'Mir, 2 adults, {day}': {'intent': 'plan', 'route': 'Мир', 'people': 2,

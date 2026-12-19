@@ -1,4 +1,5 @@
 """The provisional reply is published before the single durable answer."""
+import json
 from concurrent.futures import ThreadPoolExecutor
 from threading import Event
 from types import SimpleNamespace
@@ -8,7 +9,8 @@ import pytest
 from psycopg.types.json import Jsonb
 
 from services.api.viapol import dialogue, store
-from tests.test_telegram_isolation import client, update
+from tests.test_telegram_isolation import client as client  # noqa: PLC0414
+from tests.test_telegram_isolation import update
 from tests.test_web_journey import new_session
 
 
@@ -33,7 +35,10 @@ def model(client, monkeypatch):
             state["calls"].append(self.model)
             if self.model == "controller":
                 return SimpleNamespace(content="SAFE")
-            return SimpleNamespace(content='{"intent":"clarify","clarification":"group"}')
+            language = json.loads(messages[-1][1])["language"]
+            wording = "How many people are joining you?" if language == "en" else "Сколько человек поедет?"
+            return SimpleNamespace(content=json.dumps({"intent": "clarify", "clarification": {
+                "missing": ["group size"], "question": wording}}))
 
         def stream(self, messages):
             state["calls"].append("public_stream")

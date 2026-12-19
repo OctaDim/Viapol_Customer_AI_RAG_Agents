@@ -287,6 +287,8 @@ def test_telegram_compound_search_publishes_one_result_through_both_mcp_levels(c
             return "SAFE"
         if "ticket_inclusion" in instruction:
             return '{"missing":"ticket_inclusion"}'
+        if "task" in json.loads(content):
+            return json.dumps({"missing": ["program identity"], "question": "Какую из программ Несвижа выбрали?"})
         assert {tool["name"] for tool in json.loads(content)["available_tools"]} == {
             "read_catalog", "read_program", "read_case_context", "update_case_context",
         }
@@ -336,4 +338,4 @@ def test_telegram_compound_search_publishes_one_result_through_both_mcp_levels(c
         assert calls == ["schedule"]
         with store.connect() as db:
             reply, = db.execute("SELECT body FROM messages WHERE case_id!=%s AND author='ai'", (case,)).fetchall()
-            assert reply["body"].startswith("Какую именно программу вы имеете в виду?")
+            assert "программ" in reply["body"] and "Несвижа" in reply["body"]

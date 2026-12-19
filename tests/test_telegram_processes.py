@@ -235,6 +235,10 @@ def test_providers(state):
                         selected = day[0] if day else state.day if "завтра" in request else None
                         if selected:
                             details["date_options"] = [{"start": selected, "end": selected}]
+                        if request in ("Подберите поездку", "Help me choose a tour"):
+                            wording = ("Сколько человек планируют поехать?" if payload["language"] == "ru"
+                                       else "How many people will be travelling?")
+                            details["clarification"] = {"missing": ["party size"], "question": wording}
                         result = json.dumps(details, ensure_ascii=False)
                     else:
                         result = "How many people / Сколько человек?"

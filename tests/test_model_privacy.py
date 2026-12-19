@@ -450,10 +450,11 @@ def test_partial_telegram_interpretation_asks_in_ai_mode_without_manual_buttons(
     t["telegram"] = True
     t["profile"] = {}
     monkeypatch.setattr(privacy, "entity_spans", lambda *args: [])
-    response = {"intent": "plan", "route": "Несвиж", "people": 4}
+    response = {"intent": "plan", "route": "Несвиж", "people": 4,
+                "clarification": {"missing": ["travel date"], "question": "В какой день вам удобно отправиться?"}}
     with provider(monkeypatch, answer=json.dumps(response)) as calls:
         result = dialogue.build_graph(None).invoke(t)
-    assert [call[2]["model"] for call in calls] == ["privacy", "dialogue"]
-    assert "Какие даты" in result["reply"]
+    assert [call[2]["model"] for call in calls] == ["privacy", "dialogue", "privacy", "privacy"]
+    assert response["clarification"]["question"] in result["reply"]
     assert not result["profile"].get("manual")
     assert not result.get("actions")

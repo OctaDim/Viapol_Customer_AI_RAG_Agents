@@ -10,6 +10,7 @@ from pydantic import BaseModel, ConfigDict, ValidationError
 from . import (
     case_context,
     catalog,
+    clarifications,
     domain_mcp,
     programs,
     questions,
@@ -107,18 +108,16 @@ def semantic_ticket_check(t, program, approve, call_model):
 
 
 def prepare(t):
-    from .dialogue import tr
-
     flow = t["agenda"]
     p = t["profile"]
     day = p.get("start")
     if not day or p.get("end") != day or not p.get("people"):
         flow.missing = [k for k in ("start", "people") if not p.get(k)]
-        return {"reply": tr(t, "На какую дату и для скольких человек проверить места?",
-                            "Which date and group size should I check?")}
+        if day and p.get("end") != day:
+            flow.missing.append("exact departure day")
     catalog.phase("searching")
     url = program_identity(t)
-    flow.evidence.update(day=day, group=p["people"])
+    flow.evidence.update(day=day, group=p.get("people"))
     flow.tasks = {}
     if not url and p.get("route"):
         lookup = flow.add("read_catalog", {})
@@ -129,20 +128,22 @@ def prepare(t):
 
 
 def bind_program(t, url):
-    from .dialogue import tr
-
     flow = t["agenda"]
     if not url:
-        flow.missing = ["program"]
+        flow.missing.append("program")
         flow.next_step = "finalize"
-        return {"agenda": flow, "reply": tr(t, "Какую именно программу вы имеете в виду?",
-                                             "Which tour program do you mean?")}
+        lookup = flow.completed.get(flow.evidence.get("lookup"))
+        choices = sorted({row.title for row in lookup.rows}) if lookup else []
+        return {"agenda": flow, **clarifications.ask(t, "Identify the intended program",
+                                                     evidence=" / ".join(choices[:6]))}
     day = flow.evidence["day"]
     flow.evidence.update(url=url)
     # Reconcile proposals with the current card and Minsk date. A program
     # identity lookup is a distinct prerequisite, never a seat confirmation.
     bound = []
     for name, args in (("read_program", {"url": url}), ("read_catalog", {"start": day, "end": day})):
+        if flow.missing and name == "read_catalog":
+            continue
         proposal = next((task for task in t.get("tasks", []) if task.tool == name
                          and task.arguments.items() <= args.items() and task.id not in flow.tasks), None)
         if proposal:
@@ -186,7 +187,7 @@ def receive(t):
 
 
 def evaluate(t):
-    from .dialogue import _exact_seats
+    from .dialogue import _exact_seats, meets_transfer
 
     flow = t["agenda"]
     state = flow.evidence
@@ -206,7 +207,7 @@ def evaluate(t):
             flow.next_step = "semantic"
     else:
         matches = [row for row in value.rows if row.date == state["day"] and programs.program_url(row.url) == state["url"]]
-        state["confirmed"] = [row for row in matches if not row.cached and (_exact_seats(row.seats) or 0) >= state["group"]]
+        state["confirmed"] = [row for row in matches if not row.cached and meets_transfer(row.model_dump(), t["profile"]) and (_exact_seats(row.seats) or 0) >= state["group"]]
         state["cached"] = [row for row in matches if row.cached]
         flow.sources[key] = [(row.source, row.checked) for row in matches]
     return {"agenda": flow}
@@ -244,8 +245,6 @@ def answer(t):
     p = dict(t["profile"])
     url, day = evidence["url"], evidence["day"]
     program = evidence["program"]
-    cards = [_option(row.model_dump(), p) for row in evidence["confirmed"]]
-    questions.record_list(p, cards)
     if program:
         details = "\n".join([*program.data.included, *program.data.description[:1]])
         reply = program.data.title + "\n" + details[:t["cfg"]["transport"]["message_characters"] // 2]
@@ -262,6 +261,11 @@ def answer(t):
     else:
         reply += tr(t, "\nПо опубликованным сведениям включение входного билета подтвердить не удалось.",
                     "\nThe published program did not confirm whether admission is included.")
+    if t["agenda"].missing:
+        return clarifications.ask(t, "Check availability. Need " + ", ".join(t["agenda"].missing),
+                                  evidence=reply, prefix=reply + "\n")
+    cards = [_option(row.model_dump(), p) for row in evidence["confirmed"]]
+    questions.record_list(p, cards)
     if cards:
         reply += tr(t, f"\nНа {day} опубликованных мест хватает для вашей группы.",
                     f"\nThe published availability for {day} covers your group.")

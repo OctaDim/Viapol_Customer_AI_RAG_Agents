@@ -52,10 +52,12 @@ class Preferences(TypedDict, total=False):
     accommodation: str
     departure_city: str
     special_conditions: str
+    earliest_departure: str
     reference_price: Record
 
 
 class Questions(TypedDict, total=False):
+    pending_clarification: Record
     program_question: Record
     comparison_question: Record
     fallback_question: int
