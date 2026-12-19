@@ -227,6 +227,48 @@ def test_import_preview_requires_password_and_tracks_versions(panel):
     assert result.status_code == 409 and result.json()["detail"]["revision"] == applied.json()["revision"]
 
 
+def test_admin_reopening_limit_changes_only_new_deadlines_and_survives_restart(panel):
+    from datetime import UTC, datetime, timedelta
+
+    from services.api.viapol import routing
+
+    before = panel.get("/admin/config", auth=CHIEF).raise_for_status().json()
+    assert before["values"]["handoff"]["reopened_question_extra_minutes"] == 15
+    original = datetime.now(UTC) + timedelta(hours=1)
+
+    def reopen(chat):
+        with store.connect() as db:
+            case = store.channel_case(db, "telegram", str(chat), "ru")
+            transfer = routing.handoff(db, case, {}, "Уточнить детали", reopening={"due_at": original})
+            return db.execute("SELECT id,due_at,wait_minutes,revision FROM transfers WHERE id=%s", (transfer,)).fetchone()
+
+    saved = reopen(4081)
+    patch = {"handoff": {"reopened_question_extra_minutes": 10}, "staff": {"telegram_ids": [4083]}}
+    request = {"revision": before["revision"], "patch": patch}
+    preview = panel.post("/admin/preview", auth=CHIEF, json=request).raise_for_status().json()
+    assert preview["can_apply"]
+    applied = panel.post("/admin/apply", auth=CHIEF, json=request | {
+        "preview": preview["preview"], "password": CHIEF[1],
+    }).raise_for_status().json()
+    with TestClient(app) as restarted:
+        exported = tomllib.loads(restarted.get("/admin/export", auth=CHIEF).raise_for_status().text)
+        assert exported["handoff"]["reopened_question_extra_minutes"] == 10
+        assert exported["staff"]["telegram_ids"] == [4083]
+        assert restarted.get("/admin/settings-history", auth=CHIEF).raise_for_status().json()[0]["actor"] == CHIEF[0]
+        invalid = {"revision": applied["revision"], "patch": {"handoff": {"reopened_question_extra_minutes": -1}}}
+        assert not restarted.post("/admin/preview", auth=CHIEF, json=invalid).raise_for_status().json()["can_apply"]
+        assert restarted.get("/admin/config", auth=CHIEF).json()["revision"] == applied["revision"]
+    new = reopen(4082)
+    assert (saved["due_at"], saved["wait_minutes"], saved["revision"]) == (
+        original + timedelta(minutes=15), 15, before["revision"],
+    )
+    assert (new["due_at"], new["wait_minutes"], new["revision"]) == (
+        original + timedelta(minutes=10), 10, applied["revision"],
+    )
+    with store.connect() as db:
+        assert db.execute("SELECT due_at FROM transfers WHERE id=%s", (saved["id"],)).fetchone()["due_at"] == saved["due_at"]
+
+
 def test_cli_import_reprompts_after_a_panel_change(panel, monkeypatch, tmp_path, capsys):
     from services.api.viapol import cli
 
@@ -572,6 +614,27 @@ def test_admin_import_browser_round_trip(panel, width):
             " · символы · transport.photo_caption_characters"
         )
         assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
+
+        from services.api.viapol.admin_settings import leaves
+
+        expected = {".".join(path): value for path, value in leaves(current)
+                    if path[0] not in {"work_calendar", "company_facts"}}
+        observed = page.locator("#content details label").evaluate_all("""labels => Object.fromEntries(labels.map(label => {
+          const input = label.querySelector('input');
+          const hint = label.querySelector('small').textContent;
+          const value = input.type === 'checkbox' ? input.checked : input.type === 'number' ? input.valueAsNumber :
+            hint.includes('список JSON') ? JSON.parse(input.value) : input.value;
+          return [hint.split(' · ').at(-1), value];
+        }))""")
+        assert observed == expected
+        assert "itinerary.minimum_connection_minutes" not in expected and "timeouts.exchange_rates_seconds" not in expected
+        page.get_by_role("button", name="Рабочий график").click()
+        expect(page.get_by_label("Часовой пояс", exact=False)).to_have_value(current["work_calendar"]["timezone"])
+        expect(page.get_by_label("Проверка сотрудников до открытия", exact=False)).to_have_value(
+            str(current["work_calendar"]["staff_check_lead_minutes"])
+        )
+        page.get_by_role("button", name="Факты и преимущества").click()
+        expect(page.get_by_text("Добавить факт", exact=True)).to_be_visible()
 
         page.get_by_role("button", name="Импорт и экспорт").click()
         page.get_by_role("textbox", name="Текст файла для импорта").fill(

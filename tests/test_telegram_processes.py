@@ -243,7 +243,11 @@ def test_providers(state):
                                          "message": {"role": "assistant", "content": result}}]}
             else:
                 token, method = self.path.strip("/").split("/")
-                role = next(name for name, value in TOKENS.items() if "bot" + value == token)
+                role = next((name for name, value in TOKENS.items() if "bot" + value == token), None)
+                if role is None:
+                    self.reply(b'{"ok":false,"error_code":401,"description":"Unauthorized"}',
+                               "application/json", status=401)
+                    return
                 with state.changed:
                     fault = state.delivery_faults.pop((method, fields.get("text", fields.get("caption", ""))), None)
                 if fault == "retry":

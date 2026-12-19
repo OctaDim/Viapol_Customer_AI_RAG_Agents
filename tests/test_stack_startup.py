@@ -1,25 +1,30 @@
 """Start the real Compose infrastructure from a clean isolated workspace copy."""
+import asyncio
 import base64
 import json
 from ipaddress import ip_network
 import os
+import re
 import secrets
 import shutil
 import signal
 import subprocess
 import time
+from contextlib import ExitStack, contextmanager
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 
 import httpx
 import psycopg
 import pytest
+from psycopg.conninfo import make_conninfo
 from starlette.applications import Starlette
 from starlette.responses import Response
 from starlette.routing import Route
 
 from tests.test_mcp_domain import serve
 from tests.test_telegram_processes import Providers, ROOT, TOKENS, free_port, test_providers
+from viapol_mcp.protocol import Peer, discover, session
 
 pytestmark = pytest.mark.skipif(
     os.environ.get("VIAPOL_RUN_STACK_TEST") != "1",
@@ -129,7 +134,69 @@ def apply_settings(client, api, admin, patch):
     assert result["changed"]
 
 
-def verify_airflow_metadata_move(root, tag, env, environments, ports, client, api, admin, run_id, backup):
+def write_service_env(folder, values):
+    config = folder / ".env"
+    config.write_text("".join(f"{key}={json.dumps(str(value))}\n" for key, value in values.items()))
+    config.chmod(0o600)
+
+
+async def list_mcp_tools(peer):
+    async with asyncio.timeout(8), session(peer, 5) as client:
+        return {tool.name for tool in await discover(client)}
+
+
+def verify_airflow_statuses(root, env, client, api, airflow, owner, headers, metadata_dsn):
+    suffixes = {"empty": None, "running": "running", "failed": "failed", "paused": "success"}
+    samples = {f"viapol_fixture_{suffix}": value for suffix, value in suffixes.items()}
+    for name, state in samples.items():
+        dag = f"{airflow}/api/v2/dags/{name}"
+        expect_ready(client, dag, headers=headers)
+        if state is None:
+            continue
+        run = client.post(dag + "/dagRuns", headers=headers,
+                          json={"dag_run_id": "manual__status-fixture", "logical_date": None}).raise_for_status().json()
+        assert run["state"] == "queued"
+        with psycopg.connect(metadata_dsn) as db:
+            db.execute("UPDATE dag_run SET state=%s,start_date=now(),end_date=CASE WHEN %s='running' THEN NULL ELSE now() END "
+                       "WHERE dag_id=%s AND run_id=%s", (state, state, name, run["dag_run_id"]))
+
+    operator = ("fixture-status-operator", "fixture-status-password")
+    client.post(api + "/admin/accounts", auth=owner, json={"login": operator[0], "password": operator[1]}).raise_for_status()
+    for auth in (owner, operator):
+        jobs = client.get(api + "/admin/jobs", auth=auth).raise_for_status().json()
+        assert {job["name"]: job["latest"] for job in jobs if job["name"] in samples} == samples
+        assert all(job["paused"] for job in jobs if job["name"] in samples)
+    executable = os.getenv("VIAPOL_TEST_CHROMIUM")
+    if executable:
+        from playwright.sync_api import expect, sync_playwright
+
+        with sync_playwright() as playwright, playwright.chromium.launch(executable_path=executable) as browser:
+            for login, password in (owner, operator):
+                with browser.new_context() as context:
+                    page = context.new_page()
+                    page.goto(api + "/admin/")
+                    page.get_by_role("textbox", name="Логин").fill(login)
+                    page.get_by_label("Пароль", exact=True).fill(password)
+                    page.get_by_role("button", name="Войти").click()
+                    page.get_by_role("button", name="Задания Airflow").click()
+                    for suffix, text in {"empty": "Ещё не запускалось", "running": "Выполняется", "failed": "С ошибкой",
+                                         "paused": "Расписание приостановлено · Выполнено"}.items():
+                        item = page.get_by_role("heading", name=f"viapol_fixture_{suffix}").locator("..")
+                        expect(item).to_contain_text(text, timeout=25000)
+                    with page.expect_popup() as popup:
+                        page.get_by_role("link", name="Открыть Airflow").click()
+                    expect(popup.value).to_have_title(re.compile("airflow", re.IGNORECASE))
+    subprocess.run(["docker", "compose", "stop", "api"], cwd=root / "services/airflow", env=env, check=True, timeout=50)
+    try:
+        jobs = client.get(api + "/admin/jobs", auth=operator).raise_for_status().json()
+        assert jobs and all(job["unavailable"] for job in jobs)
+    finally:
+        subprocess.run(["docker", "compose", "start", "api"], cwd=root / "services/airflow", env=env, check=True, timeout=50)
+        expect_ready(client, airflow + "/api/v2/monitor/health")
+
+
+def verify_airflow_metadata_move(root, tag, env, environments, ports, client, api, admin, run_id, backup,
+                                 after_move=None):
     """Move a stopped Airflow owner to a second database, address and Compose project."""
     source = root / "services/airflow"
     target = shutil.copytree(source, root / "moved-airflow", ignore=shutil.ignore_patterns(".env", "compose.override.yaml"))
@@ -147,11 +214,6 @@ def verify_airflow_metadata_move(root, tag, env, environments, ports, client, ap
         for service in ("init", "api", "parser", "scheduler"):
             override.write(f"  {service}:\n    networks: [default, metadata]\n")
 
-    def write_env(folder, values):
-        config = folder / ".env"
-        config.write_text("".join(f"{key}={json.dumps(str(value))}\n" for key, value in values.items()))
-        config.chmod(0o600)
-
     def dsn(port):
         return f"host=127.0.0.1 port={port} dbname=airflow user=airflow password={password}"
 
@@ -161,8 +223,8 @@ def verify_airflow_metadata_move(root, tag, env, environments, ports, client, ap
         "AIRFLOW_BACKUP_DATABASE_URL": environments["airflow"]["AIRFLOW_BACKUP_DATABASE_URL"].replace(
             f"@host.docker.internal:{ports['metadata']}/", "@metadata-db:5432/"),
     }
-    write_env(db_target, target_db)
-    write_env(target, target_airflow)
+    write_service_env(db_target, target_db)
+    write_service_env(target, target_airflow)
     archive_env = env | {key: value for key, value in environments["airflow"].items()
                          if key.startswith("AIRFLOW_BACKUP_")}
     archive_env.update({f"AIRFLOW_BACKUP_{key.upper()}": str(backup[key])
@@ -235,16 +297,215 @@ def verify_airflow_metadata_move(root, tag, env, environments, ports, client, ap
                                  predicate=lambda data: data["state"] in {"success", "failed"})
         assert completed["state"] == "success"
         assert client.post(trigger, auth=operator, headers=operation).raise_for_status().json()["state"] == "success"
+        if after_move:
+            after_move()
     finally:
         for folder in (target, db_target):
             subprocess.run(["docker", "compose", "down", "--volumes", "--remove-orphans"], cwd=folder, env=env,
                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False, timeout=60)
 
 
+@contextmanager
+def move_compose_volume(root, component, service, volume, variables, port_key, port, env):
+    source = root / "services" / component
+    target = root / f"moved-{component}"
+    shutil.copytree(source, target, ignore=shutil.ignore_patterns(".env", "compose.override.yaml"))
+    project = variables["COMPOSE_PROJECT_NAME"]
+    subnet = unused_subnets()[0]
+    (target / "compose.override.yaml").write_text(f"""networks:
+  default:
+    ipam:
+      config:
+        - subnet: {subnet}
+volumes:
+  {volume}:
+    external: true
+    name: {project}_{volume}
+""")
+    write_service_env(target, variables | {"COMPOSE_PROJECT_NAME": project + "-moved", port_key: port})
+    subprocess.run(["docker", "compose", "stop", service], cwd=source, env=env, check=True, timeout=45)
+    try:
+        yield target
+    finally:
+        subprocess.run(["docker", "compose", "down", "--remove-orphans"], cwd=target, env=env,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False, timeout=60)
+
+
+def verify_relocated_stack(root, env, environments, ports, client, admin, state, dsn, tag, run_id, backup):
+    def address(name):
+        return f"http://127.0.0.1:{ports[name]}"
+
+    def new_port(name):
+        port = free_port()
+        while port in ports.values():
+            port = free_port()
+        ports[name] = port
+        return port
+
+    def patch_env(service, **changes):
+        environments[service].update(changes)
+        write_service_env(root / "services" / service, environments[service])
+
+    def compose(*args, folder=root):
+        subprocess.run(["docker", "compose", *args], cwd=folder, env=env, check=True, timeout=180)
+
+    def recreate(*services):
+        compose("up", "-d", "--no-build", "--force-recreate", *services)
+        expect_ready(client, address("api") + "/health")
+        if "api" in services:
+            for level, required in (("mcp_domain", {"read_catalog", "read_program"}),
+                                    ("mcp_sources", {"read_schedule", "read_program"})):
+                end = time.monotonic() + 75
+                while True:
+                    token_key = "VIAPOL_MCP_DOMAIN_TOKEN" if level == "mcp_domain" else "VIAPOL_MCP_SOURCE_TOKEN"
+                    peer = Peer(address(level) + "/mcp", environments["api"][token_key])
+                    try:
+                        available = asyncio.run(list_mcp_tools(peer))
+                    except (ExceptionGroup, ValueError, TimeoutError):
+                        available = set()
+                    if required <= available:
+                        break
+                    assert time.monotonic() < end, f"MCP {level} after isolated relocation"
+                    time.sleep(1)
+
+    chats = (131, 132)
+    topics = {}
+    for chat in chats:
+        state.push("public", chat, f"Подберите Несвиж, нас 2 {state.day}")
+        state.wait_for("public", chat, lambda msg: "Вот подходящие выезды" in msg["text"])
+        with psycopg.connect(dsn) as db:
+            case = db.execute("SELECT case_id FROM channels WHERE kind='telegram' AND identity=%s", (str(chat),)).fetchone()[0]
+        state.push("public", chat, "/staff")
+        summary = state.wait_for("staff", 700, lambda msg, case=case: msg["text"].startswith("Просьба:")
+                                 and f"№{case} ·" in msg["text"])[0]
+        topic = summary["message_thread_id"]
+        take = next(button["callback_data"] for row in summary["reply_markup"]["inline_keyboard"]
+                    for button in row if button["callback_data"].startswith("/take "))
+        state.push("staff", 700, topic=topic, callback=take)
+        state.wait_for("staff", 700, lambda msg, topic=topic: msg.get("message_thread_id") == topic
+                       and msg["text"].startswith("Вы ведёте этот диалог."))
+        topics[chat] = topic
+    assert len(set(topics.values())) == 2
+
+    def identities():
+        with psycopg.connect(dsn) as db:
+            return db.execute("""SELECT c.id,c.origin_identity,t.thread FROM cases c JOIN topics t ON c.id=t.case_id
+                WHERE c.origin_channel='telegram' AND c.origin_identity=ANY(%s) AND t.staff_id=700 ORDER BY c.id""",
+                              ([str(chat) for chat in chats],)).fetchall()
+
+    original = identities()
+    assert len(original) == 2
+
+    def after_step(step, since):
+        assert identities() == original
+        response = client.post(address("api") + "/internal/jobs/catalog", headers={
+            "Authorization": "Bearer " + environments["airflow"]["VIAPOL_AIRFLOW_SERVICE_TOKEN"],
+            "Idempotency-Key": "acceptance-cutover:" + step,
+        }).raise_for_status().json()["result"]
+        assert response["status"] == "verified" and response["departures"]
+        for chat, topic in topics.items():
+            question = f"Сверка обращения {chat} после {step}"
+            answer = f"Сотрудник подтвердил обращение {chat} после {step}"
+            state.push("public", chat, question)
+            forwarded = state.wait_for("staff", 700, lambda m, question=question: question in m["text"])
+            assert [msg["message_thread_id"] for msg in forwarded] == [topic]
+            state.push("staff", 700, answer, topic=topic)
+            assert len(state.wait_for("public", chat, lambda m, answer=answer: answer in m["text"])) == 1
+            assert not any(answer in msg.get("text", "") for role, _, msg in state.sent
+                           if role == "public" and msg.get("chat_id") in chats and msg.get("chat_id") != chat)
+        print(f"Acceptance cutover {step}: two conversations, {time.monotonic() - since:.1f} s", flush=True)
+
+    with ExitStack() as moved:
+        when = time.monotonic()
+        compose("stop", "api", "mcp_domain")
+        db_port = new_port("db")
+        target = moved.enter_context(move_compose_volume(root, "database", "db", "data", environments["database"],
+                                                         "VIAPOL_DB_PORT", db_port, env))
+        compose("up", "-d", "--wait", "db", folder=target)
+        dsn = make_conninfo(dsn, port=db_port)
+        patch_env("api", VIAPOL_DATABASE_URL=dsn)
+        recreate("api", "mcp_domain")
+        after_step("PostgreSQL", when)
+
+        when = time.monotonic()
+        minio_port = new_port("minio")
+        target = moved.enter_context(move_compose_volume(root, "minio", "minio", "objects", environments["minio"] | {
+            "VIAPOL_MINIO_BIND": "0.0.0.0",
+        },
+                                                         "VIAPOL_MINIO_PORT", minio_port, env))
+        backup_job = address("api") + "/internal/jobs/backup-application"
+        headers = {"Authorization": "Bearer " + environments["airflow"]["VIAPOL_AIRFLOW_SERVICE_TOKEN"]}
+        failure = client.post(backup_job, headers=headers | {"Idempotency-Key": "acceptance:minio-down"}, timeout=60)
+        assert not failure.is_success
+        after_step("MinIO-unavailable", when)
+        compose("up", "-d", "--no-build", "minio", folder=target)
+        end = time.monotonic() + 40
+        while True:
+            try:
+                if client.get(address("minio") + "/minio/health/ready", timeout=2).is_success:
+                    break
+            except httpx.RequestError:
+                pass
+            assert time.monotonic() < end, "MinIO did not open its relocated endpoint"
+            time.sleep(1)
+        apply_settings(client, address("api"), admin, {"backup": {
+            "application": {"endpoint": address("minio")},
+            "metadata": {"endpoint": f"http://host.docker.internal:{minio_port}"},
+        }})
+        created = client.post(backup_job, headers=headers | {"Idempotency-Key": "acceptance:minio-moved"}, timeout=90)
+        assert created.raise_for_status().json()["result"]["archive_id"]
+        after_step("MinIO", when)
+
+        for service, prefix in (("mcp_sources", "SOURCE"), ("mcp_domain", "DOMAIN")):
+            when = time.monotonic()
+            port = new_port(service)
+            patch_env("api", **{f"VIAPOL_MCP_{prefix}_URL": address(service) + "/mcp"})
+            patch_env("mcp_sources" if prefix == "SOURCE" else "api", **{f"VIAPOL_MCP_{prefix}_PORT": port})
+            services = ("mcp_sources", "mcp_domain", "api") if prefix == "SOURCE" else ("mcp_domain", "api")
+            recreate(*services)
+            after_step(service, when)
+
+        when = time.monotonic()
+        patch_env("api", VIAPOL_API_PORT=new_port("api"))
+        for peer in ("public_bot", "staff_bot", "pwa", "widget"):
+            patch_env(peer, VIAPOL_API_URL=address("api"))
+        environments["airflow"]["VIAPOL_API_URL"] = f"http://host.docker.internal:{ports['api']}"
+        recreate("api", "public_bot", "staff_bot", "pwa", "widget")
+        after_step("API", when)
+
+        for service in ("public_bot", "staff_bot", "pwa", "widget"):
+            when = time.monotonic()
+            if service in ("pwa", "widget"):
+                patch_env(service, PORT=new_port(service))
+                apply_settings(client, address("api"), admin, {"web": {"origins": [address("pwa"), address("widget")]}})
+            recreate(service)
+            if service in ("pwa", "widget"):
+                assert expect_ready(client, address(service) + "/runtime.json")["api"] == address("api")
+                assert client.get(address(service) + "/").raise_for_status().text
+            after_step(service, when)
+
+        when = time.monotonic()
+        verify_airflow_metadata_move(root, tag, env, environments, ports, client, address("api"), admin, run_id, backup,
+                                     after_move=lambda: after_step("Airflow", when))
+        compose("stop", "api", "mcp_domain")
+
+
 def test_full_stack_up_and_repeat_use_the_same_installation(tmp_path):
     state = Providers()
     root = tmp_path / "stack"
     isolated_copy(root)
+    (root / "services/airflow/dags/acceptance_status_fixture.py").write_text('''import pendulum
+from airflow.sdk import DAG, task
+
+for suffix in ("empty", "running", "failed", "paused"):
+    with DAG(f"viapol_fixture_{suffix}", schedule=None, start_date=pendulum.datetime(2026, 1, 1),
+             is_paused_upon_creation=True) as workflow:
+        @task
+        def noop():
+            return None
+        noop()
+    globals()[workflow.dag_id] = workflow
+''')
     tag = "viapol-test-" + secrets.token_hex(4)
     ports = {}
     for name in ("api", "mcp_domain", "mcp_sources", "pwa", "widget", "db", "metadata", "airflow", "minio"):
@@ -357,7 +618,7 @@ def test_full_stack_up_and_repeat_use_the_same_installation(tmp_path):
         })
         processes = []
 
-        def up(first=False):
+        def up(first=False, expected=0):
             process = subprocess.Popen(
                 ["./viapol", "up"], cwd=root, env=env, start_new_session=True,
                 stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
@@ -372,7 +633,8 @@ def test_full_stack_up_and_repeat_use_the_same_installation(tmp_path):
             }
             for value in sorted(tainted_values, key=len, reverse=True):
                 log = log.replace(value, "[fixture value]")
-            assert process.returncode == 0, log[-12000:]
+            assert process.returncode == expected, log[-12000:]
+            return log
 
         try:
             up(first=True)
@@ -451,8 +713,41 @@ def test_full_stack_up_and_repeat_use_the_same_installation(tmp_path):
                     completed = expect_ready(client, f"{airflow}/api/v2/dags/{job}/dagRuns/{run_id}", headers=auth_headers)
                     assert completed["state"] == "success"
                 verify_airflow_resume(root / "services/airflow", env, dsn)
-                verify_airflow_metadata_move(root, tag, env, environments, ports, client, api, admin,
-                                             finished_runs["viapol_catalog"], settings["backup"]["metadata"])
+                metadata = f"host=127.0.0.1 port={ports['metadata']} dbname=airflow user=airflow password={password}"
+                verify_airflow_statuses(root, env, client, api, airflow, admin, auth_headers, metadata)
+                original = environments["public_bot"]
+                invalid_token = "900000:fixture-invalid-bot"
+                write_service_env(root / "services/public_bot", original | {"VIAPOL_PUBLIC_BOT_TOKEN": invalid_token})
+                try:
+                    report = up(expected=10)
+                    assert "Telegram · доступен с ограничениями" in report
+                    assert invalid_token not in report
+                    for web in ("pwa", "widget"):
+                        assert client.get(addresses[web] + "/").raise_for_status().status_code == 200
+                        session = client.post(api + "/v1/sessions", json={"lang": "ru", "channel": web}).raise_for_status().json()
+                        browser_headers = {"Authorization": "Bearer " + session["token"]}
+                        client.post(api + "/v1/messages", headers=browser_headers, json={
+                            "text": f"Запрос после закрытия процесса запуска {web}", "lang": "ru", "case": session["case"],
+                            "operation": secrets.token_hex(16),
+                        }).raise_for_status()
+                        with client.stream("GET", api + "/v1/events", headers=browser_headers,
+                                           params={"case": session["case"]}, timeout=20) as stream:
+                            stream.raise_for_status()
+                            limit = time.monotonic() + 30
+                            for line in stream.iter_lines():
+                                if line.startswith("data: ") and '"author": "ai"' in line:
+                                    break
+                                assert time.monotonic() < limit, f"No SSE answer for {web} with one bot unavailable"
+                            else:
+                                pytest.fail(f"No SSE answer for {web} with one bot unavailable")
+                    print("Acceptance invalid bot is named:", any("public_bot" in line or "Туристический бот" in line
+                                                                    for line in report.splitlines() if "не пройдена" in line))
+                finally:
+                    write_service_env(root / "services/public_bot", original)
+                    subprocess.run(["docker", "compose", "up", "-d", "--no-build", "public_bot"], cwd=root, env=env,
+                                   check=True, timeout=90)
+                verify_relocated_stack(root, env, environments, ports, client, admin, state, dsn, tag,
+                                       finished_runs["viapol_catalog"], settings["backup"]["metadata"])
         finally:
             for process in processes:
                 try:

@@ -2,7 +2,7 @@
 import json
 import logging
 from contextlib import contextmanager
-from datetime import datetime, timezone
+from datetime import UTC, datetime, timezone
 from unittest.mock import patch
 
 import httpx
@@ -51,7 +51,8 @@ def provider(monkeypatch, verdict="SAFE", primary_ok=True, fallback_ok=True,
                      "choices": [{"index": 0, "delta": {"role": "assistant", "content": approved}}]}
             return httpx.Response(200, headers={"Content-Type": "text/event-stream"},
                                   content=f"data: {json.dumps(chunk)}\n\ndata: [DONE]\n\n".encode())
-        response = verdict if model == "privacy" else answer
+        selected = verdict if model == "privacy" else answer
+        response = selected(body) if callable(selected) else selected
         return httpx.Response(200, json={"id":"chatcmpl-0", "object":"chat.completion", "created":0,
             "model":model,"choices":[{"index":0,"finish_reason":"stop","message":{"role":"assistant","content":response}}]})
 
@@ -198,6 +199,130 @@ def test_multiword_labeled_secret_is_removed_before_controller(monkeypatch):
         assert dialogue.consult_model(t, ["dates or flexible dates"])
     assert "cloudy synthetic phrase" not in str(calls)
     assert "We want to go to Nesvizh." in str(calls)
+
+
+def test_two_tourists_recover_one_answer_with_screened_conversation_and_tool_data(client, monkeypatch):
+    import asyncio
+
+    from mcp.server.fastmcp import FastMCP
+    from mcp.types import CallToolResult
+
+    from services.api.viapol import catalog_workflow, domain_mcp, ingress, routing
+    from tests.test_mcp_domain import serve
+
+    configure_telegram_models()
+    name = "Alex Example"
+    ru_secret = "synthetic-private-alpha"
+    en_secret = "synthetic-private-beta"
+    tool_secret = "synthetic-private-tool"
+    date = f"{datetime.now(dialogue.MINSK).year + 1}-02-01"
+    texts = {
+        611: f"{name}. Несвиж, нас 2 {date}. api_key={ru_secret}",
+        612: f"{name}. Mir, 2 adults {date}. api_key={en_secret}",
+    }
+    correction = "Уточнение для Несвижа, теперь нас 4"
+
+    def names(fragment, *_):
+        if name in fragment:
+            offset = fragment.index(name)
+            return [(offset, offset + len(name), "PERSON")]
+        return []
+
+    def response(body):
+        data = json.loads(body["messages"][-1]["content"])
+        if "program_fragments" in data:
+            return '{"missing":"ticket_inclusion"}'
+        en = data["language"] == "en"
+        return json.dumps({"intent": "plan", "route": "Мир" if en else "Несвиж",
+                           "people": 4 if any(correction in text for text in data["fragments"]) else 2,
+                           "date_options": [{"start": date, "end": date}]})
+
+    monkeypatch.setattr(privacy, "entity_spans", names)
+    rows = [{"key": str(i), "date": date, "price": "180 BYN", "seats": "5", "route": city, "title": city,
+             "photo": "", "url": f"https://viapol.by/t{i}.htm", "cached": False, "checked": date}
+            for i, city in enumerate(("Несвиж", "Мир"))]
+    monkeypatch.setattr(dialogue.catalog, "refresh", lambda *_: rows)
+    interrupted = False
+    publish = routing.publish_turn
+
+    def interrupt_before_commit(db, case, text, config, output, **kwargs):
+        nonlocal interrupted
+        saved = publish(db, case, text, config, output, **kwargs)
+        if not interrupted and case["origin_identity"] == "611":
+            interrupted = True
+            raise RuntimeError("fixture interruption before publication commit")
+        return saved
+
+    monkeypatch.setattr(routing, "publish_turn", interrupt_before_commit)
+    with provider(monkeypatch, primary_ok=False, answer=response) as calls:
+        for seq, (chat, text) in enumerate(texts.items(), 21):
+            event = update(seq, chat, text)
+            event["message"]["from"]["language_code"] = "en" if chat == 612 else "ru"
+            client.post("/internal/telegram/public/updates", json=event).raise_for_status()
+        with store.connect() as db:
+            assert interrupted
+            cases = {row["origin_identity"]: row["id"] for row in db.execute("SELECT origin_identity,id FROM cases")}
+            assert not db.execute("SELECT 1 FROM messages WHERE case_id=%s AND author='ai'", (cases["611"],)).fetchone()
+        client.post("/internal/telegram/public/updates", json=update(23, 611, correction)).raise_for_status()
+        with store.connect() as db:
+            db.execute("UPDATE inbox SET next_attempt=now()-interval '1 second' WHERE bot='public' AND NOT done")
+        ingress.run_stream("public", "611")
+        assert client.post("/internal/telegram/public/updates", json=update(23, 611, correction)).json() == {"stored": True}
+
+        source = FastMCP("program privacy fixture", stateless_http=True, json_response=True)
+
+        @source.tool()
+        def read_program(url: str, timeout_seconds: float) -> CallToolResult:
+            return CallToolResult(content=[], structuredContent={
+                "source": url, "checked_at": datetime.now(UTC).isoformat(),
+                "data": {"title": "Программа", "included": [f"Посещение замка. api_key={tool_secret}"], "description": []},
+            })
+
+        monkeypatch.setenv("VIAPOL_MCP_SOURCE_TOKEN", "privacy-source-fixture")
+        monkeypatch.setenv("VIAPOL_MCP_DOMAIN_TOKEN", "privacy-domain-fixture")
+        with serve(source.streamable_http_app()) as network, serve(domain_mcp.build_app()[0]) as domain:
+            monkeypatch.setenv("VIAPOL_MCP_SOURCE_URL", network + "/mcp")
+            monkeypatch.setenv("VIAPOL_MCP_DOMAIN_URL", domain + "/mcp")
+            program = asyncio.run(domain_mcp.call_tool("read_program", {"url": rows[0]["url"]}, {"read_program"}, 20))
+        assert tool_secret in program.data.included[0]
+        observation = turn() | {"case_id": cases["611"]}
+        assert catalog_workflow.semantic_ticket_check(
+            observation, program, dialogue.approved_fragments, dialogue._call_model,
+        ) == "unconfirmed"
+
+    texts_sent = [body["messages"][-1]["content"] for _, _, body in calls]
+    assert not any(secret in part for part in texts_sent for secret in (name, ru_secret, en_secret, tool_secret))
+    for ident in cases.values():
+        assert any(f"<ID: {ident}>" in part for part in texts_sent)
+    for index, (_, _, body) in enumerate(calls):
+        if body["model"] == "dialogue":
+            assert calls[index + 1][2]["model"] == "reserve"
+            assert calls[index + 1][2]["messages"] == body["messages"]
+    assert "Посещение замка" in texts_sent[-1] and "program_fragments" in texts_sent[-1]
+    with store.connect() as db:
+        counts = db.execute("""
+            SELECT c.origin_identity,c.state->>'people' AS people,
+                   array_agg(m.body ORDER BY m.id) FILTER (WHERE m.author='tourist') AS original,
+                   count(*) FILTER (WHERE m.author='ai' AND m.primary_answer) AS answers
+            FROM cases c JOIN messages m ON m.case_id=c.id GROUP BY c.id ORDER BY c.origin_identity
+        """).fetchall()
+    assert counts == [{"origin_identity": "611", "people": "4", "original": [texts[611], correction], "answers": 1},
+                      {"origin_identity": "612", "people": "2", "original": [texts[612]], "answers": 1}]
+    with provider(monkeypatch, verdict="BLOCK", answer=response) as rejected:
+        assert catalog_workflow.semantic_ticket_check(
+            observation, program, dialogue.approved_fragments, dialogue._call_model,
+        ) == "unconfirmed"
+    assert [body["model"] for _, _, body in rejected] == ["privacy"]
+
+    def unavailable(*_args):
+        raise RuntimeError("fixture local screening unavailable")
+
+    monkeypatch.setattr(privacy, "entity_spans", unavailable)
+    with provider(monkeypatch, answer=response) as offline:
+        assert catalog_workflow.semantic_ticket_check(
+            observation, program, dialogue.approved_fragments, dialogue._call_model,
+        ) == "unconfirmed"
+    assert not offline
 
 
 def configure_telegram_models():

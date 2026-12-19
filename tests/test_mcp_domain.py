@@ -268,16 +268,22 @@ def test_both_levels_keep_original_snapshot_after_site_and_transport_failures(cl
 def test_live_official_catalog_through_both_levels(client, monkeypatch):
     import asyncio
     import os
+    from datetime import timedelta
+    from zoneinfo import ZoneInfo
 
     import pytest
+    from viapol_mcp.site import program_url
 
-    from services.api.viapol import domain_mcp
+    from services.airflow.dags.viapol_job_api import run_job
+    from services.api.viapol import domain_mcp, jobs
+    from services.api.viapol.app import app
     from services.mcp_sources.server import build_app
 
     if os.getenv("VIAPOL_MCP_LIVE_CATALOG") != "1":
         pytest.skip("Set VIAPOL_MCP_LIVE_CATALOG=1 for official catalog reads")
     monkeypatch.setenv("VIAPOL_MCP_SOURCE_TOKEN", "fixture-source")
     monkeypatch.setenv("VIAPOL_MCP_DOMAIN_TOKEN", "fixture-domain")
+    monkeypatch.setenv("VIAPOL_AIRFLOW_SERVICE_TOKEN", "fixture-airflow")
     sources = store.local_defaults(include_local=False)["source"]
     with store.connect() as db:
         db.execute("UPDATE settings SET value=jsonb_set(value,'{source}',%s)", (Jsonb(sources),))
@@ -306,3 +312,42 @@ def test_live_official_catalog_through_both_levels(client, monkeypatch):
         assert fallback.rows == [row.model_copy(update={"cached": True}) for row in live.rows]
         assert not fallback.complete_sources
         assert read_program(program.source) == program.model_copy(update={"cached": True})
+
+        # Read one real programme in the scheduled path, with independent snapshots in this fixture.
+        zone = ZoneInfo("Europe/Minsk")
+        daily = datetime.now(zone).replace(hour=3, minute=0, second=0, microsecond=0)
+        now = daily - timedelta(seconds=1)
+        sample = next(row for row in live.rows if row.date >= daily.date().isoformat() and row.source == sources["tours"])
+        canonical = program_url(sample.url)
+        assert canonical
+
+        class Clock(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return now.astimezone(tz)
+
+        monkeypatch.setattr(jobs, "datetime", Clock)
+        with store.connect() as db:
+            db.execute("UPDATE snapshots SET rows='[]'")
+            db.execute("UPDATE snapshots SET rows=%s WHERE source=%s", (Jsonb([sample.model_dump()]), sample.source))
+            db.execute("INSERT INTO job_ticks VALUES ('catalog',%s)", (daily - timedelta(minutes=5),))
+        with serve(app) as api:
+            monkeypatch.setenv("VIAPOL_API_URL", api)
+            with serve(build_app()[0]) as moved:
+                monkeypatch.setenv("VIAPOL_MCP_SOURCE_URL", moved + "/mcp")
+                assert run_job("programs", "scheduled__before_minsk_03", timeout=45)["result"] == "not due"
+                now = daily
+                fresh = run_job("programs", "scheduled__minsk_03", timeout=45)
+                assert fresh["result"] == {"fresh": 1, "cached": 0, "unavailable": 0}
+                assert run_job("programs", "scheduled__minsk_03", timeout=45) == fresh
+                with store.connect() as db:
+                    saved = db.execute("SELECT checked,data FROM program_snapshots WHERE url=%s", (canonical,)).fetchone()
+                assert saved and saved["checked"]
+            now += timedelta(days=1)
+            with store.connect() as db:
+                db.execute("UPDATE job_ticks SET finished=%s WHERE name='catalog'", (now - timedelta(minutes=5),))
+            assert run_job("programs", "scheduled__next_minsk_03", timeout=45)["result"] == {
+                "fresh": 0, "cached": 1, "unavailable": 0,
+            }
+            with store.connect() as db:
+                assert db.execute("SELECT checked,data FROM program_snapshots WHERE url=%s", (canonical,)).fetchone() == saved

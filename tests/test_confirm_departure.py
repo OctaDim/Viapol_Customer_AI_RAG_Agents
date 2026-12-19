@@ -122,12 +122,17 @@ def test_disappeared_departure_cannot_book_same_program_different_date(monkeypat
 
 
 def test_cached_insufficient_seats_remain_a_staff_question(monkeypatch):
+    from services.api.viapol.routing import summary
+
     profile={"route":"Несвиж","people":4,"start":START,"end":NEXT,"options":[row(START)]}
-    result=graph_turn(monkeypatch,[row(START,seats="2",cached=True),row(NEXT,cached=True)],profile,"pick:45")
+    saved = row(START, seats="2", cached=True)
+    result=graph_turn(monkeypatch,[saved,row(NEXT,cached=True)],profile,"pick:45")
     assert not result.get("handoff")
     assert result["cards"][0]["date"]==NEXT
-    assert "2030-01-01" in result["reply"]
-    assert result["profile"]["unconfirmed_departure"]["seats"]=="2"
+    assert saved["checked"] in result["reply"]
+    assert result["profile"]["unconfirmed_departure"] == saved
+    staff_note = summary({"id": 1042, "lang": "ru"}, result["profile"], "Уточнить места")
+    assert f"Желаемый выезд для проверки: {saved['title']} · {START} · {saved['checked']}" in staff_note
 
 
 def test_open_ended_availability_must_be_confirmed(monkeypatch):

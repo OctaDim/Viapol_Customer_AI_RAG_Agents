@@ -83,6 +83,7 @@ class ApiFixture:
         self.calls = []
         self.attempts = []
         self.receipts = []
+        self.replies = {}
         self.next_message_id = 1
         self.drop_receipt_once = False
         self.drop_request_once = False
@@ -164,6 +165,8 @@ class ApiFixture:
                 self.message(case, "tourist", body["text"])
                 if body["text"].startswith("pick:"):
                     self.message(case, "ai", "Запрос передан." if body["lang"] == "ru" else "Sent to staff.")
+                elif body["text"] in self.replies:
+                    self.message(case, "ai", self.replies[body["text"]])
                 else:
                     self.options[case] = self.fixture_options()
                     self.message(case, "ai", "Вот варианты." if body["lang"] == "ru" else "Here are matching trips.")
@@ -509,6 +512,36 @@ def open_website(context, servers, role, lang="ru"):
     return page, view
 
 
+@pytest.mark.parametrize("role", ["widget", "pwa"])
+@pytest.mark.parametrize("lang", ["ru", "en"])
+def test_web_package_opens_and_receives_an_answer_without_its_neighbour(browser, tmp_path, role, lang):
+    from playwright.sync_api import expect
+
+    folder = shutil.copytree(ROOT / "services" / role, tmp_path / role,
+                             ignore=shutil.ignore_patterns(".venv", "__pycache__", "*.local.toml", ".env"))
+    run_directory = tmp_path / "outside-package"
+    run_directory.mkdir()
+    port = free_port()
+    address = f"http://127.0.0.1:{port}"
+    env = {"PATH": os.defpath, "PORT": str(port), "VIAPOL_API_URL": API_ORIGIN, "VIAPOL_BIND": "127.0.0.1"}
+    fixture = ApiFixture()
+    with ExitStack() as stack, browser.new_context(service_workers="block") as context:
+        start_process(stack, [sys.executable, "-I", str(folder / "main.py")], run_directory, env)
+        wait_ready(address + "/runtime.json")
+        fixture.install(context)
+        _, view = open_website(context, {role: address}, role, lang)
+        if lang == "en":
+            send_text(view, "Your message", "Send", "Find a trip to Mir")
+            expect(view.get_by_role("log")).to_contain_text("Here are matching trips.")
+        else:
+            send_text(view, "Ваше сообщение", "Отправить", "Подберите поездку в Мир")
+            expect(view.get_by_role("log")).to_contain_text("Вот варианты.")
+        assert len(fixture.sessions) == 1 and len(fixture.calls) == 1
+        assert fixture.calls[0]["lang"] == lang
+        for asset in ("/app.js", "/style.css"):
+            assert httpx.get(address + asset, timeout=10, trust_env=False).raise_for_status().text
+
+
 def test_widget_budget_comparison_and_staff_recipient(browser, dialogue_services):
     from playwright.sync_api import expect
 
@@ -540,6 +573,8 @@ def test_replies_return_to_three_independent_original_channels(browser, dialogue
     pwa_lang = "en" if widget_lang == "ru" else "ru"
     expected_translation = {"ru": "Translated request for the employee.",
                             "en": "Перевод запроса для сотрудника."}
+    retired = re.compile("объедин|стыковк|составная цена|конвертац|детск.{0,10}тариф|"
+                         "размещение для детей|combine|currency conversion|child fare|child accommodation", re.IGNORECASE)
 
     def staff_summary(lang, size):
         label = f"Участники: {size}" if lang == "ru" else f"Group: {size}"
@@ -563,6 +598,7 @@ def test_replies_return_to_three_independent_original_channels(browser, dialogue
             expect(view.get_by_role("log").get_by_text(arrival, exact=False)).to_have_count(1, timeout=20_000)
             send_text(view, textbox, send, correction)
             expect(view.get_by_role("log").get_by_text(arrival, exact=False)).to_have_count(2, timeout=20_000)
+            expect(view.get_by_role("button", name=retired)).to_have_count(0)
             assert provider.schedule_reads > start_reads
             pick = view.get_by_role("button", name="I want to go" if en else "Хочу поехать").first
             before_pick = provider.schedule_reads
@@ -626,6 +662,9 @@ def test_replies_return_to_three_independent_original_channels(browser, dialogue
             _, reopened = open_website(context, servers, channel, lang)
             expect(reopened.get_by_role("log")).to_contain_text(reply)
         assert not any("/shown" in str(args.get("reply_markup", "")) for _, _, args in provider.sent)
+        for role in ("public", "staff"):
+            controls = [args["reply_markup"] for sender, _, args in provider.sent if sender == role and args.get("reply_markup")]
+            assert controls and not retired.search(json.dumps(controls, ensure_ascii=False))
 
 
 @pytest.mark.parametrize("language,telegram_id", [("ru", 101), ("en", 102)])
@@ -734,6 +773,9 @@ def test_widget_keeps_its_history_on_another_program_page(browser, web_servers, 
                                     else ("Подобрать поездку", "Свернуть", "Ваше сообщение", "Отправить"))
     first = "Nesvizh, please" if lang == "en" else "Хочу в Несвиж"
     second = "What about Mir?" if lang == "en" else "А что по Миру?"
+    third = "Is lunch included in the second one?" if lang == "en" else "А во втором есть обед?"
+    answer = "Which departure did you mean?" if lang == "en" else "Какой выезд вы имеете в виду?"
+    fixture.replies[third] = answer
     with browser.new_context(viewport={"width": width, "height": 800}, service_workers="block") as context:
         fixture.install(context)
         def program_page(route):
@@ -772,13 +814,28 @@ def test_widget_keeps_its_history_on_another_program_page(browser, web_servers, 
         expect(view.locator("#options img")).to_have_count(0)
         send_text(view, label, send, second)
         expect(view.get_by_role("log")).to_contain_text(second)
+        context.set_offline(True)
+        composer = view.get_by_role("textbox", name=label)
+        composer.fill(third)
+        expect(composer).to_have_value(third)
+        assert len(fixture.calls) == 2
+        send_text(view, label, send, third)
+        expect(view.locator("#pending")).to_contain_text(third)
+        fixture.drop_receipt_once = True
+        context.set_offline(False)
+        expect(view.get_by_role("log").get_by_text(answer)).to_have_count(1)
+        expect(view.locator("#pending article")).to_have_count(0)
         assert len(fixture.sessions) == 1
         assert [(call["text"], call["context"], call["lang"]) for call in fixture.calls] == [
             (first, "https://viapol.by/nesvizh.htm", lang), (second, "https://viapol.by/mir.htm", lang),
+            (third, "https://viapol.by/mir.htm", lang),
         ]
 
 
-def test_browser_origin_is_revoked_and_survives_api_and_web_relocation(browser, client, tmp_path):
+@pytest.mark.parametrize("role", ["pwa", "widget"])
+def test_browser_origin_is_revoked_and_survives_api_and_web_relocation(browser, client, tmp_path, role):
+    from playwright.sync_api import expect
+
     from services.api.viapol import store
     from services.api.viapol.app import app
     from tests.test_mcp_domain import serve
@@ -792,30 +849,31 @@ def test_browser_origin_is_revoked_and_survives_api_and_web_relocation(browser, 
         with httpx.Client(base_url=api, auth=owner, timeout=15, trust_env=False) as panel:
             revision = panel.get("/admin/config").raise_for_status().json()["revision"]
             payload = {"revision": revision, "patch": {"web": {"origins": [origin]},
-                                                       "channels": {"pwa_url": origin + "/"}}}
+                                                       "channels": {role + "_url": origin + "/"}}}
             preview = panel.post("/admin/preview", json=payload).raise_for_status().json()
             assert panel.post("/admin/apply", json=payload | {
                 "preview": preview["preview"], "password": owner[1],
             }).raise_for_status().json()["changed"]
 
     def browser_may_start_session(page, api):
-        return page.evaluate("""async url => {
+        return page.evaluate("""async ({url, role}) => {
           try {
             const response = await fetch(url, {method: 'POST', headers: {'Content-Type': 'application/json'},
-              body: JSON.stringify({channel: 'pwa', lang: 'ru'})});
+              body: JSON.stringify({channel: role, lang: 'ru'})});
             return response.ok && typeof (await response.json()).token === 'string';
           } catch (error) {
             if (error instanceof TypeError) return false;
             throw error;
           }
-        }""", api + "/v1/sessions?test=" + uuid4().hex)
+        }""", {"url": api + "/v1/sessions?test=" + uuid4().hex, "role": role})
 
     with ExitStack() as services, browser.new_context(service_workers="block") as context:
-        old = start_web_servers(services, API_ORIGIN, roles=("pwa",))["pwa"]
-        folder = shutil.copytree(ROOT / "services/pwa", tmp_path / "moved-pwa",
+        old = start_web_servers(services, API_ORIGIN, roles=(role,))[role]
+        folder = shutil.copytree(ROOT / "services" / role, tmp_path / "moved-client",
                                  ignore=shutil.ignore_patterns(".venv", "*.local.toml", ".env"))
         port = free_port()
         moved = f"http://127.0.0.1:{port}"
+        chat = moved + ("/chat" if role == "widget" else "/")
         env = dict(os.environ, PORT=str(port), VIAPOL_API_URL=API_ORIGIN, VIAPOL_BIND="127.0.0.1")
         stop = start_process(services, [sys.executable, "main.py"], folder, env)
         wait_ready(moved + "/runtime.json")
@@ -829,15 +887,29 @@ def test_browser_origin_is_revoked_and_survives_api_and_web_relocation(browser, 
             save_origin(api, moved)
             assert browser_may_start_session(moved_page, api)
             assert not browser_may_start_session(old_page, api)
+            stop()
+            stop = start_process(services, [sys.executable, "main.py"], folder, env | {"VIAPOL_API_URL": api})
+            wait_ready(moved + "/runtime.json")
+            moved_page.goto(chat)
+            send_text(moved_page, "Ваше сообщение", "Отправить", "Сообщение до переноса")
+            expect(moved_page.locator("#history .ai")).to_have_count(1, timeout=25000)
         with serve(app) as restarted_api:
             assert browser_may_start_session(moved_page, restarted_api)
             assert not browser_may_start_session(old_page, restarted_api)
             stop()
-            later_folder = shutil.copytree(folder, tmp_path / "relocated-pwa")
+            later_folder = shutil.copytree(folder, tmp_path / "relocated-client")
             start_process(services, [sys.executable, "main.py"], later_folder,
                           env | {"VIAPOL_API_URL": restarted_api})
             wait_ready(moved + "/runtime.json")
-            moved_page.goto(moved)
-            moved_page.get_by_role("textbox", name="Ваше сообщение").wait_for()
+            moved_page.goto(chat)
+            expect(moved_page.get_by_role("log")).to_contain_text("Сообщение до переноса")
+            send_text(moved_page, "Ваше сообщение", "Отправить", "Сообщение после переноса")
+            expect(moved_page.locator("#history .ai")).to_have_count(2, timeout=25000)
             assert browser_may_start_session(moved_page, restarted_api)
             assert not browser_may_start_session(old_page, restarted_api)
+    with store.connect() as db:
+        sent = db.execute("""SELECT c.origin_channel,m.case_id,m.body FROM messages m JOIN cases c ON m.case_id=c.id
+            WHERE m.author='tourist' ORDER BY m.id""").fetchall()
+    assert [row["body"] for row in sent] == ["Сообщение до переноса", "Сообщение после переноса"]
+    assert {row["origin_channel"] for row in sent} == {role}
+    assert len({row["case_id"] for row in sent}) == 1

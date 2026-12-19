@@ -5,6 +5,7 @@ import subprocess
 import sys
 from concurrent.futures import ThreadPoolExecutor
 from threading import Barrier
+from time import monotonic, sleep
 from uuid import uuid4
 
 import psycopg
@@ -118,6 +119,77 @@ def test_interrupted_import_restarts_only_on_the_paired_database(installation, m
     with store.connect() as db:
         assert store.config(db)["handoff"]["quoted_wait_minutes"]
         assert db.execute("SELECT login FROM accounts WHERE role='super'").fetchone()["login"] == "owner"
+
+
+def test_startup_recovers_after_connection_loss_and_process_exit_around_settings_commit(installation, monkeypatch):
+    dsn = installation()
+    monkeypatch.setenv("VIAPOL_DATABASE_URL", dsn)
+    env = os.environ | {"VIAPOL_DATABASE_URL": make_conninfo(dsn, application_name="fixture-settings-import")}
+    command = [sys.executable, "-m", "services.api.viapol.cli", "init"]
+
+    def wait_for(check):
+        end = monotonic() + 25
+        while monotonic() < end:
+            if value := check():
+                return value
+            sleep(0.1)
+        pytest.fail("The isolated startup did not reach the expected database state")
+
+    with monkeypatch.context() as pre_import:
+        pre_import.setattr(store, "initial_settings", lambda: pytest.fail("fixture before settings"))
+        with pytest.raises(pytest.fail.Exception, match="fixture before settings"):
+            cli.main(["init"])
+
+    with psycopg.connect(dsn, autocommit=True) as owner:
+        owner.execute("""
+            CREATE FUNCTION pause_fixture_settings() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN PERFORM pg_advisory_xact_lock(811014); RETURN NEW; END $$;
+            CREATE TRIGGER pause_fixture_settings BEFORE INSERT ON settings
+            FOR EACH ROW EXECUTE FUNCTION pause_fixture_settings();
+            SELECT pg_advisory_lock(811014)
+        """)
+        with subprocess.Popen(command, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as launcher:
+            try:
+                blocked = wait_for(lambda: owner.execute("""
+                    SELECT pid FROM pg_stat_activity WHERE datname=current_database()
+                        AND application_name='fixture-settings-import' AND %s=ANY(pg_blocking_pids(pid))
+                """, (owner.info.backend_pid,)).fetchone())
+                assert owner.execute("SELECT pg_terminate_backend(%s)", (blocked[0],)).fetchone() == (True,)
+                launcher.communicate(timeout=15)
+                assert launcher.returncode != 0
+            finally:
+                if launcher.poll() is None:
+                    launcher.kill()
+        assert owner.execute("SELECT count(*) FROM settings").fetchone() == (0,)
+        owner.execute("DROP TRIGGER pause_fixture_settings ON settings")
+
+        with subprocess.Popen(command, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as launcher:
+            try:
+                revision, initial = wait_for(lambda: owner.execute("SELECT revision,value FROM settings").fetchone())
+                assert owner.execute("SELECT count(*) FROM accounts").fetchone() == (0,)
+            finally:
+                launcher.terminate()
+                launcher.communicate(timeout=15)
+
+    first, second = (subprocess.Popen(command, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                      stderr=subprocess.PIPE, text=True) for _ in range(2))
+    try:
+        for process in (first, second):
+            process.communicate("fixture-chief\nfixture-chief-password\nfixture-chief-password\n", timeout=35)
+            assert process.returncode == 0
+    finally:
+        for process in (first, second):
+            if process.poll() is None:
+                process.kill()
+                process.communicate()
+    with store.connect() as db:
+        assert db.execute("SELECT revision,value FROM settings").fetchone() == {"revision": revision, "value": initial}
+        original = db.execute("SELECT login,password FROM accounts").fetchall()
+        assert len(original) == 1 and original[0]["login"] == "fixture-chief"
+    completed = subprocess.run(command, env=env, input="", text=True, capture_output=True, check=False, timeout=25)
+    assert completed.returncode == 0
+    with store.connect() as db:
+        assert db.execute("SELECT login,password FROM accounts").fetchall() == original
 
 
 def test_first_start_rejects_invalid_toml_and_restart_uses_saved_settings(installation, monkeypatch, tmp_path):

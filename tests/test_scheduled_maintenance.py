@@ -11,6 +11,7 @@ from starlette.applications import Starlette
 from starlette.responses import JSONResponse
 from starlette.routing import Route
 
+from services.airflow.dags.viapol_job_api import run_job
 from services.api.viapol import (
     availability,
     delivery,
@@ -20,6 +21,7 @@ from services.api.viapol import (
     routing,
     store,
 )
+from services.api.viapol.app import app
 from services.api.viapol.calendar import deadline
 from tests.test_mcp_domain import serve
 from tests.test_telegram_isolation import client as client  # noqa: PLC0414
@@ -221,6 +223,98 @@ def test_recover_scheduled_runs_once_after_airflow_gap_and_keep_saved_observatio
         with store.connect() as db:
             assert db.execute("SELECT checked FROM snapshots").fetchone()["checked"] == datetime.fromisoformat(checked)
             assert db.execute("SELECT checked FROM program_snapshots").fetchone()["checked"] == datetime.fromisoformat(checked)
+
+
+def test_airflow_receipts_keep_separate_catalog_times_at_minsk_schedule_boundaries(client, monkeypatch):
+    zone = ZoneInfo("Europe/Minsk")
+    midnight = datetime.now(zone).replace(hour=0, minute=0, second=0, microsecond=0)
+    first = midnight - timedelta(hours=11)
+    now = first
+    day = (midnight + timedelta(days=20)).date().isoformat()
+    tours = ["https://viapol.by/first.htm", "https://viapol.by/second.htm"]
+    schedules = {name: f"https://viapol.by/{name}.htm" for name in ("excursions", "tours")}
+    unavailable = set()
+    price, route = "180 BYN", "Исходный маршрут"
+    calls = []
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return now.astimezone(tz)
+
+    endpoint = FastMCP("schedule acceptance", stateless_http=True, json_response=True)
+
+    @endpoint.tool()
+    def read_schedule(url: str, timeout_seconds: float) -> CallToolResult:
+        index = list(schedules.values()).index(url)
+        calls.append(("schedule", url, now))
+        if url in unavailable:
+            return CallToolResult(content=[], isError=True)
+        return CallToolResult(content=[], structuredContent={
+            "source": url, "checked_at": now.isoformat(), "complete": True,
+            "rows": [{"url": tours[index], "date": day, "key": str(index), "title": f"Выезд {index}",
+                      "start_time": "09:00", "duration_days": 1, "seats": "5", "price": price,
+                      "price_basis": "person", "route": route, "photo": ""}],
+        })
+
+    @endpoint.tool()
+    def read_program(url: str, timeout_seconds: float) -> CallToolResult:
+        calls.append(("program", url, now))
+        if url in unavailable:
+            return CallToolResult(content=[], isError=True)
+        return CallToolResult(content=[], structuredContent={
+            "source": url, "checked_at": now.isoformat(),
+            "data": {"title": "Выезд", "included": [route], "description": []},
+        })
+
+    monkeypatch.setattr(jobs, "datetime", Clock)
+    for role in ("AIRFLOW_SERVICE", "MCP_DOMAIN", "MCP_SOURCE"):
+        monkeypatch.setenv(f"VIAPOL_{role}_TOKEN", "schedule-fixture-" + role)
+    monkeypatch.setenv("VIAPOL_MCP_REQUIRED", "1")
+    with store.connect() as db:
+        cfg = store.config(db)
+        cfg["source"] = schedules
+        assert cfg["catalog"]["programs_refresh_local_time"] == "03:00"
+        assert cfg["catalog"]["departures_refresh_minutes"] == 60
+        db.execute("UPDATE settings SET value=%s", (Jsonb(cfg),))
+
+    def tick(job, ident):
+        return run_job(job, f"scheduled__{ident}", timeout=20)["result"]
+
+    with serve(app) as api, serve(domain_mcp.build_app()[0]) as domain, serve(endpoint.streamable_http_app()) as source:
+        monkeypatch.setenv("VIAPOL_API_URL", api)
+        monkeypatch.setenv("VIAPOL_MCP_DOMAIN_URL", domain + "/mcp")
+        monkeypatch.setenv("VIAPOL_MCP_SOURCE_URL", source + "/mcp")
+        assert tick("catalog", "first")["fresh_sources"] == 2
+        assert tick("programs", "initial") == {"fresh": 2, "cached": 0, "unavailable": 0}
+        unavailable.add(schedules["tours"])
+        price = "195 BYN"
+        now = first + timedelta(hours=1) - timedelta(seconds=1)
+        assert tick("catalog", "13_59_59") == "not due"
+        now += timedelta(seconds=1)
+        partial = tick("catalog", "14_00")
+        assert (partial["fresh_sources"], partial["saved_departures"], partial["status"]) == (1, 1, "limited")
+        assert tick("catalog", "14_00") == partial
+        with store.connect() as db:
+            snapshot = {r["source"]: (r["checked"], r["rows"][0]["price"])
+                        for r in db.execute("SELECT source,checked,rows FROM snapshots")}
+            assert snapshot == {schedules["excursions"]: (now, "195 BYN"), schedules["tours"]: (first, "180 BYN")}
+        unavailable.add(tours[1])
+        now = midnight + timedelta(hours=3) - timedelta(seconds=1)
+        before = len(calls)
+        assert tick("programs", "02_59_59") == "not due" and len(calls) == before
+        route = "Опубликованный новый маршрут"
+        now += timedelta(seconds=1)
+        assert tick("programs", "03_00_waiting") == "not due"
+        assert tick("catalog", "03_00")["saved_departures"] == 1
+        result = tick("programs", "03_00")
+        assert result == {"fresh": 1, "cached": 1, "unavailable": 0}
+        assert tick("programs", "03_00") == result and tick("programs", "03_01") == "not due"
+        with store.connect() as db:
+            programs = {r["url"]: (r["checked"], r["data"]["included"])
+                        for r in db.execute("SELECT url,checked,data FROM program_snapshots")}
+            assert programs == {tours[0]: (now, [route]), tours[1]: (first, ["Исходный маршрут"])}
+        assert [seen for kind, _, seen in calls if kind == "program"] == [first, first, now, now]
 
 
 def test_delivery_attention_waits_for_failure_and_does_not_warn_about_late_replies(client):
