@@ -418,6 +418,9 @@ def calculate(case, cfg, item, *, published_profile=None, on_interpretation=None
             on_reply = reply_stream.reporter(io, origin, item)
         with catalog.report_progress(progress):
             return dialogue.build_graph(io, on_interpretation=on_interpretation, on_reply=on_reply).invoke({
+                "channel": case.get("origin_channel", item["bot"]),
+                "versions": {"context": case["snapshot"].context_version if case.get("snapshot") else 0,
+                             "selection": case["selection_version"], "assignment": case["assignment_version"]},
                 "text":text, "posted_at":posted_at, "lang":case["lang"], "profile":profile,"cfg":cfg,
                 "case_id":case["id"], "case_mode":case["mode"], "booking": booked, "conversation": case.get("conversation"), "context_read": installed, "message_id":message_id,
                 "program_context":item["event"].get("program_context"),

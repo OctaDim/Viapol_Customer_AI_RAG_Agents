@@ -13,6 +13,7 @@ from langgraph.graph import END, START, StateGraph
 from langsmith import tracing_context
 
 from . import (
+    agenda,
     catalog,
     catalog_workflow,
     company_facts,
@@ -51,6 +52,9 @@ DECISION_DATE = re.compile(
 
 
 class Turn(TypedDict, total=False):
+    channel: str
+    versions: dict
+    agenda: agenda.Agenda
     case_id: int
     case_mode: str
     message_id: int | None
@@ -112,7 +116,11 @@ class _PrivateGraph:
         # The unredacted state is local to the API, including when a deployment
         # accidentally enables tracing through its environment.
         with tracing_context(enabled=False):
-            return self._compiled.invoke(state)
+            flow = agenda.Agenda.start(state)
+            try:
+                return self._compiled.invoke(state | {"agenda": flow}, {"recursion_limit": 100})
+            finally:
+                flow.close()
 
 
 
@@ -832,9 +840,10 @@ def build_graph(db, *, on_interpretation=None, on_reply=None):
     graph.add_node('understand',interpret)
     graph.add_edge(START,'understand')
     graph.add_node('program',lambda t:questions.question(db,t))
-    graph.add_node('program_availability', lambda t: catalog_workflow.answer(
-        t, approved_fragments, _call_model, _exact_seats, _option,
-    ))
+    graph.add_node("make_plan", agenda.plan)
+    graph.add_edge("understand", "make_plan")
+    graph.add_node("finalize", agenda.ready_for_publication)
+    catalog_workflow.install(graph)
     graph.add_node('company',lambda t:questions.company(db,t))
     graph.add_node('clarify',clarify);graph.add_node('search',search);graph.add_node('choose',choose)
     graph.add_node('retired_selection', lambda t: {
@@ -848,17 +857,20 @@ def build_graph(db, *, on_interpretation=None, on_reply=None):
     graph.add_node('staff_question', staff_question)
     graph.add_node('staff',lambda t:{'handoff':True,'reply':tr(t,'Передаю вашу просьбу сотруднику Виаполя.','I’m passing your request to Viapol staff.')})
     graph.add_node('compare',lambda t:questions.compare(db,t))
-    graph.add_conditional_edges('understand',lambda t: {'plan': 'clarify', 'clarify': 'model_clarification'}.get(t['intent'], t['intent']),
+    graph.add_conditional_edges('make_plan', lambda t: t['agenda'].next_step,
                                 {k:k for k in ('clarify','choose','retired_selection','fare_decision','staff','compare','program','program_availability','company',
                                                'model_clarification','staff_question','model_unavailable')})
-    final = 'public_reply' if on_reply is not None else END
+    final = 'finalize'
     if on_reply is not None:
-        graph.add_node(final, lambda t: stream_public_reply(t, on_reply))
+        graph.add_node("public_reply", lambda t: stream_public_reply(t, on_reply))
+        graph.add_edge(final, "public_reply")
+        graph.add_edge("public_reply", END)
+    else:
         graph.add_edge(final, END)
     graph.add_conditional_edges('clarify',lambda t:'done' if t.get('reply') else 'search',{'done':final,'search':'search'})
     graph.add_conditional_edges('program',lambda t:'search' if t.get('continue_search') else 'done',
-                                {'search':'clarify','done':END})
-    for node in ('search','choose','retired_selection','fare_decision','staff','compare','program_availability','company','model_clarification','staff_question',
+                                {'search':'clarify','done':final})
+    for node in ('search','choose','retired_selection','fare_decision','staff','compare','company','model_clarification','staff_question',
                  'model_unavailable'):
         graph.add_edge(node, final)
     return _PrivateGraph(graph.compile())

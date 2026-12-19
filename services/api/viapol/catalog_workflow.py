@@ -5,9 +5,8 @@ import json
 import re
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from contextvars import copy_context
-from typing import Literal, TypedDict
+from typing import Literal
 
-from langgraph.graph import END, START, StateGraph
 from pydantic import BaseModel, ConfigDict, ValidationError
 
 from . import catalog, domain_mcp, programs, questions, tool_plan, verification
@@ -22,15 +21,6 @@ ALLOWED_TOOLS = {"read_catalog", "read_program"}
 class TicketAssessment(BaseModel):
     model_config = ConfigDict(extra="forbid")
     missing: Literal["ticket_inclusion"] | None
-
-
-class Evidence(TypedDict, total=False):
-    arrived: str
-    catalog: domain_mcp.CatalogResult
-    program: domain_mcp.ProgramObservation | None
-    ticket: Literal["included", "extra", "unconfirmed"] | None
-    confirmed: list[domain_mcp.PublishedDeparture]
-    cached: list[domain_mcp.PublishedDeparture]
 
 
 def timeout(t):
@@ -110,73 +100,107 @@ def semantic_ticket_check(t, program, approve, call_model):
     return ticket_evidence(program) or "unconfirmed"
 
 
-def answer(t, approve, call_model, exact_seats, option):
+def prepare(t):
     from .dialogue import tr
 
-    p = dict(t["profile"])
+    flow = t["agenda"]
+    p = t["profile"]
     day = p.get("start")
-    group = p.get("people")
-    if not day or p.get("end") != day or not group:
-        return {"profile": p, "reply": tr(t, "На какую дату и для скольких человек проверить места?",
-                                         "Which date and group size should I check?")}
+    if not day or p.get("end") != day or not p.get("people"):
+        flow.missing = [k for k in ("start", "people") if not p.get(k)]
+        return {"reply": tr(t, "На какую дату и для скольких человек проверить места?",
+                            "Which date and group size should I check?")}
     catalog.phase("searching")
     url = program_identity(t)
     if url is None:
-        return {"profile": p, "reply": tr(t, "Какую именно программу вы имеете в виду?",
-                                         "Which tour program do you mean?")}
+        flow.missing = ["program"]
+        return {"reply": tr(t, "Какую именно программу вы имеете в виду?", "Which tour program do you mean?")}
+    flow.evidence.update(url=url, day=day, group=p["people"])
+    proposed = list(flow.tasks.values())
+    flow.tasks = {}
+    # Bind the actual date and program to authoritative context.
+    for name, args in (("read_program", {"url": url}), ("read_catalog", {"start": day, "end": day})):
+        task = next((task for task in proposed if task.tool == name and task.arguments.items() <= args.items()), None)
+        if task:
+            flow.tasks[task.id] = task.model_copy(update={"arguments": args})
+        else:
+            flow.add(name, args)
+    flow.executor = ThreadPoolExecutor(max_workers=flow.workers)
+    for task in flow.tasks.values():
+        flow.pending[task.id] = flow.executor.submit(copy_context().run, read, t, task.tool, task.arguments)
+    return {"agenda": flow}
 
-    with ThreadPoolExecutor(max_workers=len(ALLOWED_TOOLS)) as pool:
-        pending = {
-            pool.submit(copy_context().run, read, t, "read_catalog", {"start": day, "end": day}): "catalog",
-            pool.submit(copy_context().run, read, t, "read_program", {"url": url}): "program",
-        }
 
-        def receive(_state):
-            ready, _ = wait(pending, return_when=FIRST_COMPLETED)
-            future = next(iter(ready))
-            key = pending.pop(future)
-            try:
-                received = future.result()
-            except domain_mcp.ToolResultUnavailable:
-                if key != "program":
-                    raise
-                received = None
-            return {"arrived": key, key: received}
+def receive(t):
+    flow = t["agenda"]
+    ready, _ = wait(flow.pending.values(), return_when=FIRST_COMPLETED)
+    key = next(key for key, future in flow.pending.items() if future in ready)
+    future = flow.pending.pop(key)
+    try:
+        value = future.result()
+    except domain_mcp.ToolResultUnavailable:
+        if flow.tasks[key].tool != "read_program":
+            raise
+        value = None
+    flow.completed[key] = value
+    flow.evidence["arrived"] = key
+    return {"agenda": flow}
 
-        def evaluate(state):
-            if state["arrived"] == "program":
-                program = state["program"]
-                return {"ticket": ticket_evidence(program) if program else "unconfirmed"}
-            matches = [row for row in state["catalog"].rows
-                       if row.date == day and programs.program_url(row.url) == url]
-            return {
-                "confirmed": [row for row in matches if not row.cached and (exact_seats(row.seats) or 0) >= group],
-                "cached": [row for row in matches if row.cached],
-            }
 
-        def evaluate_route(state):
-            if state["arrived"] == "program" and state.get("ticket") is None:
-                return "semantic"
-            return more_evidence()
+def evaluate(t):
+    from .dialogue import _exact_seats
 
-        def more_evidence(_state=None):
-            return "pending" if pending else "complete"
+    flow = t["agenda"]
+    state = flow.evidence
+    key = state["arrived"]
+    value = flow.completed[key]
+    flow.next_step = "receive" if flow.pending else "answer"
+    if flow.tasks[key].tool == "read_program":
+        state["program"] = value
+        state["ticket"] = ticket_evidence(value) if value else "unconfirmed"
+        if value:
+            flow.sources[key] = [(value.source, value.checked_at)]
+        if state["ticket"] is None:
+            flow.next_step = "semantic"
+    else:
+        matches = [row for row in value.rows if row.date == state["day"] and programs.program_url(row.url) == state["url"]]
+        state["confirmed"] = [row for row in matches if not row.cached and (_exact_seats(row.seats) or 0) >= state["group"]]
+        state["cached"] = [row for row in matches if row.cached]
+        flow.sources[key] = [(row.source, row.checked) for row in matches]
+    return {"agenda": flow}
 
-        graph = StateGraph(Evidence)
-        graph.add_node("receive", receive)
-        graph.add_node("evaluate", evaluate)
-        graph.add_node("semantic", lambda state: {
-            "ticket": semantic_ticket_check(t, state["program"], approve, call_model),
-        })
-        graph.add_edge(START, "receive")
-        graph.add_edge("receive", "evaluate")
-        routes = {"pending": "receive", "complete": END}
-        graph.add_conditional_edges("evaluate", evaluate_route, routes | {"semantic": "semantic"})
-        graph.add_conditional_edges("semantic", more_evidence, routes)
-        evidence = graph.compile().invoke({})
 
+def semantic(t):
+    from .dialogue import _call_model, approved_fragments
+
+    flow = t["agenda"]
+    state = flow.evidence
+    state["ticket"] = semantic_ticket_check(t, state["program"], approved_fragments, _call_model)
+    flow.next_step = "receive" if flow.pending else "answer"
+    return {"agenda": flow}
+
+
+def install(graph):
+    graph.add_node("program_availability", prepare)
+    graph.add_node("receive", receive)
+    graph.add_node("evaluate", evaluate)
+    graph.add_node("semantic", semantic)
+    graph.add_node("answer", answer)
+    graph.add_conditional_edges("program_availability", lambda t: "finalize" if t.get("reply") else "receive")
+    graph.add_edge("receive", "evaluate")
+    for node in ("evaluate", "semantic"):
+        graph.add_conditional_edges(node, lambda t: t["agenda"].next_step)
+    graph.add_edge("answer", "finalize")
+
+
+def answer(t):
+    from .dialogue import _option, tr
+
+    evidence = t["agenda"].evidence
+    p = dict(t["profile"])
+    url, day = evidence["url"], evidence["day"]
     program = evidence["program"]
-    cards = [option(row.model_dump(), p) for row in evidence["confirmed"]]
+    cards = [_option(row.model_dump(), p) for row in evidence["confirmed"]]
     questions.record_list(p, cards)
     if program:
         details = "\n".join([*program.data.included, *program.data.description[:1]])

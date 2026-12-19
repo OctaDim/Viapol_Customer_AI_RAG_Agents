@@ -1,0 +1,96 @@
+"""Follow a validated proposal through the common graph and the MCP boundary."""
+
+import json
+from uuid import uuid4
+
+import pytest
+from psycopg.types.json import Jsonb
+
+from services.api.viapol import dialogue, domain_mcp, store
+from tests.test_case_context import client as client  # noqa: PLC0414
+from tests.test_case_context import tools as tools  # noqa: PLC0414
+from tests.test_model_privacy import configure_telegram_models
+from tests.test_telegram_isolation import update
+from tests.test_web_journey import new_session
+
+DAY = "2032-01-03"
+URL = "https://viapol.by/nesvizh.htm"
+STAMP = "2031-12-25T11:00:00+03:00"
+
+
+def observation(day=DAY, seats="2"):
+    return domain_mcp.CatalogResult.model_validate({"rows": [{
+        "key": "7", "title": "Несвиж", "url": URL, "date": day, "seats": seats,
+        "price": "180 BYN", "cached": False, "source": URL, "checked": STAMP, "route": "Несвиж",
+    }], "complete_sources": [URL]})
+
+
+def channel_session(client, channel, lang):
+    if channel == "telegram":
+        with store.connect() as db:
+            ident = store.channel_case(db, channel, "51", lang)["id"]
+
+        def send(number, text):
+            assert client.post("/internal/telegram/public/updates", json=update(number, 51, text)).is_success
+    else:
+        ident, headers = new_session(client, channel, lang)
+
+        def send(number, text):
+            assert client.post("/v1/messages", headers=headers, json={
+                "case": ident, "lang": lang, "text": text, "operation": str(uuid4()),
+            }).is_success
+    return ident, send
+
+
+@pytest.mark.parametrize("channel", ["telegram", "pwa", "widget"])
+@pytest.mark.parametrize("lang", ["ru", "en"])
+def test_one_graph_from_discovery_to_published_answer(client, tools, monkeypatch, channel, lang):
+    configure_telegram_models()
+    ident, send = channel_session(client, channel, lang)
+    with store.connect() as db:
+        db.execute("UPDATE cases SET state=%s WHERE id=%s",
+                   (Jsonb({"chosen": {"url": URL, "title": "Несвиж", "route": "Несвиж"}}), ident))
+    events = []
+    flows = []
+    invoke = dialogue._PrivateGraph.invoke
+    call_tool = domain_mcp.call_tool
+
+    def trace(self, turn):
+        result = invoke(self, turn)
+        flows.append(result["agenda"])
+        return result
+
+    async def call(name, args, *rest, **kw):
+        events.append(name)
+        return await call_tool(name, args, *rest, **kw)
+
+    def model(settings, role, instruction, content):
+        if role == "controller":
+            return "SAFE"
+        payload = json.loads(content)
+        assert {"read_catalog", "read_program"} <= {tool["name"] for tool in payload["available_tools"]}
+        events.append("plan")
+        return json.dumps({"intent": "plan", "people": 2, "date_options": [{"start": DAY, "end": DAY}],
+                           "tasks": [{"id": "places", "tool": "read_catalog", "arguments": {"start": DAY, "end": DAY}},
+                                     {"id": "details", "tool": "read_program", "arguments": {"url": URL}}]})
+
+    monkeypatch.setattr(dialogue._PrivateGraph, "invoke", trace)
+    monkeypatch.setattr(domain_mcp, "call_tool", call)
+    monkeypatch.setattr(dialogue, "_call_model", model)
+    monkeypatch.setattr(dialogue.privacy, "entity_spans", lambda *args: [])
+    monkeypatch.setattr(domain_mcp, "catalog_for_period", lambda query: observation())
+    monkeypatch.setattr(domain_mcp, "published_program", lambda query: domain_mcp.ProgramObservation.model_validate({
+        "source": URL, "checked_at": STAMP, "cached": False,
+        "data": {"title": "Несвиж", "included": ["Admission included"], "description": []},
+    }))
+    send(1, "Что входит и есть ли два места 2032-01-03?" if lang == "ru" else "What is included and are there two seats on 2032-01-03?")
+    assert events[:2] == ["read_case_context", "plan"]
+    assert set(events[2:-1]) == {"read_program", "read_catalog"}
+    assert events[-1] == "update_case_context"
+    flow, = flows
+    assert flow.request and flow.context and flow.channel == channel
+    assert set(flow.completed) == {"details", "places"} and not flow.pending
+    assert flow.sources["details"] == [(URL, STAMP)]
+    assert flow.next_step == "publish"
+    with store.connect() as db:
+        assert db.execute("SELECT count(*) AS n FROM messages WHERE author='ai' AND primary_answer").fetchone()["n"] == 1
