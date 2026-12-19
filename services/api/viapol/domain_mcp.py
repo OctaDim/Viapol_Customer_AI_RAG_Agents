@@ -33,6 +33,7 @@ from . import (
     programs,
     source_mcp,
     store,
+    verification,
 )
 
 
@@ -108,6 +109,7 @@ class CatalogResult(MCPModel):
 
 
 class DepartureReference(MCPModel):
+    binding: verification.Binding | None = None
     url: str
     date: DepartureDate
     start_time: str = ""
@@ -121,6 +123,8 @@ class DepartureReference(MCPModel):
 
 
 class RecheckResult(CatalogResult):
+    verification_id: str | None = None
+    reservation: bool = False
     match: PublishedDeparture | None
     ambiguous: bool
 
@@ -159,11 +163,16 @@ def published_program(query: ProgramQuery) -> ProgramObservation:
 
 
 def rechecked_departure(reference: DepartureReference) -> RecheckResult:
+    verification.check_request(reference)
     result = catalog_for_period(CatalogQuery())
     matches = catalog.matching_departures(result.model_dump()["rows"], reference.model_dump())
-    return RecheckResult.model_validate(result.model_dump() | {
+    observation = RecheckResult.model_validate(result.model_dump() | {
         "match": matches[0] if len(matches) == 1 else None, "ambiguous": len(matches) > 1,
     })
+    if proof := verification.check_request(reference, observation):
+        observation.verification_id = proof.id
+        observation.reservation = proof.reservation
+    return observation
 
 
 def build_app():
@@ -247,14 +256,16 @@ def build_app():
                               successful=ok, matching_fragments=matches)
 
     @server.tool()
-    async def recheck_departure(url: str, date: DepartureDate, start_time: str = "") -> RecheckResult:
+    async def recheck_departure(url: str, date: DepartureDate, start_time: str = "",
+                                binding: verification.Binding | None = None) -> RecheckResult:
         """Refresh the official timetable and resolve exactly the selected program, day and start time."""
-        return await asyncio.to_thread(rechecked_departure, DepartureReference(url=url, date=date, start_time=start_time))
+        return await asyncio.to_thread(rechecked_departure, DepartureReference(url=url, date=date, start_time=start_time, binding=binding))
 
     @server.tool()
-    async def handoff_case(case: int, bot: str, sequence: str, ticket: str) -> handoff_mcp.HandoffReceipt:
+    async def handoff_case(case: int, bot: str, sequence: str, ticket: str,
+                           verification_id: str | None = None) -> handoff_mcp.HandoffReceipt:
         """Commit a handoff already authorized by the API for the current tourist operation."""
-        command = handoff_mcp.HandoffKey.model_validate({"case": case, "bot": bot, "sequence": sequence, "ticket": ticket})
+        command = handoff_mcp.HandoffKey.model_validate({"case": case, "bot": bot, "sequence": sequence, "ticket": ticket, "verification_id": verification_id})
         return await asyncio.to_thread(handoff_mcp.execute, command)
 
     return protected_app(server, "DOMAIN"), server.settings

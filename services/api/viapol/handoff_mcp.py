@@ -14,6 +14,7 @@ from .delivery import CASE_NOT_EXPIRED, retention_parameters
 
 
 class HandoffKey(MCPModel):
+    verification_id: str | None = Field(default=None, pattern=r"^[0-9a-f]{32}$")
     case: int = Field(gt=0, lt=2**63)
     bot: Literal["web", "public"]
     sequence: str = Field(pattern=r"^[0-9]{1,20}$")
@@ -43,13 +44,14 @@ class HandoffStage(MCPModel):
 
 
 def prepare(case, item, turn, bump, pending, fragment, delayed):
-    key = HandoffKey(case=case["id"], bot=item["bot"], sequence=item["seq"], ticket=uuid4().hex)
+    key = HandoffKey(case=case["id"], bot=item["bot"], sequence=item["seq"], ticket=uuid4().hex,
+                     verification_id=turn.get("verification_id"))
     prepared = HandoffStage(
         ticket=key.ticket, attempt=str(item["attempt_id"]), version=case["assignment_version"], selection=case["selection_version"],
         mode=case["mode"], profile=case["state"], bump_selection=bump, query=pending[0] if pending else None,
         fragment=fragment, delayed=delayed, probe_ok=bool(pending and not delayed and pending[1].result()),
         turn={field: turn[field] for field in ("profile", "reply", "actions", "primary_answer", "intent",
-                                               "handoff", "handoff_request", "cards", "card_evidence", "fact_candidates", "company_reply", "same_search") if field in turn},
+                                               "handoff", "handoff_request", "cards", "card_evidence", "fact_candidates", "company_reply", "same_search", "verification_id") if field in turn},
     )
     return key, prepared
 
@@ -70,25 +72,6 @@ def authorize(db, case, item):
     return item["stream_key"] == str(case["id"]) and case["origin_identity"] == identity and bool(db.execute("""
         SELECT 1 FROM web_sessions WHERE identity=%s AND channel=%s FOR SHARE
     """, (identity, case["origin_channel"])).fetchone())
-
-
-def verify_reservation(case, item, prepared):
-    text = item["work_text"]
-    if not text.startswith(("pick:", "/fare accept ")):
-        return
-    chosen = prepared.turn["profile"].get("chosen")
-    if text.startswith("pick:"):
-        raw = text.removeprefix("pick:")
-        previous = next((card for name in ("options", "previous_options")
-                         for card in case["state"].get(name, []) if card["key"] == raw), None)
-    else:
-        fare = case["state"].get("fare_change") or {}
-        previous = fare.get("current") if text == "/fare accept " + str(fare.get("token")) else None
-    if not chosen or not previous or any(chosen.get(field) != previous.get(field) for field in ("url", "date", "price")):
-        raise ToolError("Selected departure could not be verified for handoff")
-    if ((previous.get("start_time") and chosen.get("start_time") != previous["start_time"])
-            or chosen.get("price_basis", "unknown") != previous.get("price_basis", "unknown")):
-        raise ToolError("Selected departure conditions have changed")
 
 
 def publish(db, cfg, case, item, prepared):
@@ -124,7 +107,7 @@ def publish(db, cfg, case, item, prepared):
 
 
 def execute(key):
-    from . import ingress
+    from . import ingress, verification
 
     with store.connect() as db:
         store.require_operational(db)
@@ -138,7 +121,7 @@ def execute(key):
         if not case or not item or not authorize(db, case, item):
             raise ToolError("Handoff is unavailable for this conversation")
         receipt = item["event"].get("staff_handoff_receipt", {})
-        if item["done"] and receipt.get("ticket") == key.ticket:
+        if item["done"] and receipt.get("ticket") == key.ticket and receipt.get("verification_id") == key.verification_id:
             return handoff_receipt(db, receipt)
         data = item["event"].get("staff_handoff", {})
         if item["done"] or item["failed"] or not item["held"] or data.get("ticket") != key.ticket or (
@@ -150,14 +133,14 @@ def execute(key):
             case["assignment_version"], case["selection_version"], case["mode"], case["state"],
         ) or case["mode"] == "human":
             raise ToolError("The conversation changed before handoff")
-        verify_reservation(case, item, prepared)
+        verification.require(case, item, prepared, key)
         query_id = publish(db, cfg, case, item, prepared)
         transfer = db.execute("SELECT id FROM transfers WHERE case_id=%s ORDER BY opened DESC,id DESC LIMIT 1",
                               (case["id"],)).fetchone()
         if not transfer:
             raise ToolError("Handoff could not be recorded")
-        receipt = {"ticket": key.ticket, "transfer": str(transfer["id"]), "knowledge_query": str(query_id) if query_id else None}
-        db.execute("UPDATE inbox SET event=(event-'staff_handoff') || %s WHERE bot=%s AND seq=%s",
+        receipt = {"ticket": key.ticket, "verification_id": key.verification_id, "transfer": str(transfer["id"]), "knowledge_query": str(query_id) if query_id else None}
+        db.execute("UPDATE inbox SET event=(event-'staff_handoff'-'departure_proof') || %s WHERE bot=%s AND seq=%s",
                    (Jsonb({"staff_handoff_receipt": receipt}), key.bot, key.sequence))
         ingress.complete(db, item)
         return handoff_receipt(db, receipt)

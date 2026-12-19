@@ -379,7 +379,7 @@ def update(command):
             knowledge_query=str(query) if query else None,
         )
         db.execute(
-            "UPDATE inbox SET event=(event-'context_stage') || %s WHERE bot=%s AND seq=%s",
+            "UPDATE inbox SET event=(event-'context_stage'-'departure_proof') || %s WHERE bot=%s AND seq=%s",
             (Jsonb({"context_receipt": receipt.model_dump()}), command.bot, command.sequence),
         )
         ingress.complete(db, item)
@@ -407,6 +407,10 @@ def authorized_reads(case, item):
         yield
     finally:
         _active.reset(token)
+
+
+def active_turn():
+    return _active.get()
 
 
 def check_active():

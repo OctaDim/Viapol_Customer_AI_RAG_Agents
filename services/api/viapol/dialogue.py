@@ -70,6 +70,7 @@ class Turn(TypedDict, total=False):
     reply: str
     cards: list
     chosen: dict
+    verification_id: str | None
     handoff: bool
     handoff_request: str
     booking_confirmed: bool
@@ -792,6 +793,14 @@ def build_graph(db, *, on_interpretation=None, on_reply=None):
                 {"text": tr(t, "Согласен на передачу", "Agree and contact staff"), "action": "/fare accept " + token},
                 {"text": tr(t, "Вернуться к подбору", "Back to search"), "action": "/fare back " + token},
             ]}
+        proof = observed.verification_id if source_mcp.enabled() else None
+        if proof and not observed.reservation:
+            p.pop("chosen", None)
+            p["unconfirmed_departure"] = current
+            request = tr(t, "Уточнить наличие мест на выбранный выезд.", "Check availability for this departure.")
+            reply = tr(t, "Места не подтверждены. Передаю вопрос сотруднику. Последняя проверка — ",
+                       "Availability is unconfirmed. I’ll ask staff to check. Last checked at ") + current["checked"]
+            return {"profile": p, "verification_id": proof, "handoff": True, "handoff_request": request, "reply": reply}
         p["chosen"] = card
         p.pop("agreed_fare_change", None)
         p.pop("unconfirmed_departure", None)
@@ -802,7 +811,7 @@ def build_graph(db, *, on_interpretation=None, on_reply=None):
         if _exact_seats(card["seats"]) is None or card.get("cached"):
             reply += tr(t, " Актуальное точное число мест уточнит сотрудник.",
                         " Staff will verify the current exact number of places.")
-        return {"profile": p, "handoff": True, "reply": reply}
+        return {"profile": p, "verification_id": proof, "handoff": True, "reply": reply}
 
     def fare_decision(t):
         p = dict(t["profile"])
@@ -813,7 +822,7 @@ def build_graph(db, *, on_interpretation=None, on_reply=None):
         if action == "back":
             return search(t | {"profile": p})
         result = choose(t | {"profile": p, "text": "pick:" + pending["current"]["key"]}, pending["current"])
-        if result.get("handoff"):
+        if result.get("handoff") and result["profile"].get("chosen"):
             result["profile"]["agreed_fare_change"] = {"previous": pending["previous"], "current": pending["current"]}
             result["handoff_request"] = tr(t, "Передача выбранного выезда по новой цене согласована.",
                                             "The tourist agreed to send the departure to staff at the updated fare.")

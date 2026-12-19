@@ -10,7 +10,7 @@ from typing import Literal, TypedDict
 from langgraph.graph import END, START, StateGraph
 from pydantic import BaseModel, ConfigDict, ValidationError
 
-from . import catalog, domain_mcp, programs, questions, tool_plan
+from . import catalog, domain_mcp, programs, questions, tool_plan, verification
 
 TICKET = re.compile(r"входн\w*\s+билет\w*|admission(?:\s+ticket)?|entrance\s+ticket", re.IGNORECASE)
 INCLUDED = re.compile(r"включ[её]н\w*|вход(?:ит|ят)\s+в\s+стоимость|included|includes", re.IGNORECASE)
@@ -44,6 +44,8 @@ def read(t, name, arguments):
 
 def recheck(t, previous):
     reference = {key: previous[key] for key in ("url", "date", "start_time") if key in previous}
+    if binding := verification.binding_for(previous):
+        reference["binding"] = binding.model_dump()
     return asyncio.run(domain_mcp.call_tool("recheck_departure", reference, {"recheck_departure"}, timeout(t)))
 
 
