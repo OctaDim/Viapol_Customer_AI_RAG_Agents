@@ -603,6 +603,15 @@ def test_admin_import_browser_round_trip(panel, width):
         recommended = page.get_by_role("spinbutton", name="Максимальное число вариантов в подборке")
         expect(recommended).to_be_visible()
         expect(recommended).to_have_value(str(current["itinerary"]["recommended_options"]))
+        for label, key in (
+            ("Лимит вызовов MCP на реплику", "dialogue_mcp_calls"),
+            ("Лимит обращений к диалоговой модели", "dialogue_model_calls"),
+            ("Одновременные чтения для одной реплики", "dialogue_parallel_reads"),
+            ("Повторы предложения без новых данных", "dialogue_repeats"),
+        ):
+            control = page.get_by_role("spinbutton", name=label)
+            expect(control).to_be_visible()
+            expect(control).to_have_value(str(current["itinerary"][key]))
         page.get_by_text("Доставка и соединения", exact=True).click()
         caption = page.get_by_role("spinbutton", name="Максимальная длина подписи к фото в Telegram")
         expect(caption).to_be_visible()

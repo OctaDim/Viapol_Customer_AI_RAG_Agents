@@ -6,7 +6,7 @@ from typing import Annotated
 
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 
-from . import case_context
+from . import case_context, turn_limits
 
 Detail = Annotated[str, StringConstraints(strip_whitespace=True, min_length=2, max_length=120)]
 
@@ -83,7 +83,7 @@ def ask(turn, reason, *, evidence="", prefix="", actions=None):
         if safe is not None:
             content = json.dumps({"language": turn["lang"], "task": reason, "fragments": safe}, ensure_ascii=False)
             for role in ("primary", "fallback"):
-                reply = _call_model(turn["cfg"], role, INSTRUCTION, content)
+                reply = turn_limits.invoke(_call_model, turn["cfg"], role, INSTRUCTION, content)
                 if not reply:
                     continue
                 try:

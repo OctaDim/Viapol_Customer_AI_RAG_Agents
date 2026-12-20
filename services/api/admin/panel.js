@@ -138,6 +138,10 @@ const fieldNames = {
   webhook_url: 'Публичный HTTPS-адрес webhook',
   min_gap_minutes: 'Минимальный интервал между экскурсиями',
   recommended_options: 'Максимальное число вариантов в подборке',
+  dialogue_mcp_calls: 'Лимит вызовов MCP на реплику',
+  dialogue_model_calls: 'Лимит обращений к диалоговой модели',
+  dialogue_parallel_reads: 'Одновременные чтения для одной реплики',
+  dialogue_repeats: 'Повторы предложения без новых данных',
   photo_caption_characters: 'Максимальная длина подписи к фото в Telegram',
 };
 const fieldHelp = {

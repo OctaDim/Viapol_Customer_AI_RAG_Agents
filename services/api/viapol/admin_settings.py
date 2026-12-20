@@ -163,6 +163,11 @@ def validate(incoming, old, *, replace):
             if type(value) not in expected_types:
                 conflict(current, "Недопустимый тип значения")
                 continue
+            if path == ("itinerary",) and key.startswith("dialogue_"):
+                minimum = {"dialogue_mcp_calls": 3, "dialogue_repeats": 0}.get(key, 1)
+                if value < minimum:
+                    conflict(current, f"Минимальное значение — {minimum}")
+                    continue
             if type(value) is float and not math.isfinite(value):
                 conflict(current, "Нужно конечное число")
             if isinstance(value, (int, float)) and not isinstance(value, bool) and value < 0:

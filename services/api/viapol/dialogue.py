@@ -23,6 +23,7 @@ from . import (
     questions,
     source_mcp,
     telegram_intent,
+    turn_limits,
 )
 
 ROUTES = {"несвиж": "Несвиж", "nesvizh": "Несвиж", "мир": "Мир", "mir": "Мир",
@@ -120,11 +121,39 @@ class _PrivateGraph:
         # The unredacted state is local to the API, including when a deployment
         # accidentally enables tracing through its environment.
         with tracing_context(enabled=False):
-            flow = agenda.Agenda.start(state)
-            try:
-                return self._compiled.invoke(state | {"agenda": flow}, {"recursion_limit": 100})
-            finally:
-                flow.close()
+            if turn_limits.active.get() is None:
+                with turn_limits.scope(state["cfg"]):
+                    return self._run(state)
+            return self._run(state)
+
+    def _run(self, state):
+        flow = agenda.Agenda.start(state)
+        try:
+            return self._compiled.invoke(state | {"agenda": flow}, {"recursion_limit": 100})
+        except turn_limits.Reached:
+            return limited_answer(state, flow)
+        finally:
+            flow.close()
+
+
+def limited_answer(state, flow):
+    flow.next_step = "publish"
+    flow.missing.append("remaining evidence")
+    parts = []
+    program = flow.evidence.get("program")
+    if program:
+        parts.extend([program.data.title, *program.data.included, *program.data.description[:1]])
+        if program.cached:
+            parts.append(tr(state, "Последняя проверка — ", "Last checked on ") + program.checked_at)
+    for row in flow.evidence.get("confirmed", []):
+        parts.append(tr(state, f"На {row.date} свободных мест — {row.seats}.",
+                        f"Available places on {row.date} — {row.seats}."))
+    parts.append(tr(state, "Остальные сведения проверить не удалось. Сотрудник может помочь с уточнением.",
+                    "I could not verify all the details. A member of staff can help."))
+    return state | {"intent": "plan", "agenda": flow, "profile": flow.evidence.get("preferences", state["profile"]),
+                    "reply": "\n".join(parts),
+                    "actions": [{"text": tr(state, "Поговорить с сотрудником", "Talk to Viapol staff"),
+                                 "action": "/staff"}]}
 
 
 
@@ -255,7 +284,7 @@ def consult_model(t, missing):
                    "Use only approved trip context. Do not quote personal data, invent prices, "
                    "availability or facts, or confirm bookings.")
     for role in ("primary", "fallback"):
-        reply = _call_model(t["cfg"], role, instruction, content)
+        reply = turn_limits.invoke(_call_model, t["cfg"], role, instruction, content)
         if reply:
             return reply
     return None
@@ -298,7 +327,7 @@ def interpret_telegram(t):
             request["available_tools"] = catalog_workflow.definitions(t)
         content = json.dumps(request, ensure_ascii=False)
         for role in ("primary", "fallback"):
-            answer = _call_model(t["cfg"], role, telegram_intent.INSTRUCTION, content)
+            answer = turn_limits.invoke(_call_model, t["cfg"], role, telegram_intent.INSTRUCTION, content)
             if answer and (result := telegram_intent.apply(
                     answer, profile, dates[-1], ROUTES, independent_profile=t.get("published_profile"),
                     contact=callback_contact, definitions=request.get("available_tools", []))):
@@ -750,8 +779,12 @@ def build_graph(db, *, on_interpretation=None, on_reply=None):
                                     f" {shortage['seats']} places on {day}. A matching departure is on {cards[0]['date']}.")
         result = {"profile": p, "cards": cards, "reply": reply}
         if cards and db is not None and "company_facts" in t["cfg"]:
-            result["card_evidence"] = questions.published_details(db, t, cards, scheduled_cards=True)
-            result["fact_candidates"] = company_facts.read(t)
+            try:
+                result["card_evidence"] = questions.published_details(db, t, cards, scheduled_cards=True)
+                result["fact_candidates"] = company_facts.read(t)
+            except turn_limits.Reached:
+                result["reply"] += tr(t, " Дополнительные условия проверить не удалось.",
+                                      " Additional details could not be verified.")
         return result
 
     def choose(t, previous=None):

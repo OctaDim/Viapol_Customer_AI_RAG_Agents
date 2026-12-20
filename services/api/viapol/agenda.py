@@ -5,6 +5,7 @@ from contextvars import copy_context
 from dataclasses import dataclass, field
 from time import monotonic
 
+from . import turn_limits
 from .tool_plan import Proposal
 
 
@@ -24,10 +25,20 @@ class Agenda:
     missing: list[str] = field(default_factory=list)
     evidence: dict = field(default_factory=dict)
     next_step: str = "understand"
-    remaining_calls: int = 12
-    remaining_models: int = 4
-    workers: int = 4
     executor: ThreadPoolExecutor | None = None
+    budget: turn_limits.Budget = field(default_factory=lambda: turn_limits.Budget({}))
+
+    @property
+    def remaining_calls(self):
+        return self.budget.remaining_calls
+
+    @property
+    def remaining_models(self):
+        return self.budget.remaining_models
+
+    @property
+    def workers(self):
+        return self.budget.parallel
 
     @classmethod
     def start(cls, turn):
@@ -36,7 +47,8 @@ class Agenda:
         timeout = cfg.get("timeouts", {}).get("viapol_website_seconds", 10)
         return cls(turn.get("message_id") or 0, versions.get("context", 0), versions.get("selection", 0),
                    versions.get("assignment", 0), turn.get("channel", "telegram" if turn.get("telegram") else "web"),
-                   monotonic() + timeout * (len(cfg.get("source", {})) + 1))
+                   monotonic() + timeout * (len(cfg.get("source", {})) + 1),
+                   budget=turn_limits.active.get() or turn_limits.Budget(cfg))
 
     def add(self, name, args, dependencies=()):
         key = name
@@ -57,14 +69,15 @@ class Agenda:
         for task in self.ready()[:self.workers - len(self.pending)]:
             self.pending[task.id] = self.executor.submit(copy_context().run, execute, task)
         if not self.pending and len(self.completed) != len(self.tasks):
-            raise ValueError("No eligible next task")
+            raise turn_limits.Reached()
 
     def receive(self):
         ready, _ = wait(self.pending.values(), return_when=FIRST_COMPLETED, timeout=max(0, self.deadline - monotonic()))
         if not ready:
-            raise TimeoutError("Dialogue read deadline reached")
+            raise turn_limits.Reached()
         key = next(key for key, future in self.pending.items() if future in ready)
         self.completed[key] = self.pending.pop(key).result()
+        self.budget.progress(self.completed[key])
         return key
 
     def decide(self):
@@ -84,7 +97,10 @@ class Agenda:
 def plan(turn):
     flow = turn["agenda"]
     flow.definitions = turn.get("available_tools", [])
+    flow.evidence["preferences"] = turn["profile"]
     flow.tasks = {task.id: task for task in turn.get("tasks", [])}
+    if turn["intent"] not in ("staff", "staff_question", "choose", "fare_decision"):
+        flow.budget.proposals(flow.tasks.values())
     names = {task.tool for task in flow.tasks.values()}
     intent = turn["intent"]
     # Mandatory confirmations and user actions cannot be replaced by proposals.

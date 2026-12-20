@@ -19,6 +19,7 @@ from . import (
     routing,
     source_mcp,
     store,
+    turn_limits,
 )
 
 SEARCH_FIELDS = ("route", "start", "end", "date_options", "people", "party_sizes",
@@ -486,6 +487,12 @@ def execute(item):
             return True
         cfg=store.config(db)
         retry = case_context.resume(db, case, saved) if source_mcp.enabled() else None
+    with turn_limits.scope(cfg, saved if source_mcp.enabled() else None):
+        return execute_dialogue(item, case, cfg, deferred, retry)
+
+
+def execute_dialogue(item, case, cfg, deferred, retry):
+    case_id = case["id"]
     if retry:
         return commit_context(cfg, item, retry)
     use_context = source_mcp.enabled()
@@ -578,6 +585,11 @@ def execute(item):
                         and knowledge.subject(item['work_text']) != 'meeting'):
                     turn['reply'] = excerpt
                     turn['handoff'] = False
+                elif turn.get("company_reply"):
+                    # Only replace the generic company introduction. Publication
+                    # appends the facts still authorized under the settings lock.
+                    turn["reply"] = excerpt
+                    turn["company_reply"] = False
                 elif excerpt and excerpt not in turn["reply"]:
                     turn["reply"] += "\n" + excerpt
             revisions_for_staff = current["mode"] == "waiting" and routing.waiting_terms_changed(current["state"], turn["profile"])

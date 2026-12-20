@@ -1,2 +1,7 @@
 [itinerary]
 recommended_options = 3
+# На реплику, включая чтение контекста и запись результата.
+dialogue_mcp_calls = 12
+dialogue_model_calls = 4
+dialogue_parallel_reads = 4
+dialogue_repeats = 1

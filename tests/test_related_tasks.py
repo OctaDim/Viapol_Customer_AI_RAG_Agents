@@ -121,3 +121,28 @@ def test_comparison_seats_and_meeting(client, tools, monkeypatch, mode):
     else:
         assert events.index("resolved") < events.index("search_knowledge") < events.index("compared")
         assert answer.count("у вокзала") == (1 if mode == "quick" else 0)
+
+
+def test_publication_keeps_both_approved_company_fact_and_departure_detail(client, tools, monkeypatch):
+    ident, send = channel_session(client, "widget", "en")
+    with store.connect() as db:
+        cfg = store.config(db)
+        cfg["knowledge_base"].update(enabled=True, api_url="https://example.org/kb")
+        db.execute("UPDATE settings SET value=%s", (Jsonb(cfg),))
+        chosen = observation().rows[0].model_dump()
+        db.execute("UPDATE cases SET state=%s WHERE id=%s", (Jsonb({"chosen": chosen}), ident))
+
+    async def observe(cfg, query, progress):
+        return SearchResult.model_validate({
+            "available": True, "started_at": STAMP, "elapsed_seconds": 0.01,
+            "fragments": [{"route": "Несвиж", "departure": DAY, "text": "Meeting point at the station.",
+                           "document_id": "DOC-22", "title": "internal.pdf"}]})
+
+    install(monkeypatch, lambda *_: {"intent": "company", "tasks": [
+        {"id": "company", "tool": "read_facts", "arguments": {}},
+        {"id": "meet", "tool": "search_knowledge", "arguments": {"question": "meeting point"}}]})
+    monkeypatch.setattr(domain_mcp, "knowledge_observation", observe)
+    send(1, "How long has Viapol been running tours and where is the meeting point for ours?")
+    answer, = state(ident)[1]
+    assert answer.count("1992") == answer.count("at the station") == 1
+    assert "internal.pdf" not in answer and "DOC-22" not in answer

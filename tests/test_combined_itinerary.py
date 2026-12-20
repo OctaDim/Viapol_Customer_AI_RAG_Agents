@@ -91,7 +91,8 @@ def test_migration_retires_active_selection_and_preserves_bookings_and_reply_sco
                 "departure": chosen,
             }
             cfg = store.config(db)
-            assert cfg["itinerary"] == {"recommended_options": 3}
+            assert cfg["itinerary"] == store.local_defaults(include_local=False)["itinerary"]
+            assert "minimum_connection_minutes" not in cfg["itinerary"]
             assert "exchange_rates" not in cfg and "exchange_rates_seconds" not in cfg["timeouts"]
             cfg["staff"]["telegram_ids"] = [700]
             db.execute("UPDATE settings SET value=%s", (Jsonb(cfg),))

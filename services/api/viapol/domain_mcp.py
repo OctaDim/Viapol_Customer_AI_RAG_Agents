@@ -33,6 +33,7 @@ from . import (
     programs,
     source_mcp,
     store,
+    turn_limits,
     verification,
 )
 
@@ -298,6 +299,11 @@ async def call_tool(name: str, arguments: dict, allowed: Collection[str], timeou
         raise ValueError("MCP operation is not allowed for this request")
     input_model, output_model = TOOLS[name]
     command = input_model.model_validate(arguments)
+    async with turn_limits.operation(name):
+        return await _request(name, command, output_model, timeout, progress)
+
+
+async def _request(name, command, output_model, timeout, progress):
     await asyncio.to_thread(case_context.check_active)
     async with session(peer("DOMAIN", 8110), timeout) as client:
         if name not in {tool.name for tool in await discover(client)}:
