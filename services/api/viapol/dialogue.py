@@ -23,6 +23,7 @@ from . import (
     questions,
     source_mcp,
     telegram_intent,
+    tour_choice,
     turn_limits,
 )
 
@@ -97,6 +98,7 @@ class Turn(TypedDict, total=False):
     same_search: bool | None
     published_profile: dict | None
     provisional_reply: bool
+    additional_tour: str | None
 
 
 def tr(t, ru, en):
@@ -296,6 +298,12 @@ def interpret_telegram(t):
               "duration_days", "interests", "priority", "accommodation", "departure_city", "special_conditions",
               "awaiting_people", "pending_clarification", "earliest_departure")
     remembered = {field: profile[field] for field in fields if field in profile}
+    if profile.get("tour_choice"):
+        remembered["tour_choice"] = profile["tour_choice"]
+    if profile.get("chosen"):
+        remembered["selected_tour"] = tour_choice.card_name(profile["chosen"])
+    if profile.get("options"):
+        remembered["tour_names"] = list(dict.fromkeys(tour_choice.card_name(c) for c in profile["options"]))
     for field in ("chosen", "options", "program_question"):
         if profile.get(field):
             remembered["has_" + field] = True
@@ -342,7 +350,7 @@ def interpret_telegram(t):
                 ):
                     result["intent"] = "plan"
                 result["profile"].pop("fallback_question", None)
-                return result
+                return tour_choice.resolve(t, result, ROUTES)
     return {"profile": profile, "intent": "model_unavailable"}
 
 
@@ -639,6 +647,11 @@ def reference_order(cards, reference, limit):
 
 def build_graph(db, *, on_interpretation=None, on_reply=None):
     def interpret(t):
+        if t.get("model_messages") and (t["profile"].get("tour_choice", {}).get("pending")
+                                         or tour_choice.BOOK.search(t["text"]) and (
+                                             tour_choice.EXTRA.search(t["text"]) or tour_choice.BOTH.search(t["text"])
+                                             or len(tour_choice.mentioned(t["text"], tour_choice.names(t["profile"], ROUTES))) > 1)):
+            return interpret_telegram(t)
         if t.get("program_card"):
             return {"intent": "program"}
         if (t.get("context_read") and t.get("model_messages") and len(questions.URL.findall(t["text"])) == 1
@@ -799,6 +812,12 @@ def build_graph(db, *, on_interpretation=None, on_reply=None):
             previous = next((r for r in options if r["key"] == key), None)
         if previous is None:
             return {"reply": tr(t, "Откройте актуальную подборку.", "Please open your latest shortlist.")}
+        choice = p.get("tour_choice", {})
+        if choice.get("pending") or (choice.get("here") and not tour_choice.matches(previous, choice["here"], ROUTES)):
+            return tour_choice.respond(t | {"intent": "tour_choice", "profile": dict(p, tour_choice=choice | {"pending": True})})
+        p.pop("pending_clarification", None)
+        if choice:
+            p["tour_choice"] = choice | {"pending": False, "here": tour_choice.card_name(previous)}
         if source_mcp.enabled():
             catalog.phase("searching")
             observed = catalog_workflow.recheck(t, previous)
@@ -899,6 +918,7 @@ def build_graph(db, *, on_interpretation=None, on_reply=None):
                     'This action is no longer available. Open the latest shortlist.'),
         'primary_answer': False,
     })
+    graph.add_node('tour_choice', tour_choice.respond)
     graph.add_node('fare_decision', fare_decision)
     graph.add_node('resume_assistant', lambda t: {
         "reply": tr(t, "Какую поездку хотите подобрать или обсудить?", "Which trip would you like to plan or discuss?")})
@@ -908,7 +928,7 @@ def build_graph(db, *, on_interpretation=None, on_reply=None):
     graph.add_node('staff',lambda t:{'handoff':True,'reply':tr(t,'Передаю вашу просьбу сотруднику Виаполя.','I’m passing your request to Viapol staff.')})
     graph.add_node('compare',lambda t:questions.compare(db,t))
     graph.add_conditional_edges('make_plan', lambda t: t['agenda'].next_step,
-                                {k:k for k in ('clarify','choose','retired_selection','fare_decision','staff','compare','program','program_availability','company','related',
+                                {k:k for k in ('clarify','choose','retired_selection','tour_choice','fare_decision','staff','compare','program','program_availability','company','related',
                                                'model_clarification','resume_assistant','staff_question','model_unavailable')})
     final = 'finalize'
     if on_reply is not None:
@@ -920,7 +940,7 @@ def build_graph(db, *, on_interpretation=None, on_reply=None):
     graph.add_conditional_edges('clarify',lambda t:'done' if t.get('reply') else 'search',{'done':final,'search':'search'})
     graph.add_conditional_edges('program',lambda t:'search' if t.get('continue_search') else 'done',
                                 {'search':'clarify','done':final})
-    for node in ('search','choose','retired_selection','fare_decision','staff','compare','company','model_clarification','resume_assistant','staff_question',
+    for node in ('search','choose','retired_selection','tour_choice','fare_decision','staff','compare','company','model_clarification','resume_assistant','staff_question',
                  'model_unavailable'):
         graph.add_edge(node, final)
     return _PrivateGraph(graph.compile())

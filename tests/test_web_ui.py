@@ -78,6 +78,7 @@ class ApiFixture:
         self.sessions = {}
         self.active = {}
         self.messages = {}
+        self.actions = {}
         self.options = {}
         self.operations = {}
         self.calls = []
@@ -139,7 +140,8 @@ class ApiFixture:
         messages = [record for record in self.messages.get(case, []) if record["id"] > after]
 
         if path == "/v1/history":
-            reply({"case": case, "messages": messages, "options": self.options.get(case, []), "settings": self.settings})
+            reply({"case": case, "messages": messages, "options": self.options.get(case, []),
+                   "actions": self.actions.get(case, []), "settings": self.settings})
         elif path == "/v1/events":
             body = "".join(f"id: {message['id']}\ndata: {json.dumps(message)}\n\n" for message in messages)
             route.fulfill(status=200, headers=headers, content_type="text/event-stream", body=body)
@@ -913,3 +915,23 @@ def test_browser_origin_is_revoked_and_survives_api_and_web_relocation(browser, 
     assert [row["body"] for row in sent] == ["Сообщение до переноса", "Сообщение после переноса"]
     assert {row["origin_channel"] for row in sent} == {role}
     assert len({row["case_id"] for row in sent}) == 1
+
+
+@pytest.mark.parametrize("channel", ["pwa", "widget"])
+def test_second_tour_button_switches_history_without_submitting_a_command(browser, web_servers, channel):
+    from playwright.sync_api import expect
+
+    fixture = ApiFixture()
+    fixture.actions[100] = [{"text": "Мир · №101", "action": "/switch 101"}]
+    fixture.message(101, "tourist", "В Мир втроём")
+    with browser.new_context(viewport={"width": 390, "height": 820}, service_workers="block") as context:
+        fixture.install(context)
+        _, view = open_website(context, web_servers, channel)
+        send_text(view, "Ваше сообщение", "Отправить", "Здесь Несвиж, ещё хочу заказать Мир")
+        button = view.get_by_role("button", name="Мир · №101")
+        expect(button).to_be_visible()
+        fixture.sessions["session-100"].add(101)
+        button.click()
+        expect(view.locator("#history")).to_contain_text("В Мир втроём")
+        expect(view.locator("#history")).not_to_contain_text("Несвиж")
+        assert fixture.active["session-100"] == 101 and len(fixture.calls) == 1

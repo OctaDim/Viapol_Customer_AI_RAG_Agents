@@ -57,6 +57,7 @@ class Preferences(TypedDict, total=False):
 
 
 class Questions(TypedDict, total=False):
+    tour_choice: Record
     pending_clarification: Record
     program_question: Record
     comparison_question: Record

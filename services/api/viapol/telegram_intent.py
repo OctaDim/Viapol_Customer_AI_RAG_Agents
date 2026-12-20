@@ -16,7 +16,15 @@ class DateOption(BaseModel):
     end: date | None
 
 
+class TourChoice(BaseModel, extra="forbid"):
+    action: Literal["clarify", "keep", "replace", "additional"]
+    here: TravelPreference | None = None
+    other: TravelPreference | None = None
+    tours: list[TravelPreference] = Field(default_factory=list, max_length=12)
+
+
 class Interpretation(BaseModel):
+    tour_choice: TourChoice | None = None
     tasks: list[tool_plan.Proposal] = Field(default_factory=list)
     intent: Literal["plan", "staff", "compare", "program", "program_availability", "company", "move", "clarify"]
     route: str | None = None
@@ -50,6 +58,19 @@ Return only a JSON object. Specify intent: plan, staff, compare, program, progra
 or clarify. Use staff when asked to contact staff or book, program for questions
 about a particular tour or a link (including <ссылка>), move to change an existing
 booking date.
+Discussion and comparison of several tours are allowed. Only one tour can be ordered
+per conversation. If asked to order multiple tours, use intent clarify and include
+tour_choice with action clarify and tours (an array of the exact tour names). In your
+clarification ask which tour to keep here and whether to replace the current choice or
+open a separate conversation. Ask in one short interrogative sentence, without any
+preamble, period or additional statement. Avoid booking terms. If any tour name is
+masked, omit the name, use generic references, never repeat placeholders. Example JSON
+shape: {"intent":"clarify","tour_choice":{"action":"clarify"},"clarification":
+{"missing":["tour to keep","replacement decision"],"question":"<your own question>"}}.
+Do not use the example question literally. For the reply supply tour_choice
+with action keep or replace and here (chosen tour). Only if explicitly requested in
+addition, use action additional and other (second tour). Never infer an additional order
+from a comparison, a party size, or a single tour visiting several towns. Never supply IDs.
 Use program_availability when the same request asks both about a tour's contents and
 availability. Supply the requested group size and the exact departure date when known.
 For a single named weekday without an explicit date return its English name in weekday.
@@ -168,4 +189,8 @@ def apply(reply, profile, today, routes, *, independent_profile=None, contact=No
         if intent == "plan" and data.same_search is not False and pending.get("task") == "program_availability":
             intent = "program_availability"
         p.pop("pending_clarification", None)
-    return {"profile": p, "intent": intent, "tasks": data.tasks, "clarification": data.clarification, "same_search": data.same_search}
+    result = {"profile": p, "intent": intent, "tasks": data.tasks, "clarification": data.clarification,
+              "same_search": data.same_search}
+    if data.tour_choice:
+        result["tour_choice"] = data.tour_choice
+    return result

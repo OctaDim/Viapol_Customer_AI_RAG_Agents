@@ -1,4 +1,4 @@
-const cacheName = 'viapol-shell-3';
+const cacheName = 'viapol-shell-4';
 const shell = new Set([
   '/', '/style.css', '/app.js', '/client.js', '/locale.js', '/storage.js',
   '/view.js', '/runtime.json', '/icon.svg', '/manifest.webmanifest',

@@ -52,6 +52,11 @@ def acceptable(turn, proposal):
             or FORBIDDEN.search(combined)
             or (turn["lang"] == "ru") != bool(re.search("[а-яё]", question, re.IGNORECASE))):
         return False
+    if turn.get("intent") == "tour_choice" and not re.search(
+        r"тур|экскурси|поездк|маршрут|замен|остав|выб|tour|trip|excursion|replace|keep|which one",
+        question, re.IGNORECASE
+    ):
+        return False
     previous = profile.get("pending_clarification", {})
     ambiguous = (proposal.ambiguity and proposal.ambiguity in turn["text"]
                  and CONFLICT.search(proposal.ambiguity))
@@ -89,6 +94,8 @@ def ask(turn, reason, *, evidence="", prefix="", actions=None):
                 try:
                     proposal = Proposal.model_validate_json(reply)
                 except ValueError:
+                    continue
+                if turn.get("intent") == "tour_choice" and not acceptable(turn, proposal):
                     continue
                 break
     if proposal and acceptable(turn, proposal):

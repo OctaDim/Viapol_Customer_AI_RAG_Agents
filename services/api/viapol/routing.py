@@ -437,6 +437,9 @@ def tourist_translation_buttons(case, text, message_id):
 
 
 def publish_turn(db,c,text,cfg,turn,*,message_id=None):
+    from . import tour_choice
+
+    tour_choice.publish(db, cfg, c, turn, message_id)
     lang=c['lang']; en=lang=='en'; p=turn['profile'];reply=turn['reply']
     selection_version = c['selection_version'] if turn.get('cards') else None
     candidates = turn.get("fact_candidates", [])

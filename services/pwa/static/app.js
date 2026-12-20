@@ -139,7 +139,10 @@ function renderActions() {
     if (typeof item.text !== 'string' || typeof item.action !== 'string') continue;
     const button = tag('button', item.text);
     button.className = 'secondary';
-    button.onclick = () => submit(item.action, item.text);
+    const destination = /^\/switch ([1-9]\d*)$/.exec(item.action);
+    button.onclick = destination
+      ? () => switchCase(Number(destination[1]))
+      : () => submit(item.action, item.text);
     $('suggested-actions').append(button);
   }
 }
