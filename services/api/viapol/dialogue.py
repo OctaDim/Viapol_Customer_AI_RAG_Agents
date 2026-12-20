@@ -57,6 +57,7 @@ class Turn(TypedDict, total=False):
     versions: dict
     program_observation: dict | None
     previous_program: dict | None
+    knowledge_result: tuple | None
     agenda: agenda.Agenda
     case_id: int
     case_mode: str
@@ -302,7 +303,10 @@ def interpret_telegram(t):
                     answer, profile, dates[-1], ROUTES, independent_profile=t.get("published_profile"),
                     contact=callback_contact, definitions=request.get("available_tools", []))):
                 result["available_tools"] = request.get("available_tools", [])
-                if result["intent"] == "compare" and (
+                if result["intent"] == "compare" and not (
+                    t.get("context_read") and (questions.URL.search(t["text"])
+                                               or any(task.tool == "read_catalog" for task in result["tasks"]))
+                ) and (
                     not profile.get("options") or any(
                         result["profile"].get(key) != profile.get(key) for key in ("start", "end", "date_options")
                     )
@@ -608,6 +612,12 @@ def build_graph(db, *, on_interpretation=None, on_reply=None):
     def interpret(t):
         if t.get("program_card"):
             return {"intent": "program"}
+        if (t.get("context_read") and t.get("model_messages") and len(questions.URL.findall(t["text"])) == 1
+                and re.search(r"сравн|compar|разниц|difference", t["text"], re.IGNORECASE)):
+            result = interpret_telegram(t)
+            if on_interpretation:
+                on_interpretation(result)
+            return result
         if questions.URL.search(t["text"]) or questions.SIMILAR.search(t["text"]):
             request = questions.URL.sub("", t["text"]).strip()
             if request:
@@ -865,7 +875,7 @@ def build_graph(db, *, on_interpretation=None, on_reply=None):
     graph.add_node('staff',lambda t:{'handoff':True,'reply':tr(t,'Передаю вашу просьбу сотруднику Виаполя.','I’m passing your request to Viapol staff.')})
     graph.add_node('compare',lambda t:questions.compare(db,t))
     graph.add_conditional_edges('make_plan', lambda t: t['agenda'].next_step,
-                                {k:k for k in ('clarify','choose','retired_selection','fare_decision','staff','compare','program','program_availability','company',
+                                {k:k for k in ('clarify','choose','retired_selection','fare_decision','staff','compare','program','program_availability','company','related',
                                                'model_clarification','resume_assistant','staff_question','model_unavailable')})
     final = 'finalize'
     if on_reply is not None:

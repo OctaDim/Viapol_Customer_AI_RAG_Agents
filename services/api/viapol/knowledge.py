@@ -20,7 +20,8 @@ from .delivery import CASE_NOT_EXPIRED, retention_parameters
 from .staff_access import administrator_chats
 
 TOPICS={'обед':'обед','питан':'питание','меню':'меню','lunch':'lunch','meal':'meal','menu':'menu',
-        'гид':'гид','guide':'guide','музе':'музей','museum':'museum','сбор':'место сбора','meeting':'meeting point'}
+        'гид':'гид','guide':'guide','музе':'музей','museum':'museum',
+        'сбор':'место сбора','встречается групп':'место сбора','meeting':'meeting point','group meet':'meeting point'}
 DIETARY = {
     'meatless': ('без мяса', 'безмясн', 'вегетариан', 'meatless', 'vegetarian', 'no meat'),
     'dairy-free': ('без молока', 'безмолоч', 'без лактоз', 'dairy-free', 'dairy free', 'without milk'),
@@ -372,6 +373,9 @@ def finish_late(query_id,future):
             last['id']==row['turn_id'] or still_relevant(last['body'], fragment, row['query'])
         ):
             active = c["state"].get("chosen") or {}
+            if query.get("_from_options"):
+                options = c["state"].get("options", [])
+                active = options[0] if len(options) == 1 else {}
             excerpt = supplemental_excerpt(fragment, query)
             duplicate = excerpt and db.execute("""
                 SELECT 1 FROM messages WHERE case_id=%s AND id>%s AND public

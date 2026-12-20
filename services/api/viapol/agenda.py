@@ -105,10 +105,12 @@ def plan(turn):
         elif intent == "company":
             flow.add("read_facts", {})
     flow.next_step = {"plan": "clarify", "clarify": "model_clarification"}.get(intent, intent)
+    if turn.get("context_read") and intent in ("compare", "company"):
+        flow.next_step = "related"
     return {"intent": intent, "agenda": flow}
 
 
 def ready_for_publication(turn):
     flow = turn["agenda"]
     flow.next_step = "handoff" if turn.get("handoff") else "publish"
-    return {"agenda": flow}
+    return {"agenda": flow, "knowledge_result": flow.evidence.get("knowledge")}

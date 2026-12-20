@@ -521,14 +521,17 @@ def execute(item):
         pending = None if model_turn else knowledge.begin(cfg, context, item["work_text"])
         def on_interpretation(result):
             nonlocal pending
-            if pending is None and result["intent"] in {"program", "company"}:
+            if pending is None and (result["intent"] == "program" or not use_context and result["intent"] == "company"):
                 pending = knowledge.begin(cfg, context, item["work_text"])
             if result["intent"] in ("plan", "program_availability"):
                 acknowledge_preferences(case, context, item, earlier, result)
 
         turn=calculate(context,cfg,item,published_profile=published if earlier else None,
                        on_interpretation=on_interpretation, origin=case)
-        fragment, delayed = knowledge.read_initial(cfg, pending)
+        if result := turn.get("knowledge_result"):
+            pending, (fragment, delayed) = result
+        else:
+            fragment, delayed = knowledge.read_initial(cfg, pending)
     after_publish = None
     handoff_key = context_key = None
     with store.connect() as db:

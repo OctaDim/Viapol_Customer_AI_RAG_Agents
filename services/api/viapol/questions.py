@@ -103,13 +103,21 @@ def comparison_reference(turn, offer):
     ])
 
 
-def compare(db, turn, offer=None):
+def comparison_cards(turn, offer):
     options = turn["profile"].get("options") or []
     selected = turn["profile"].get("chosen")
     named = [card for card in options if card["title"].casefold() in turn["text"].casefold()
              or card.get("date") and card["date"] in turn["text"]]
-    cards = ([selected] if selected else options[:1]) if offer else (named if len(named) > 1 else options)[:2]
+    return ([selected] if selected else options[:1]) if offer else (named if len(named) > 1 else options)[:2]
+
+
+def compare(db, turn, offer=None):
+    cards = comparison_cards(turn, offer)
     evidence = published_details(db, turn, cards)
+    return {"reply": render_comparison(turn, cards, offer, evidence), "fact_candidates": company_facts.read(turn)}
+
+
+def render_comparison(turn, cards, offer, evidence):
     parts = [translated(turn, "Сравнение опубликованных программ", "Comparison of published programs")]
     rows = [evidence.get(programs.program_url(card.get("url"))) or {} for card in cards]
     parts.extend(comparison_lines(turn, card, details) for card, details in zip(cards, rows, strict=True))
@@ -118,7 +126,7 @@ def compare(db, turn, offer=None):
         if rows and official_meal(rows[0]) == "included" and offer.get("meal") == "extra":
             parts.append(translated(turn, "У Виаполя обед входит в опубликованную стоимость.",
                                     "Viapol’s published fare includes lunch."))
-    return {"reply": "\n\n".join(parts), "fact_candidates": company_facts.read(turn)}
+    return "\n\n".join(parts)
 
 
 DAYS_RU = ("понедельник", "вторник", "среда", "четверг", "пятница", "суббота", "воскресенье")
@@ -190,7 +198,7 @@ def question(db, turn):
                 "What is the name of the program, or which places would you like to visit?",
             )
         if pending.get("unknown"):
-            rows = stored_cards(db, None)
+            rows = stored_cards(db, turn, None)
             wanted = text.casefold().strip()
             matches = [card for card in rows if wanted and wanted in (card["title"] + " " + card["route"]).casefold()]
             if matches:
@@ -235,7 +243,7 @@ def question(db, turn):
     candidates = [card for card in options if (page and card["title"] == page["title"])]
     selected = profile.get("chosen")
     if page and (not selected or selected["title"] != page["title"]):
-        candidates = candidates or [card for card in stored_cards(db, None) if card["title"] == page["title"]]
+        candidates = candidates or [card for card in stored_cards(db, turn, None) if card["title"] == page["title"]]
         if selected:
             candidates = distinct_cards([selected, *candidates])
         if len(candidates) == 1:
@@ -308,7 +316,15 @@ def confirm(turn, profile, candidates, original):
     return {"reply": question + names + "?", "profile": profile, "actions": buttons}
 
 
-def stored_cards(db, url, exact=False):
+def stored_cards(db, turn, url, exact=False):
+    if source_mcp.enabled():
+        from .catalog_workflow import read
+
+        rows = read(turn, "read_catalog", {}).rows
+        if exact:
+            return [row.model_dump() for row in rows if row.url == url]
+        by_url = {programs.program_url(row.url): row.model_dump() | {"date": ""} for row in rows}
+        return [card for canonical, card in by_url.items() if canonical and (not url or canonical == url)]
     if exact:
         rows = db.execute("""
             SELECT DISTINCT ON (j->>'url', j->>'date') j AS card
@@ -340,11 +356,11 @@ def compare_links(db, turn, profile, links):
         known = [profile.get("chosen") or {}, *profile.get("options", [])]
         identified = next((card for card in known if card.get("url") == url and card.get("date")), None)
         if not identified:
-            observations = stored_cards(db, url, exact=True) if urlsplit(url).query else []
+            observations = stored_cards(db, turn, url, exact=True) if urlsplit(url).query else []
             if observations:
                 identified = observations[0]
             else:
-                observations = stored_cards(db, canonical)
+                observations = stored_cards(db, turn, canonical)
                 if observations:
                     identified = {k: v for k, v in observations[0].items() if k not in {"price", "price_basis"}}
         if identified is None:
@@ -385,11 +401,11 @@ def follow_link(db, turn, profile, raw):
             "Что понравилось в этой поездке: места, длительность или цена?",
             "What appealed to you about the trip: the places, the duration or the price?",
         )
-    rows = stored_cards(db, raw, exact=True) if urlsplit(raw).query else []
+    rows = stored_cards(db, turn, raw, exact=True) if urlsplit(raw).query else []
     chosen = profile.get("chosen")
     if not rows and chosen and chosen.get("date") and programs.program_url(chosen.get("url")) == canonical:
         rows = [chosen]
-    matches = rows or stored_cards(db, canonical)
+    matches = rows or stored_cards(db, turn, canonical)
     if matches:
         return confirm(turn, profile, matches, original)
     if published := programs.read(db, canonical, turn["cfg"]):

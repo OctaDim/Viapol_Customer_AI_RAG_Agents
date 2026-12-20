@@ -14,6 +14,7 @@ from . import (
     domain_mcp,
     programs,
     questions,
+    related_tasks,
     tool_plan,
     verification,
 )
@@ -156,12 +157,16 @@ def bind_program(t, url):
         task.depends_on = [k for k in task.depends_on if k in flow.tasks]
         if lookup := flow.evidence.get("lookup"):
             task.depends_on = list(dict.fromkeys([*task.depends_on, lookup]))
+    if any(task.tool == "read_facts" for task in t.get("tasks", [])):
+        related_tasks.bind(t, "read_facts", {})
     flow.next_step = "dispatch"
     return {"agenda": flow}
 
 
 def execute(t, task):
     case_context.check_active()
+    if task.tool in {"read_facts", "read_comparison", "search_knowledge"}:
+        return related_tasks.execute(t, task)
     try:
         if task.tool == "read_program" and (prior := t.get("previous_program")):
             saved = domain_mcp.ProgramObservation.model_validate(prior)
@@ -194,9 +199,15 @@ def evaluate(t):
     key = state["arrived"]
     value = flow.completed[key]
     case_context.check_active()
+    if state.get("related"):
+        return related_tasks.evaluate(t, key, value)
     if key == state.get("lookup"):
         flow.sources[key] = list(dict.fromkeys((row.source, row.checked) for row in value.rows))
         return bind_program(t, program_identity(t, value))
+    if flow.tasks[key].tool in {"read_facts", "search_knowledge"}:
+        state["facts" if flow.tasks[key].tool == "read_facts" else "knowledge"] = value
+        flow.decide()
+        return {"agenda": flow}
     flow.decide()
     if flow.tasks[key].tool == "read_program":
         state["program"] = value
@@ -208,6 +219,10 @@ def evaluate(t):
     else:
         matches = [row for row in value.rows if row.date == state["day"] and programs.program_url(row.url) == state["url"]]
         state["confirmed"] = [row for row in matches if not row.cached and meets_transfer(row.model_dump(), t["profile"]) and (_exact_seats(row.seats) or 0) >= state["group"]]
+        if len(state["confirmed"]) == 1:
+            related_tasks.request_knowledge(t, state["confirmed"][0].model_dump(), [key])
+            state["resolved"] = True
+            flow.decide()
         state["cached"] = [row for row in matches if row.cached]
         flow.sources[key] = [(row.source, row.checked) for row in matches]
     return {"agenda": flow}
@@ -225,6 +240,10 @@ def semantic(t):
 
 def install(graph):
     graph.add_node("program_availability", prepare)
+    graph.add_node("related", related_tasks.prepare)
+    graph.add_edge("related", "dispatch")
+    graph.add_node("combine", related_tasks.combine)
+    graph.add_edge("combine", "finalize")
     graph.add_node("dispatch", dispatch)
     graph.add_edge("dispatch", "receive")
     graph.add_node("receive", receive)
@@ -276,5 +295,8 @@ def answer(t):
         reply += tr(t, f"\nНа {day} не удалось подтвердить нужное число мест.",
                     f"\nI could not confirm enough places for {day}.")
     answer_basis = {"program": url} if program else {}
+    if program and (meal := questions.official_meal(program.data.model_dump())):
+        answer_basis["published_meal"] = meal
     return {"profile": p, "cards": cards, "reply": reply, "answer_basis": answer_basis,
+            "fact_candidates": evidence.get("facts", []),
             "program_observation": program.model_dump() if program else None}
