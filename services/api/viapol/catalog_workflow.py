@@ -177,7 +177,7 @@ def schedule_programs(t, key, value):
     limit = t["cfg"]["itinerary"]["recommended_options"]
     if not any(programs.needs_details(card, profile) for card in candidates) and not (
         "program" in t.get("requested_results", []) or profile.get("budget") or profile.get("interests")
-        or profile.get("special_conditions") or profile.get("conditions") or profile.get("reference_price")
+        or profile.get("special_conditions") or profile.get("accommodation") or profile.get("conditions") or profile.get("reference_price")
     ):
         room = min(room, limit) if t.get("read_card_facts") else 0
     related_tasks.request_details(t, list(unique.values())[:room], [key])

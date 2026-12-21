@@ -13,12 +13,12 @@ CURRENCY = {
     "pln": "PLN", "cny": "CNY", "gbp": "GBP",
 }
 CURRENCIES = "|".join(re.escape(name) for name in CURRENCY)
-MONEY = re.compile(AMOUNT + r"\s*(" + CURRENCIES + r")(?!\w)", re.I)
-BUDGET = re.compile(r'\b(?:до|бюджет|budget|up to|under|at most)\s*[:=]?\s*', re.I)
-ALL = re.compile(r'за всех|на всех|за семью|total|for all|whole group', re.I)
-PERSON = re.compile(r'за человека|с человека|на человека|per person|each', re.I)
-CHILDREN = re.compile(r'(?:(\d+)\s*(?:реб[её]н\w*|дет\w*|child(?:ren)?)|\bреб[её]н(?:ок|ка)\b|\ba child\b)', re.I)
-ADULTS = re.compile(r'(\d+)\s*(?:взросл\w*|adults?)', re.I)
+MONEY = re.compile(AMOUNT + r"\s*(" + CURRENCIES + r")(?!\w)", re.IGNORECASE)
+BUDGET = re.compile(r'\b(?:до|бюджет|budget|up to|under|at most)\s*[:=]?\s*', re.IGNORECASE)
+ALL = re.compile(r'за всех|на всех|за семью|total|for all|whole group', re.IGNORECASE)
+PERSON = re.compile(r'за человека|с человека|на человека|per person|each', re.IGNORECASE)
+CHILDREN = re.compile(r'(?:(\d+)\s*(?:реб[её]н\w*|дет\w*|child(?:ren)?)|\bреб[её]н(?:ок|ка)\b|\ba child\b)', re.IGNORECASE)
+ADULTS = re.compile(r'(\d+)\s*(?:взросл\w*|adults?)', re.IGNORECASE)
 EXCLUDED_FARE = re.compile(r'\b(?:детск\w*|дети|детей|реб[её]н\w*|child\w*|доплат\w*|supplement)\b', re.IGNORECASE)
 INDICATIVE = re.compile(r'^\s*(?:от|from)\s+', re.IGNORECASE)
 
@@ -106,6 +106,11 @@ def estimate(card, profile):
     if budget and budget.currency == fare.currency and budget.basis == basis:
         result["status"] = "above_budget" if total > budget.amount else "within_budget"
     return result
+
+
+def unconfirmed_budget(card):
+    estimate = card.get("cost_estimate") or {}
+    return estimate.get("status") != "within_budget"
 
 
 def explanation(estimate, lang):

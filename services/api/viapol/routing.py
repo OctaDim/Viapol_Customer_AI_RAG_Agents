@@ -8,7 +8,7 @@ from zoneinfo import ZoneInfo
 from psycopg.types.json import Jsonb
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
-from . import company_facts, dialogue, programs, questions
+from . import assessment, company_facts, dialogue, programs, questions
 from .delivery import CASE_NOT_EXPIRED, retention_parameters
 from .staff_access import administrator_chats
 from .store import channel_case, config, message
@@ -489,7 +489,7 @@ def publish_turn(db,c,text,cfg,turn,*,message_id=None):
     cards = turn.get('cards', [])
     for index, card in enumerate(cards):
         official = turn.get("card_evidence", {}).get(programs.program_url(card.get("url"))) or {}
-        advantages = []
+        advantages = list(assessment.lines(card, lang))
         meal = questions.official_meal(official)
         if meal == "included":
             advantages.append("Обед включён по программе." if not en else "Lunch is included in the published program.")

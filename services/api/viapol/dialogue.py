@@ -17,6 +17,7 @@ from viapol_mcp.timing import measure
 
 from . import (
     agenda,
+    assessment,
     catalog,
     catalog_workflow,
     clarifications,
@@ -220,6 +221,8 @@ def _task(role, instruction):
         return "controller"
     if instruction in (telegram_intent.INSTRUCTION, clarifications.INSTRUCTION):
         return "intent"
+    if instruction == assessment.INSTRUCTION:
+        return "assessment"
     if instruction == catalog_workflow.TICKET_INSTRUCTION:
         return "semantic"
     return "reply"
@@ -234,6 +237,9 @@ async def _call_model_async(settings, role, instruction, content, *, report=None
     started = monotonic()
     task = _task(role, instruction)
     stage = "public_reply" if report else "question" if instruction == clarifications.INSTRUCTION else task
+    if task == "assessment":
+        stage = "semantic"
+        task = "reply"
     if role == "fallback":
         _record(stage, model, started, "fallback")
     if not model_transport.configured(settings, role):
@@ -257,7 +263,7 @@ async def _call_model_async(settings, role, instruction, content, *, report=None
     elif not result or (report and result != content):
         _record(stage, model, started, "invalid_output")
         return None
-    elif task != "intent":
+    elif task != "intent" and instruction != assessment.INSTRUCTION:
         if task == "semantic":
             try:
                 catalog_workflow.TicketAssessment.model_validate_json(result, strict=True)
@@ -425,6 +431,11 @@ def interpret_telegram(t):
                 result["available_tools"] = request.get("available_tools", [])
                 if result["intent"] == "compare" and len(links) == 2:
                     result["linked_comparison"] = True
+                    if not result.get("party_change"):
+                        for key in ("adults", "children", "people", "party_sizes", "party_decision_date"):
+                            result["profile"].pop(key, None)
+                            if key in profile:
+                                result["profile"][key] = profile[key]
                 elif result["intent"] == "compare" and not (
                     t.get("context_read") and (questions.URL.search(t["text"])
                                                or any(task.tool == "read_catalog" for task in result["tasks"]))
@@ -808,7 +819,8 @@ def build_graph(db, *, on_interpretation=None, on_reply=None):
         rows = state["rows"] if planned else current_departures(t)
         limit = t["cfg"]["itinerary"]["recommended_options"]
         interests = [item.casefold() for item in p.get("interests", [])]
-        exhaustive = interests or p.get("budget") or p.get("reference_price")
+        requested = assessment.wishes(t) if planned else []
+        exhaustive = requested or interests or p.get("budget") or p.get("reference_price")
         details = related_tasks.program_details(t["agenda"]) if planned else {}
         incomplete = False
         constraints = ("duration_days", "departure_city", "earliest_departure")
@@ -816,10 +828,10 @@ def build_graph(db, *, on_interpretation=None, on_reply=None):
             preliminary = _matching(rows, {k: v for k, v in p.items() if k not in constraints}, len(rows))
             missing = [r for r in preliminary if programs.needs_details(r, p)]
             if missing:
-                budget = turn_limits.active.get()
-                room = max(0, budget.remaining_calls - 2) if budget else 8
-                unique = {programs.program_url(r["url"]): r for r in missing}
                 if not planned:
+                    budget = turn_limits.active.get()
+                    room = max(0, budget.remaining_calls - 2) if budget else 8
+                    unique = {programs.program_url(r["url"]): r for r in missing}
                     details = questions.published_details(db, t, list(unique.values())[:room], scheduled_cards=True)
                 rows = [programs.with_program(r, details.get(programs.program_url(r["url"]))) for r in rows]
                 for r in missing:
@@ -840,15 +852,20 @@ def build_graph(db, *, on_interpretation=None, on_reply=None):
 
             cards.sort(key=rank)
         elif p.get("reference_price"):
-            cards = reference_order(cards, p["reference_price"], limit)
+            cards = reference_order(cards, p["reference_price"], len(cards))
         if p.get("reference_price") and not p.get("budget") and interests:
             buckets = {}
             for card in cards:
                 key = sum(item in (card["title"] + " " + card["route"]).casefold() for item in interests)
                 buckets.setdefault(key, []).append(card)
-            cards = [card for group in buckets.values() for card in reference_order(group, p["reference_price"], limit)]
+            cards = [card for group in buckets.values() for card in reference_order(group, p["reference_price"], len(group))]
         if p.get("budget") and p.get("reference_price"):
             cards = [card for card in cards if (card.get("cost_estimate") or {}).get("status") != "above_budget"]
+        limited = False
+        if requested and cards:
+            cards, limited = assessment.shortlist(t, cards, details, requested)
+            if cards is None:
+                return unavailable_reply(t)
         cards = cards[:limit]
         questions.record_list(p, cards)
         if cards:
@@ -894,6 +911,23 @@ def build_graph(db, *, on_interpretation=None, on_reply=None):
                     label = tr(t, " По данным на ", " The last check on ") + shortage["checked"]
                 reply += label + tr(t, f" на {day} мест: {shortage['seats']}. Подходящий выезд — {cards[0]['date']}.",
                                     f" {shortage['seats']} places on {day}. A matching departure is on {cards[0]['date']}.")
+        if requested:
+            if cards:
+                if any(assessment.rank(card)[0] for card in cards):
+                    reply = tr(t, "Часть условий нужно уточнить. Что для вас важнее всего?",
+                               "Some conditions still need checking. Which matters most to you?")
+                else:
+                    reply = tr(t, "Вот что подтверждено для каждого выезда.",
+                               "Here is what I could confirm for each departure.")
+            elif rows:
+                needs = ", ".join(item["description"] for item in requested)
+                reply = tr(t, f"Не удалось подтвердить выезд по всем условиям ({needs}). Проверить другие даты?",
+                           f"I could not verify a departure meeting all your conditions ({needs}). Try other dates?")
+            if limited:
+                reply += tr(t, " Проверены не все программы.", " I could only check some programs.")
+        if cards and p.get("budget") and any(pricing.unconfirmed_budget(c) for c in cards):
+            reply += tr(t, " Для части вариантов бюджет превышен или требует уточнения.",
+                        " Some departures are over budget or need a fare check.")
         if incomplete:
             warning = tr(t, "Для части выездов не подтверждены длительность или условия отправления.",
                          "Duration or departure details could not be verified for some departures.")

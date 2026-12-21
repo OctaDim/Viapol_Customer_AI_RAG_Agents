@@ -470,6 +470,8 @@ def follow_link(db, turn, profile, raw):
         )
     rows = stored_cards(db, turn, raw, exact=True) if urlsplit(raw).query else []
     chosen = profile.get("chosen")
+    if not rows:
+        rows = [card for card in profile.get("options", []) if card.get("url") == raw and card.get("date")]
     if not rows and chosen and chosen.get("date") and programs.program_url(chosen.get("url")) == canonical:
         rows = [chosen]
     matches = rows or stored_cards(db, turn, canonical)

@@ -61,6 +61,7 @@ class Interpretation(BaseModel):
     clear: list[preferences.ClearField] = Field(default_factory=list)
     same_search: bool | None = None
     callback_contact: bool = False
+    party_change: bool = False
     clarification: clarifications.Proposal | None = None
     earliest_departure: Annotated[str, Field(pattern=r"^(?:[01]\d|2[0-3]):[0-5]\d$")] | None = None
 
@@ -156,6 +157,7 @@ Leave unknown arguments to the API by omitting that task. Do not invent identifi
 The API checks dates, prices and availability against the published timetable.
 References identify links by position only. Use compare when asked to contrast departures,
 including two links. Their number, dates, subjects and names do not change travel preferences.
+For comparisons specify party_change true only if the tourist explicitly changes the group as well.
 Use program for a question about a linked departure. A referenced_program identifies the card being discussed. It does not imply a booking request.
 Return a minimal object, not a template. Omit all irrelevant fields entirely. No empty arrays or nulls outside the documented fields. Use JSON integers, never strings, for people, adults, children and duration_days. Only use party_sizes for at least two different ALTERNATIVE totals. Omit weekday when a calendar date is given. For example:
 "Find trips to Minsk on 2027-02-15 for two adults" -> {"intent":"plan","requested_results":["departures"],"route":"Minsk","people":2,"adults":2,"date_options":[{"start":"2027-02-15","end":"2027-02-15"}],"tasks":[{"id":"dates","tool":"read_catalog","arguments":{"start":"2027-02-15","end":"2027-02-15"},"depends_on":[]}]}
@@ -256,6 +258,8 @@ def apply(reply, profile, today, routes, *, independent_profile=None, contact=No
         p.pop("pending_clarification", None)
     result = {"profile": p, "intent": intent, "tasks": data.tasks, "clarification": data.clarification,
               "same_search": data.same_search}
+    if data.party_change:
+        result["party_change"] = True
     if goals:
         result["requested_results"] = data.requested_results
     if data.program_detail and intent == "program":

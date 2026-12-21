@@ -45,7 +45,14 @@ def test_search_plans_details_after_catalogue(monkeypatch, goals):
                           {"id": "details", "tool": "read_program",
                            "arguments": {"url": URL}, "depends_on": ["departures"]}]}
     text = "Подберите выезды и объясните, где можно поработать с глиной"
-    with provider(monkeypatch, answer=json.dumps(proposal)):
+    def model(body):
+        payload = json.loads(body["messages"][-1]["content"])
+        if "candidates" not in payload:
+            return json.dumps(proposal)
+        return json.dumps({"results": [{"ref": payload["candidates"][0]["ref"], "condition": 1,
+                                        "status": "partial", "quote": "Мастер-класс по лепке"}]})
+
+    with provider(monkeypatch, answer=model):
         result = dialogue.build_graph(None).invoke({
             "case_id": 1, "text": text, "lang": "ru", "cfg": cfg, "context_read": True,
             "model_messages": [(text, datetime.now(UTC))], "profile": {}})

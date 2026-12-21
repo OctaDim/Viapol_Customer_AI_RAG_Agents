@@ -12,8 +12,7 @@ from . import (
 
 
 def external_link(turn):
-    for raw in questions.URL.findall(turn["text"]):
-        url = raw.rstrip(".,;")
+    for url in questions.references(turn["text"]):
         if not programs.program_url(url):
             return url
     return None
