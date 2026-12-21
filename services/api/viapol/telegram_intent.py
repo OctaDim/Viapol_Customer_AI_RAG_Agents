@@ -152,7 +152,9 @@ When available_tools is present, propose useful tasks in a tasks array. Each ite
 tools and their exact argument schemas. Dependencies are other task ids, never cycles.
 Leave unknown arguments to the API by omitting that task. Do not invent identifiers.
 The API checks dates, prices and availability against the published timetable.
-A referenced_program identifies the card being discussed. It does not imply a booking request.
+References identify links by position only. Use compare when asked to contrast departures,
+including two links. Their number, dates, subjects and names do not change travel preferences.
+Use program for a question about a linked departure. A referenced_program identifies the card being discussed. It does not imply a booking request.
 Return a minimal object, not a template. Omit all irrelevant fields entirely. No empty arrays or nulls outside the documented fields. Use JSON integers, never strings, for people, adults, children and duration_days. Only use party_sizes for at least two different ALTERNATIVE totals. Omit weekday when a calendar date is given. For example:
 "Find trips to Minsk on 2027-02-15 for two adults" -> {"intent":"plan","requested_results":["departures"],"route":"Minsk","people":2,"adults":2,"date_options":[{"start":"2027-02-15","end":"2027-02-15"}],"tasks":[{"id":"dates","tool":"read_catalog","arguments":{"start":"2027-02-15","end":"2027-02-15"},"depends_on":[]}]}
 "Что входит в экскурсию?" -> {"intent":"program","requested_results":["program"]}

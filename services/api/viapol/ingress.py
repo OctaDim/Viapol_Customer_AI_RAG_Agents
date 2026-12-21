@@ -271,7 +271,7 @@ def assistant_free_form(case, item):
     text = item["work_text"]
     if text is None or text.startswith(("/", "pick:", "keep:", "inspect:", "staff-question:")):
         return False
-    if item["event"].get("callback_query") or (item["event"].get("program_card") and not source_mcp.enabled()):
+    if item["event"].get("callback_query"):
         return False
     if source_mcp.enabled():
         return item["event"].get("mode") != "manual"

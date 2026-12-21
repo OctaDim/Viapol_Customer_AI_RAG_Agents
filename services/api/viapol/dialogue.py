@@ -73,6 +73,7 @@ class Turn(TypedDict, total=False):
     program_context: dict | None
     program_card: dict | None
     program_detail: str
+    linked_comparison: bool
     card_evidence: dict
     fact_candidates: list
     company_reply: bool
@@ -371,7 +372,7 @@ def interpret_telegram(t):
     for field in ("chosen", "options", "program_question"):
         if profile.get(field):
             remembered["has_" + field] = True
-    if card := t.get("program_card"):
+    if card := t.get("program_card") or t.get("program_context"):
         remembered["referenced_program"] = {key: card[key] for key in ("title", "date", "start_time") if key in card}
     messages = t["model_messages"]
     fragments = [message for message, _ in messages]
@@ -401,6 +402,10 @@ def interpret_telegram(t):
         dates = [timestamp.astimezone(MINSK).date() for _, timestamp in messages]
         request = {"language": t["lang"], "message_dates": [day.isoformat() for day in dates],
                    "fragments": prepared, "provisional_search": t.get("provisional_search", False)}
+        links = questions.references(t["text"])
+        if links:
+            request["references"] = [{"position": i, "official": bool(programs.program_url(url))}
+                                     for i, url in enumerate(links, 1)]
         if source_mcp.enabled():
             request["available_tools"] = catalog_workflow.definitions(t)
         content = json.dumps(request, ensure_ascii=False)
@@ -416,7 +421,9 @@ def interpret_telegram(t):
                     definitions=request.get("available_tools", []))):
                 _record("intent", model, started, "success")
                 result["available_tools"] = request.get("available_tools", [])
-                if result["intent"] == "compare" and not (
+                if result["intent"] == "compare" and len(links) == 2:
+                    result["linked_comparison"] = True
+                elif result["intent"] == "compare" and not (
                     t.get("context_read") and (questions.URL.search(t["text"])
                                                or any(task.tool == "read_catalog" for task in result["tasks"]))
                 ) and (
@@ -733,23 +740,14 @@ def reference_order(cards, reference, limit):
 
 def build_graph(db, *, on_interpretation=None, on_reply=None):
     def interpret(t):
-        if t.get("model_messages") and (t["profile"].get("tour_choice", {}).get("pending")
-                                         or tour_choice.BOOK.search(t["text"]) and (
-                                             tour_choice.EXTRA.search(t["text"]) or tour_choice.BOTH.search(t["text"])
-                                             or len(tour_choice.mentioned(t["text"], tour_choice.names(t["profile"], ROUTES))) > 1)):
-            return interpret_telegram(t)
-        if t.get("program_card") and not t.get("model_messages"):
-            return {"intent": "program"}
-        if (t.get("context_read") and t.get("model_messages") and len(questions.URL.findall(t["text"])) == 1
-                and re.search(r"сравн|compar|разниц|difference", t["text"], re.IGNORECASE)):
+        if t.get("model_messages"):
             result = interpret_telegram(t)
             if on_interpretation:
                 on_interpretation(result)
             return result
+        if t.get("program_card"):
+            return {"intent": "program"}
         if questions.URL.search(t["text"]) or questions.SIMILAR.search(t["text"]):
-            request = questions.URL.sub("", t["text"]).strip()
-            if request:
-                return {"intent": "program", "profile": understand(t | {"text": request})["profile"]}
             return {"intent": "program"}
         if (
             (t["profile"].get("program_question") or t["profile"].get("comparison_question"))
@@ -767,12 +765,7 @@ def build_graph(db, *, on_interpretation=None, on_reply=None):
                 text,
             )):
                 return {"intent": "staff"}
-        if not t.get("model_messages"):
-            result = understand(t)
-            if on_interpretation:
-                on_interpretation(result)
-            return result
-        result = interpret_telegram(t)
+        result = understand(t)
         if on_interpretation:
             on_interpretation(result)
         return result

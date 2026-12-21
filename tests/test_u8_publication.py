@@ -167,6 +167,9 @@ def test_knowledge_mcp_start_and_result_only_publish_supported_content(client, m
 
 
 def test_reply_to_old_telegram_card_keeps_its_departure(client, monkeypatch):
+    from tests.test_telegram_isolation import fake_telegram_model
+
+    fake_telegram_model(monkeypatch, {"А обед включён?": {"intent": "program"}})
     monkeypatch.setattr(questions.programs, "read", lambda *_: {
         "description": [], "included": ["Обед включён"],
     })

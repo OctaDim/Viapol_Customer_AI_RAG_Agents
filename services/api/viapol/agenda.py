@@ -125,7 +125,9 @@ def plan(turn):
         elif intent == "company":
             flow.add("read_facts", {})
     flow.next_step = {"plan": "clarify", "clarify": "model_clarification"}.get(intent, intent)
-    if turn.get("context_read") and intent in ("compare", "company"):
+    if turn.get("linked_comparison"):
+        flow.next_step = "program"
+    elif turn.get("context_read") and intent in ("compare", "company"):
         flow.next_step = "related"
     return {"intent": intent, "agenda": flow}
 

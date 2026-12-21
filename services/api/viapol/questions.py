@@ -184,16 +184,21 @@ def named_cards(turn):
     return distinct_cards([card for name in names for card in titles[name]])
 
 
+def references(text):
+    return list(dict.fromkeys(url.rstrip(".,;") for url in URL.findall(text)))
+
+
 def question(db, turn):
     profile = dict(turn["profile"])
     pending = profile.get("program_question", {})
     text = turn["text"]
-    links = list(dict.fromkeys(url.rstrip(".,;") for url in URL.findall(text)))
-    if len(links) == 2 and re.search(r"сравн|compare|разниц|difference", text, re.IGNORECASE):
+    links = references(text)
+    if len(links) == 2 and (turn.get("linked_comparison") or (
+            not turn.get("model_messages") and re.search(r"сравн|compare|разниц|difference", text, re.IGNORECASE))):
         return compare_links(db, turn, profile, links)
     if links:
         return follow_link(db, turn, profile, links[0])
-    if comparison := profile.pop("comparison_question", None):
+    if not turn.get("model_messages") and (comparison := profile.pop("comparison_question", None)):
         match = re.search(r"замк|дворц|castle|palace|\b(?:оба|both)\b", text, re.IGNORECASE)
         routes = offer_routes({"text": text})
         if routes or (match and comparison.get("routes")):
@@ -234,7 +239,7 @@ def question(db, turn):
             profile.pop("program_question", None)
             return handoff(turn, profile, pending["text"] + "\n" + text)
         return confirm(turn, profile, pending["cards"], pending["text"])
-    if SIMILAR.search(text):
+    if not turn.get("model_messages") and SIMILAR.search(text):
         routes = offer_routes({"text": text})
         if len(routes) > 1 and not profile.get("duration_days") and not profile.get("interests"):
             profile["comparison_question"] = {"routes": routes}
