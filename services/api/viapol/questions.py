@@ -5,7 +5,15 @@ from contextvars import copy_context
 from datetime import date
 from urllib.parse import urlsplit
 
-from . import clarifications, company_facts, competitors, pricing, programs, source_mcp
+from . import (
+    assessment,
+    clarifications,
+    company_facts,
+    competitors,
+    pricing,
+    programs,
+    source_mcp,
+)
 
 CONDITIONS = {
     "pickup": re.compile(r"трансфер|забер\w*|посадк\w*|pickup|pick (?:me|us|you) up|hotel transfer", re.IGNORECASE),
@@ -65,23 +73,31 @@ def published_details(db, turn, options, *, scheduled_cards=False):
     return {url: read(url) for url in urls}
 
 
-def comparison_lines(turn, card, details):
+def comparison_lines(turn, card, details, answer=None):
     unknown = translated(turn, "не указано", "not stated")
     duration = programs.duration_label(programs.with_program(card, details), turn["lang"])
     services = details.get("included") or []
+    if turn.get("model_messages") and turn["lang"] == "en":
+        services = [s for s in services if not re.search("[а-яё]", s, re.IGNORECASE)]
+        if not services and details.get("included") and answer:
+            unknown_services = "See the program details above"
+        else:
+            unknown_services = unknown
+    else:
+        unknown_services = unknown
     description = details.get("description") or []
     heading = card_name(card, turn["lang"])
     route = card.get("route") or unknown
     meal = official_meal(details)
     lines = [
-        heading, translated(turn, "Маршрут: ", "Route: ") + route,
+        heading, *([answer] if answer else []), translated(turn, "Маршрут: ", "Route: ") + route,
         translated(turn, "Длительность: ", "Duration: ") + (duration or unknown),
         translated(turn, "Цена: ", "Price: ") + (pricing.visible_price(card, turn["lang"]) if card.get("price") else unknown),
-        translated(turn, "Включено: ", "Included: ") + (" · ".join(services)[:360] or unknown),
+        translated(turn, "Включено: ", "Included: ") + (" · ".join(services)[:360] or unknown_services),
     ]
     if meal == "extra":
         lines.append(translated(turn, "Обед оплачивается отдельно.", "Lunch is paid separately."))
-    if description:
+    if description and not (turn["lang"] == "en" and re.search("[а-яё]", description[0], re.IGNORECASE)):
         lines.append(description[0][:220])
     if details.get("cached") and details.get("checked_at"):
         lines.append(translated(turn, "Последняя проверка программы: ", "Program last checked: ") + details["checked_at"])
@@ -158,6 +174,15 @@ def compare(db, turn, offer=None):
 def render_comparison(turn, cards, offer, evidence):
     parts = [translated(turn, "Сравнение опубликованных программ", "Comparison of published programs")]
     rows = [evidence.get(programs.program_url(card.get("url"))) or {} for card in cards]
+    if (cards and turn.get("model_messages") and turn.get("context_read") and not offer
+            and any(rows) and (turn.get("linked_comparison") or turn.get("intent") == "compare")):
+        answers = assessment.explain(turn, cards, evidence, turn["text"])
+        if answers:
+            return "\n\n".join(comparison_lines(turn, card, data, answer)
+                                  for card, data, answer in zip(cards, rows, answers, strict=True))
+        else:
+            parts = [translated(turn, "Не удалось проверить все условия сравнения.",
+                                "I could not verify all comparison criteria.")]
     parts.extend(comparison_lines(turn, card, details) for card, details in zip(cards, rows, strict=True))
     if offer:
         parts.append(comparison_reference(turn, offer))
@@ -176,7 +201,7 @@ def card_name(card, lang=None):
     if day and lang:
         days = DAYS_EN if lang == "en" else DAYS_RU
         day += " · " + days[date.fromisoformat(day).weekday()]
-    return (card["title"] + " · " + day).strip(" ·")
+    return " · ".join(filter(None, (card["title"], day, programs.start_time(card))))
 
 
 def offer_routes(offer):
@@ -534,6 +559,20 @@ def answer(db, turn, profile, card, text):
         return {"agenda": turn["agenda"]}
     name = card_name(card, turn["lang"])
     meal = official_meal(data) if data else None
+    if data and turn.get("model_messages") and question_state(turn) and not card.get("schedule_unknown"):
+        from .dialogue import unavailable_reply
+
+        url = programs.program_url(card["url"])
+        answers = assessment.explain(turn, [card], {url: data}, text)
+        if not answers:
+            return unavailable_reply(turn)
+        reply = name + "\n" + answers[0]
+        if data.get("cached"):
+            reply += translated(turn, "\nПоследняя проверка — ", "\nLast checked on ") + data["checked_at"]
+        basis = {"program": card["url"]}
+        if meal:
+            basis["published_meal"] = meal
+        return {"profile": profile, "reply": reply, "answer_basis": basis}
     if meal == "extra" and MEAL.search(text):
         return {"profile": profile, "answer_basis": {"program": card["url"], "published_meal": meal},
                 "reply": name + translated(turn, ": обед оплачивается отдельно по опубликованной программе.",

@@ -109,7 +109,8 @@ For trip queries specify requested_results independently of any tools needed:
   "Подберите экскурсию в Несвиж" is plan even when a date and two adults are specified.
 - Questions about itinerary or inclusions alone use program, requested_results ["program"].
   If asking about one specific activity or feature, include program_detail with the
-  shortest exact phrase from the current question naming it. Do not include the
+  shortest exact phrase from the current question naming it. Also include it for a
+  specific detail combined with availability. Do not include the
   program title, a question or punctuation in this field. Omit it for general descriptions.
 - Only an explicit request for BOTH description and availability uses program_availability,
   requested_results ["program","availability"]. Example "What is included and are there
@@ -262,7 +263,7 @@ def apply(reply, profile, today, routes, *, independent_profile=None, contact=No
         result["party_change"] = True
     if goals:
         result["requested_results"] = data.requested_results
-    if data.program_detail and intent == "program":
+    if data.program_detail and intent in ("program", "program_availability"):
         result["program_detail"] = data.program_detail
     if data.tour_choice:
         result["tour_choice"] = data.tour_choice

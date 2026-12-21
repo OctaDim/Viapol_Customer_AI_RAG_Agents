@@ -365,7 +365,7 @@ def defer_search(db, case, item, turn):
     """, (case["id"], item["created_at"], item["seq"], item["bot"])).fetchone()
     if not next_item or not assistant_free_form(case | {"state": turn["profile"]}, next_item):
         return False
-    result = {key: turn[key] for key in ("intent", "profile", "reply", "cards", "actions", "card_evidence", "fact_candidates", "program_observation") if key in turn}
+    result = {key: turn[key] for key in ("intent", "profile", "reply", "primary_answer", "cards", "actions", "card_evidence", "fact_candidates", "program_observation") if key in turn}
     db.execute("""
         UPDATE inbox SET event=event || jsonb_build_object('deferred_search', %s::jsonb) WHERE bot=%s AND seq=%s
     """, (Jsonb(result), item["bot"], item["seq"]))

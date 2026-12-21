@@ -39,6 +39,7 @@ class Budget:
         self.used = {"reads": previous.get("reads", 0), "models": previous.get("models", 0)}
         self.maximum = limits.get("dialogue_mcp_calls", 12)
         self.model_refused = False
+        self.privacy_blocked = False
         self.models = limits.get("dialogue_model_calls", 4)
         self.parallel = limits.get("dialogue_parallel_reads", 4)
         self.repeats = limits.get("dialogue_repeats", 1)
@@ -102,6 +103,8 @@ class Budget:
 
     def model(self):
         with self.lock:
+            if self.privacy_blocked:
+                return False
             if not self.remaining_models:
                 self.model_refused = True
                 return False

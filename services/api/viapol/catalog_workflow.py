@@ -8,6 +8,7 @@ from typing import Literal
 from pydantic import BaseModel, ConfigDict, ValidationError
 
 from . import (
+    assessment,
     case_context,
     catalog,
     clarifications,
@@ -312,7 +313,7 @@ def evaluate(t):
         state["ticket"] = ticket_evidence(value) if value else "unconfirmed"
         if value:
             flow.sources[key] = [(value.source, value.checked_at)]
-        if state["ticket"] is None:
+        if state["ticket"] is None and not t.get("program_detail"):
             flow.next_step = "semantic"
     else:
         matches = [row for row in value.rows if row.date == state["day"] and programs.program_url(row.url) == state["url"]]
@@ -366,18 +367,30 @@ def answer(t):
     program = evidence["program"]
     if program:
         details = "\n".join([*program.data.included, *program.data.description[:1]])
+        if t.get("program_detail"):
+            from .dialogue import unavailable_reply
+
+            card = {"url": url, "date": day}
+            data = program.data.model_dump() | {"source": url, "cached": program.cached,
+                                                "checked_at": program.checked_at}
+            explanation = assessment.explain(t, [card], {url: data}, t["text"])
+            if not explanation:
+                return unavailable_reply(t)
+            details = explanation[0]
         reply = program.data.title + "\n" + details[:t["cfg"]["transport"]["message_characters"] // 2]
         if program.cached:
             reply += tr(t, "\nПрограмма по последней проверке ", "\nProgram from the last check on ") + program.checked_at
     else:
         reply = tr(t, "Описание программы сейчас недоступно.", "The program description is currently unavailable.")
     ticket = evidence["ticket"]
+    if t.get("program_detail"):
+        ticket = None
     if ticket == "included":
         reply += tr(t, "\nВходной билет включён по опубликованным условиям.",
                     "\nAdmission is included in the published program.")
     elif ticket == "extra":
         reply += tr(t, "\nВходной билет оплачивается отдельно.", "\nAdmission is paid separately.")
-    else:
+    elif ticket:
         reply += tr(t, "\nПо опубликованным сведениям включение входного билета подтвердить не удалось.",
                     "\nThe published program did not confirm whether admission is included.")
     if t["agenda"].missing:

@@ -467,7 +467,11 @@ def publish_turn(db,c,text,cfg,turn,*,message_id=None):
         facts = "\n".join(value for value, _ in company)
         reply = facts if turn.get("company_reply") else reply + "\n\n" + facts
     question_only = p.get("pending_clarification", {}).get("question") == reply
-    first_reply = not question_only and not p.get('contact_offered') and turn.get("intent") != "model_unavailable"
+    first_reply = (not question_only and not p.get("contact_offered") and turn.get("primary_answer", True)
+                   and not turn.get("handoff") and turn.get("intent") not in {
+                       "model_unavailable", "staff", "staff_question", "resume_assistant", "tour_choice",
+                       "retired_selection",
+                   })
     if first_reply:
         if not p.get('phone'):
             reply+='\n'+('You can leave a phone number for a callback, or continue here.' if en else 'Можете оставить номер для звонка или продолжить здесь.')
