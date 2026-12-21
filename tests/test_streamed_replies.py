@@ -121,9 +121,16 @@ def test_telegram_draft_command_is_acknowledged_without_a_chat_message(client, m
     event = update(1, 900, "Несвиж" if lang == "ru" else "Nesvizh")
     event["message"]["from"]["language_code"] = lang
     endpoint = "/internal/telegram/public/"
+
+    def ready_draft():
+        with store.connect() as db:
+            return db.execute("SELECT 1 FROM outbox WHERE method='sendMessageDraft' AND status='ready'").fetchone()
+
     with ThreadPoolExecutor() as pool:
         request = pool.submit(client.post, endpoint + "updates", json=event)
         try:
+            # Let the draft replace the transient status before polling Telegram.
+            wait_until(ready_draft, bool)
             draft = wait_until(lambda: client.post(endpoint + "next").json(), bool)
             assert draft["method"] == "sendMessageDraft"
             assert draft["args"]["chat_id"] == 900 and len(draft["args"]["text"]) == 8

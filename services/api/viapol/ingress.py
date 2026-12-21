@@ -198,10 +198,11 @@ def claim(bot, *, stream=None, case_id=None):
             # able to call fail(). Expiry must consume that attempt as well.
             record_failure(db, row, store.config(db), exhausted=True)
         attempt = uuid4()
-        finish_progress(db, row)
+        reply_stream.finish(db, row)
+        phase = catalog_progress.claim_phase(db, row, attempt)
         db.execute("""UPDATE inbox SET attempt_id=%s,attempt_until=now()+%s*interval '1 second',
-                   attempts=attempts+1,phase='working' WHERE bot=%s AND seq=%s""",
-                   (attempt,cfg["attempt_lease_seconds"],row["bot"],row["seq"]))
+                   attempts=attempts+1,phase=%s WHERE bot=%s AND seq=%s""",
+                   (attempt,cfg["attempt_lease_seconds"],phase,row["bot"],row["seq"]))
         row.update(attempt_id=attempt, heartbeat=cfg["attempt_heartbeat_seconds"],
                    duration=cfg["attempt_lease_seconds"])
         return row
@@ -487,6 +488,8 @@ def execute(item):
             return True
         cfg=store.config(db)
         retry = case_context.resume(db, case, saved) if source_mcp.enabled() else None
+        if assistant_free_form(case, item) or (item["bot"] == "web" and not item["work_text"].startswith("/")):
+            catalog_progress.report(db, case, item, "searching")
     with turn_limits.scope(cfg, saved if source_mcp.enabled() else None):
         return execute_dialogue(item, case, cfg, deferred, retry)
 
@@ -555,7 +558,7 @@ def execute_dialogue(item, case, cfg, deferred, retry):
               case["assignment_version"],case["selection_version"],case["mode"],case["state"]):
             db.execute("UPDATE inbox SET attempt_id=NULL,attempt_until=NULL WHERE bot=%s AND seq=%s",
                        (item["bot"],item["seq"]))
-            finish_progress(db, item)
+            reply_stream.finish(db, item)
             return "recalculate" if use_context else False
         else:
             if not use_context and finish_previous(db, current, deferred, item, turn, cfg):
@@ -623,7 +626,7 @@ def commit_context(cfg, item, context_key, pending=None, delayed=False):
             if held(db, item):
                 db.execute("UPDATE inbox SET attempt_id=NULL,attempt_until=NULL WHERE bot=%s AND seq=%s",
                            (item["bot"], item["seq"]))
-                finish_progress(db, item)
+                reply_stream.finish(db, item)
         return "recalculate"
     if pending and delayed and receipt.knowledge_query:
         from uuid import UUID
@@ -645,8 +648,9 @@ def record_failure(db, row, cfg, exhausted):
     db.execute("""UPDATE inbox SET failed=%s,attempt_id=NULL,attempt_until=NULL,
                next_attempt=now()+%s*interval '1 minute' WHERE bot=%s AND seq=%s""",
                (exhausted,limits["recovery_interval_minutes"],row["bot"],row["seq"]))
-    finish_progress(db, row)
+    reply_stream.finish(db, row)
     if exhausted:
+        catalog_progress.finish(db, row)
         failure_cycles.exhausted(db,row["bot"],row["seq"])
         if row["bot"] != "staff" and row["case_id"] and not row["delay_notified"]:
             db.execute("UPDATE inbox SET delay_notified=true WHERE bot=%s AND seq=%s",(row["bot"],row["seq"]))

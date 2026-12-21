@@ -10,19 +10,33 @@ import httpx
 import pytest
 from psycopg.types.json import Jsonb
 
-from services.api.viapol import catalog, store
+from services.api.viapol import (
+    catalog,
+    catalog_progress,
+    dialogue,
+    domain_mcp,
+    ingress,
+    store,
+)
 from services.api.viapol.app import app
+from tests.test_case_context import incoming
+from tests.test_case_context import tools as tools  # noqa: PLC0414
 from tests.test_confirm_departure import START
-from tests.test_telegram_isolation import client, update
+from tests.test_dialogue_graph import DAY, observation
+from tests.test_model_privacy import configure_telegram_models
+from tests.test_telegram_isolation import client as client  # noqa: PLC0414
+from tests.test_telegram_isolation import update
 from tests.test_web_journey import new_session
-from tests.test_web_ui import ApiFixture, browser, web_servers
+from tests.test_web_ui import ApiFixture
+from tests.test_web_ui import browser as browser  # noqa: PLC0414
+from tests.test_web_ui import web_servers as web_servers  # noqa: PLC0414
 
 SOURCE = "https://viapol.by/test"
 TEXT = {"ru": f"Хочу на экскурсию на {START} 2 человека",
         "en": f"Find a tour for 2 people on {START}"}
 LABELS = {
-    "ru": "Проверяю даты и свободные места.",
-    "en": "Checking dates and availability.",
+    "ru": "Проверяю ваш запрос…",
+    "en": "Checking your request…",
 }
 
 
@@ -148,6 +162,134 @@ def resolve_telegram(client, command, *, message_id=None, outcome=None):
             message_id = 1000 + command["id"]
         response = client.post(path + "/ack", json=body | {"message_id": message_id})
     assert response.status_code == 200, response.text
+
+
+@pytest.mark.parametrize("channel", ["telegram", "pwa", "widget"])
+@pytest.mark.parametrize("lang", ["ru", "en"])
+def test_status_precedes_controller_and_survives_model_switch(client, tools, monkeypatch, channel, lang):
+    configure_telegram_models()
+    checking, checked, fallback, release = (Event() for _ in range(4))
+    calls = []
+
+    def model(settings, role, instruction, content):
+        calls.append(role)
+        if role == "controller":
+            checking.set()
+            assert checked.wait(15)
+            return "SAFE"
+        if role == "primary":
+            return None
+        fallback.set()
+        assert release.wait(15)
+        return json.dumps({"intent": "plan", "people": 2, "date_options": [{"start": DAY, "end": DAY}]})
+
+    monkeypatch.setattr(dialogue.privacy, "entity_spans", lambda *args: [])
+    monkeypatch.setattr(dialogue, "_call_model", model)
+    monkeypatch.setattr(domain_mcp, "catalog_for_period", lambda query: observation())
+    text = f"Нас двое на {DAY}" if lang == "ru" else f"Two people on {DAY}"
+    operation = str(uuid4())
+    with ThreadPoolExecutor() as pool:
+        if channel == "telegram":
+            with store.connect() as db:
+                case = store.channel_case(db, channel, "51", lang)["id"]
+            response = pool.submit(client.post, "/internal/telegram/public/updates", json=update(1, 51, text))
+        else:
+            case, headers = new_session(client, channel, lang)
+            response = pool.submit(client.post, "/v1/messages", headers=headers, json={
+                "case": case, "lang": lang, "text": text, "operation": operation,
+            })
+        try:
+            assert checking.wait(10)
+            if channel == "telegram":
+                status = telegram_command(client)
+                assert status.get("args") == {"chat_id": 51, "text": LABELS[lang]}
+                resolve_telegram(client, status, message_id=43)
+            else:
+                initial = asyncio.run(first_sse_progress(headers, case))
+                assert initial["phase"] == "searching" and initial["operation"] == operation
+            checked.set()
+            assert fallback.wait(10)
+            assert calls == ["controller", "primary", "fallback"]
+            if channel == "telegram":
+                assert not telegram_command(client)
+            else:
+                pending = client.get("/v1/history", headers=headers).json()
+                assert pending["progress"] == initial and not pending["options"] and not pending["draft"]
+                assert [row["body"] for row in pending["messages"]] == [text]
+        finally:
+            checked.set()
+            release.set()
+        assert response.result().is_success
+
+    if channel == "telegram":
+        cleanup = telegram_command(client)
+        assert cleanup["method"] == "deleteMessage" and cleanup["args"]["message_id"] == 43
+        resolve_telegram(client, cleanup)
+        assert telegram_command(client)["args"]["text"] != LABELS[lang]
+    else:
+        result = client.get("/v1/history", headers=headers).json()
+        assert result["progress"]["phase"] == "idle" and result["options"][0]["date"] == DAY
+        request, reply, card = result["messages"]
+        assert request["body"] == text and reply["author"] == "ai" and reply["body"] != LABELS[lang]
+        assert card["author"] == "ai" and DAY in card["body"]
+
+
+@pytest.mark.parametrize("expired", [False, True])
+@pytest.mark.parametrize("late_receipt", [False, True])
+def test_retry_keeps_one_status_and_rejects_stale_attempt(client, expired, late_receipt):
+    item = incoming()
+    with store.connect() as db:
+        case = db.execute("SELECT * FROM cases WHERE id=%s", (item["case_id"],)).fetchone()
+        catalog_progress.report(db, case, item, "searching")
+    status = telegram_command(client)
+    path = f"/internal/telegram/public/{status['id']}"
+    receipt = {"lease": status["lease"]}
+    assert client.post(path + "/begin", json=receipt).json() == {"send": True}
+
+    def acknowledge():
+        assert client.post(path + "/ack", json=receipt | {"message_id": 15}).json() == {"sent": True}
+
+    if not late_receipt:
+        acknowledge()
+    if expired:
+        with store.connect() as db:
+            db.execute("UPDATE inbox SET attempt_until=now()")
+    else:
+        ingress.fail(item)
+        with store.connect() as db:
+            db.execute("UPDATE inbox SET next_attempt=NULL")
+    if late_receipt:
+        acknowledge()
+    retry = ingress.claim("public")
+    assert retry["attempt_id"] != item["attempt_id"]
+    with store.connect() as db:
+        catalog_progress.report(db, case, retry, "searching")
+        catalog_progress.report(db, case, item, "saved_schedule")
+        catalog_progress.finish(db, item)
+        assert catalog_progress.current(db, case["id"])["phase"] == "searching"
+    assert not telegram_command(client)
+    with store.connect() as db:
+        ingress.complete(db, retry)
+    cleanup = telegram_command(client)
+    assert cleanup["method"] == "deleteMessage" and cleanup["args"]["message_id"] == 15
+    resolve_telegram(client, cleanup)
+    assert not telegram_command(client)
+
+
+def test_exhausted_attempt_removes_the_status_before_the_delay_notice(client):
+    item = incoming()
+    with store.connect() as db:
+        case = db.execute("SELECT * FROM cases WHERE id=%s", (item["case_id"],)).fetchone()
+        catalog_progress.report(db, case, item, "searching")
+        db.execute("UPDATE inbox SET attempts=%s", (store.config(db)["telegram_ingress"]["max_processing_attempts"],))
+    resolve_telegram(client, telegram_command(client), message_id=13)
+    ingress.fail(item)
+    cleanup = telegram_command(client)
+    assert cleanup["method"] == "deleteMessage" and cleanup["args"]["message_id"] == 13
+    resolve_telegram(client, cleanup)
+    assert "Ответ задерживается" in telegram_command(client)["args"]["text"]
+    with store.connect() as db:
+        assert catalog_progress.current(db, case["id"])["phase"] == "delayed"
 
 
 @pytest.mark.parametrize("lang", ["ru", "en"])

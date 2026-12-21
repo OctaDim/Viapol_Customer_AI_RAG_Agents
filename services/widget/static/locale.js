@@ -46,7 +46,7 @@ const copy = {
   offline: ['Нет связи с помощником.', 'The assistant is offline.'],
   sessionEnded: ['Сеанс завершён. Можно начать новый подбор.', 'This session has ended. You can start a new conversation.'],
   storageUnavailable: ['Браузер не сохраняет данные в этом окне.', 'This browser cannot store data in this window.'],
-  searching: ['Проверяю даты и свободные места.', 'Checking dates and availability.'],
+  searching: ['Проверяю ваш запрос…', 'Checking your request…'],
   delayed: ['Ответ задерживается. Ваши сообщения сохранены.', 'The reply is delayed. Your messages are saved.'],
 };
 

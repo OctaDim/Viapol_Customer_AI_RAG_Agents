@@ -677,7 +677,7 @@ def test_real_processes_show_one_catalog_status_in_each_channel(browser, dialogu
     en = language == "en"
     text = ("Nesvizh, 2 adults on " if en else "Несвиж, нас 2 ") + provider.day
     final = "Here are matching departures." if en else "Вот подходящие выезды."
-    label = "Checking dates and availability." if en else "Проверяю даты и свободные места."
+    label = "Checking your request…" if en else "Проверяю ваш запрос…"
     provider.schedule_released.clear()
     provider.schedule_photo = "https://viapol.by/test-photo.png"
     with browser.new_context(service_workers="block") as context:
@@ -705,6 +705,7 @@ def test_real_processes_show_one_catalog_status_in_each_channel(browser, dialogu
         with provider.changed:
             assert provider.changed.wait_for(lambda: any(method == "sendPhoto" for _, method, _ in provider.sent), timeout=12)
             methods = [method for role, method, args in provider.sent if role == "public" and args.get("chat_id") == telegram_id]
+            assert sum(args.get("text") == label for _, _, args in provider.sent) == 1
         assert methods.count("deleteMessage") == 1 and "sendMessageDraft" not in methods
         assert methods.index("deleteMessage") < methods.index("sendPhoto")
 

@@ -1,12 +1,11 @@
-"""Project the current catalog step into web and transient Telegram delivery."""
+"""Project one tourist request status into web and transient Telegram delivery."""
 from psycopg.types.json import Jsonb
 
 from . import routing
 
-
 MARKER = "catalog_progress"
 SEARCH_PHASES = {"searching", "saved_schedule"}
-LABELS = {"ru": "Проверяю даты и свободные места.", "en": "Checking dates and availability."}
+LABELS = {"ru": "Проверяю ваш запрос…", "en": "Checking your request…"}
 
 
 def current(db, case_id):
@@ -22,7 +21,7 @@ def current(db, case_id):
     phase = "queued"
     if active["failed"]:
         phase = "delayed"
-    elif active["running"]:
+    elif active["running"] or active["phase"] in SEARCH_PHASES:
         phase = active["phase"] or "working"
     return {"phase": phase, "operation": operation or f"{bot}:{seq}", "request": event.get("public_input_id")}
 
@@ -31,15 +30,33 @@ def is_command(command):
     return command["bot"] == "public" and MARKER in command["args"]
 
 
-def _active_phase(db, command, context):
+def claim_phase(db, item, attempt):
+    if not item["attempts"] or item["phase"] not in SEARCH_PHASES:
+        return "working"
+    # Keep the original send and its cleanup tied to the new lease of this same input.
+    if item["bot"] == "public":
+        rebound = db.execute("""
+            UPDATE outbox SET args=jsonb_set(args,'{catalog_progress,attempt}',to_jsonb(%s::text))
+            WHERE case_id=%s AND bot='public' AND method='sendMessage'
+                AND args->'catalog_progress'->>'bot'=%s AND args->'catalog_progress'->>'seq'=%s
+                AND args->'catalog_progress'->>'phase' IS NOT NULL AND status IN ('ready','sent')
+        """, (str(attempt), item["case_id"], item["bot"], item["seq"]))
+        if not rebound.rowcount:
+            return "working"
+    return item["phase"]
+
+
+def _active_phase(db, command, context, *, receipt=False):
     row = db.execute("""
         SELECT i.phase FROM inbox i JOIN cases c ON c.id=i.case_id
         JOIN channels h ON h.case_id=c.id AND h.kind='telegram' AND h.identity=%s
         WHERE c.origin_channel='telegram' AND c.origin_identity=h.identity
-            AND i.bot=%s AND i.seq=%s AND i.attempt_id=%s AND i.case_id=%s
-            AND NOT i.done AND i.attempt_until>now() AND c.mode!='human'
-    """, (str(command["target"]), context["bot"], context["seq"], context["attempt"],
-          command["case_id"])).fetchone()
+            AND i.bot=%s AND i.seq=%s AND i.case_id=%s
+            AND NOT i.done AND NOT i.failed AND c.mode!='human'
+            AND ((i.attempt_id=%s AND i.attempt_until>now())
+                 OR (%s AND (i.attempt_id IS NULL OR i.attempt_id=%s)))
+    """, (str(command["target"]), context["bot"], context["seq"], command["case_id"],
+          context["attempt"], receipt, context["attempt"])).fetchone()
     return row["phase"] if row else None
 
 
@@ -125,4 +142,4 @@ def acknowledge(db, command, message_id):
     db.execute("UPDATE outbox SET status='held' WHERE id=%s", (cleanup,))
     context = command["args"][MARKER] | {"message_id": message_id, "cleanup": cleanup}
     db.execute("UPDATE outbox SET args=args || %s WHERE id=%s", (Jsonb({MARKER: context}), command["id"]))
-    _queue_change(db, command, context, _active_phase(db, command, context))
+    _queue_change(db, command, context, _active_phase(db, command, context, receipt=True))
