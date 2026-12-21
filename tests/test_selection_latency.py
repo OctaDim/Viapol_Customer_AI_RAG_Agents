@@ -342,3 +342,18 @@ def test_importable_non_model_cannot_trigger_download(monkeypatch):
     monkeypatch.setattr(spacy.cli, "download", lambda *a: pytest.fail("Unexpected download"))
     with pytest.raises(privacy.UnsafeFragment):
         privacy._analyzer("json", "json")
+
+
+def test_late_root_logging_setup_does_not_duplicate_metrics():
+    import subprocess
+    import sys
+
+    script = """
+import logging
+from viapol_mcp.timing import measure
+logging.basicConfig(level=logging.INFO)
+with measure("schedule_parse"):
+    pass
+"""
+    process = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True, check=True)
+    assert process.stderr.count('"stage":"schedule_parse"') == 1

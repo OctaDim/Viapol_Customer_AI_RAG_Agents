@@ -13,6 +13,7 @@ _log = logging.getLogger("viapol.timing")
 _log.setLevel(logging.INFO)
 if not _log.hasHandlers():
     _log.addHandler(logging.StreamHandler())
+    _log.propagate = False
 
 Stage = Literal[
     "privacy_startup", "context_startup", "dialogue_turn", "local_privacy", "privacy_batch",
