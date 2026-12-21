@@ -612,6 +612,28 @@ def test_admin_import_browser_round_trip(panel, width):
             control = page.get_by_role("spinbutton", name=label)
             expect(control).to_be_visible()
             expect(control).to_have_value(str(current["itinerary"][key]))
+        page.get_by_text("Время обработки реплики и ожидания внешних сервисов", exact=True).click()
+        for label, key in (
+            ("Общий срок обработки реплики", "dialogue_turn_seconds"),
+            ("Срок получения данных в пределах реплики", "dialogue_data_seconds"),
+            ("Основная модель", "llm_primary_seconds"),
+            ("Резервная модель", "llm_fallback_seconds"),
+            ("Проверка одного фрагмента контроллером", "llm_privacy_controller_seconds"),
+            ("Чтение одной страницы каталога", "viapol_website_seconds"),
+        ):
+            control = page.get_by_role("spinbutton", name=label)
+            expect(control).to_be_visible()
+            expect(control).to_have_value(str(current["timeouts"][key]))
+        page.get_by_text("Генерация ответов моделей", exact=True).click()
+        for label, key in (
+            ("Лимит токенов контроллера", "controller_max_tokens"),
+            ("Лимит токенов разбора намерений", "intent_max_tokens"),
+            ("Лимит токенов смысловой проверки", "semantic_max_tokens"),
+            ("Лимит токенов ответа или перевода", "reply_max_tokens"),
+        ):
+            expect(page.get_by_role("spinbutton", name=label)).to_have_value(str(current["generation"][key]))
+        effort = page.get_by_role("textbox", name="Уровень рассуждений при смысловой проверке")
+        expect(effort).to_have_value(current["generation"]["semantic_effort"])
         page.get_by_text("Доставка и соединения", exact=True).click()
         caption = page.get_by_role("spinbutton", name="Максимальная длина подписи к фото в Telegram")
         expect(caption).to_be_visible()

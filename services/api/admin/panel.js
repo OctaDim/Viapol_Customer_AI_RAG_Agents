@@ -143,6 +143,7 @@ const fieldNames = {
   dialogue_model_calls: 'Лимит обращений к диалоговой модели',
   dialogue_parallel_reads: 'Одновременные чтения для одной реплики',
   dialogue_repeats: 'Повторы предложения без новых данных',
+  viapol_website_seconds: 'Чтение одной страницы каталога',
   dialogue_turn_seconds: 'Общий срок обработки реплики',
   dialogue_data_seconds: 'Срок получения данных в пределах реплики',
   llm_primary_seconds: 'Основная модель',

@@ -46,7 +46,7 @@ h2 { font: 1.45rem Georgia, serif; }
 summary { cursor: pointer; font-weight: 600; }
 details[open] summary { margin-bottom: .7rem; }
 .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 15rem), 1fr)); gap: .75rem; }
-label { display: flex; flex-direction: column; gap: .35rem; max-width: 100%; font-weight: 550; }
+label { min-width: 0; overflow-wrap: anywhere; display: flex; flex-direction: column; gap: .35rem; max-width: 100%; font-weight: 550; }
 label.inline { flex-direction: row; align-items: center; }
 small { display: block; color: #4e645a; }
 input, textarea, select {
