@@ -12,6 +12,7 @@ from psycopg.types.json import Jsonb
 from services.api.viapol import catalog_progress, dialogue, domain_mcp, migrate, store
 from tests.test_mcp_domain import serve
 from tests.test_telegram_isolation import client as client  # noqa: PLC0414
+from tests.test_telegram_isolation import mock_model
 from tests.test_web_journey import legacy_schema
 
 URL = "https://viapol.by/nesvizh.htm"
@@ -87,7 +88,7 @@ def test_program_and_availability_workflow(date, seats, published_ticket, cached
     ts = datetime.fromisoformat(CHECKED)
     question = "Что входит в тур в Несвиж и есть ли два места на субботу?"
     monkeypatch.setattr(dialogue.privacy, "entity_spans", lambda *args: [])
-    monkeypatch.setattr(dialogue, "_call_model", model)
+    mock_model(monkeypatch, model)
     monkeypatch.setattr(dialogue, "_exact_seats", evaluate_seats)
     monkeypatch.setattr(domain_mcp, "list_tools", tools)
     monkeypatch.setattr(domain_mcp, "call_tool", call)
@@ -126,8 +127,8 @@ def test_unavailable_assistant_can_transfer_original_question(client, monkeypatc
         return []
 
     monkeypatch.setattr(domain_mcp, "list_tools", tools)
-    monkeypatch.setattr(dialogue, "_call_model",
-                        lambda settings, role, instruction, content: "SAFE" if role == "controller" else None)
+    mock_model(monkeypatch,
+               lambda settings, role, instruction, content: "SAFE" if role == "controller" else None)
     question = "Что входит в поездку?" if lang == "ru" else "What is included in the trip?"
     if channel == "telegram":
         with store.connect() as db:
@@ -236,7 +237,7 @@ def test_date_choices_restrict_the_current_catalog_search(monkeypatch, correctio
     cfg["models"]["controller"]["name"] = "privacy"
     cfg["models"]["primary"]["url"] = "https://fixture.invalid/v1"
     monkeypatch.setattr(dialogue.privacy, "entity_spans", lambda *args: [])
-    monkeypatch.setattr(dialogue, "_call_model", model)
+    mock_model(monkeypatch, model)
     monkeypatch.setattr(domain_mcp, "list_tools", tools)
     monkeypatch.setattr(domain_mcp, "call_tool", catalog_read)
     result = dialogue.build_graph(None).invoke({
@@ -295,7 +296,7 @@ def test_telegram_compound_search_publishes_one_result_through_both_mcp_levels(c
         return '{"intent":"program_availability","route":"Несвиж","people":2,"weekday":"saturday"}'
 
     monkeypatch.setattr(dialogue.privacy, "entity_spans", lambda *args: [])
-    monkeypatch.setattr(dialogue, "_call_model", model)
+    mock_model(monkeypatch, model)
     monkeypatch.setenv("VIAPOL_MCP_REQUIRED", "1")
     monkeypatch.setenv("VIAPOL_MCP_DOMAIN_TOKEN", "fixture-domain")
     monkeypatch.setenv("VIAPOL_MCP_SOURCE_TOKEN", "fixture-source")

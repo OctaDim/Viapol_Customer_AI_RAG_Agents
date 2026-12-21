@@ -25,7 +25,7 @@ from tests.test_confirm_departure import START
 from tests.test_dialogue_graph import DAY, observation
 from tests.test_model_privacy import configure_telegram_models
 from tests.test_telegram_isolation import client as client  # noqa: PLC0414
-from tests.test_telegram_isolation import update
+from tests.test_telegram_isolation import mock_model, update
 from tests.test_web_journey import new_session
 from tests.test_web_ui import ApiFixture
 from tests.test_web_ui import browser as browser  # noqa: PLC0414
@@ -184,7 +184,7 @@ def test_status_precedes_controller_and_survives_model_switch(client, tools, mon
         return json.dumps({"intent": "plan", "people": 2, "date_options": [{"start": DAY, "end": DAY}]})
 
     monkeypatch.setattr(dialogue.privacy, "entity_spans", lambda *args: [])
-    monkeypatch.setattr(dialogue, "_call_model", model)
+    mock_model(monkeypatch, model)
     monkeypatch.setattr(domain_mcp, "catalog_for_period", lambda query: observation())
     text = f"Нас двое на {DAY}" if lang == "ru" else f"Two people on {DAY}"
     operation = str(uuid4())

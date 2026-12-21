@@ -5,6 +5,8 @@ from functools import lru_cache
 from importlib.util import find_spec
 from pathlib import Path
 
+from pydantic import BaseModel, ConfigDict, Field
+
 
 class UnsafeFragment(ValueError):
     """The API cannot establish that the fragment is suitable for external review."""
@@ -15,13 +17,13 @@ _HORIZONTAL_SPACE = r"[ \t\u00a0\u202f]"
 
 # Labelled values supplement Presidio's language-specific entity recognizers.
 _PATTERNS = (
-    ("паспорт", re.compile(r"\b(?:passport(?:\s+(?:number|no\.?))?|паспорт(?:а|ные данные)?(?:\s+№)?)\s*[:#№=-]?\s*([A-ZА-Я]{0,3}\s*\d[\d -]*\d)", re.I)),
-    ("паспорт", re.compile(r"(?<!\w)([A-ZА-Я]{2}\d{7})(?!\w)", re.I)),
-    ("секрет", re.compile(r"\b(?:api[ _-]?key|token|password|secret|bearer|пароль|токен|ключ)\b\s*(?:(?:is|это)\b\s*)?[:=]?\s*([^\n,;]+)", re.I)),
+    ("паспорт", re.compile(r"\b(?:passport(?:\s+(?:number|no\.?))?|паспорт(?:а|ные данные)?(?:\s+№)?)\s*[:#№=-]?\s*([A-ZА-Я]{0,3}\s*\d[\d -]*\d)", re.IGNORECASE)),
+    ("паспорт", re.compile(r"(?<!\w)([A-ZА-Я]{2}\d{7})(?!\w)", re.IGNORECASE)),
+    ("секрет", re.compile(r"\b(?:api[ _-]?key|token|password|secret|bearer|пароль|токен|ключ)\b\s*(?:(?:is|это)\b\s*)?[:=]?\s*([^\n,;]+)", re.IGNORECASE)),
     ("секрет", re.compile(r"(?<!\w)((?:sk-|ghp_|xox[bp]-)[\w-]+)")),
     ("email", re.compile(r"([\w.!#$%&'*+/=?^_`{|}~-]+@[\w.-]+\.[\w-]+)")),
     ("телефон", re.compile(rf"(?<!\w)(\+?{_PHONE_DIGITS})(?!\w)")),
-    ("ссылка", re.compile(r"(https?://[^\s<>]+)", re.I)),
+    ("ссылка", re.compile(r"(https?://[^\s<>]+)", re.IGNORECASE)),
 )
 _MASKS = {"PERSON": "имя", "PHONE_NUMBER": "телефон", "EMAIL_ADDRESS": "email",
           "IP_ADDRESS": "IP", "URL": "ссылка", "CREDIT_CARD": "карта"}
@@ -33,6 +35,17 @@ _GROUP_WITH_ISO_DATE = re.compile(
 )
 
 
+class AnalyzerSettings(BaseModel):
+    model_config = ConfigDict(strict=True)
+    ru_model: str = Field(min_length=1)
+    en_model: str = Field(min_length=1)
+
+
+def preload(settings):
+    models = AnalyzerSettings.model_validate(settings)
+    _analyzer(models.ru_model, models.en_model)
+
+
 @lru_cache(maxsize=2)
 def _analyzer(ru_model, en_model):
     # Presidio can download missing models. Deployment supplies local packages;
@@ -42,6 +55,9 @@ def _analyzer(ru_model, en_model):
             raise UnsafeFragment()
         if not Path(model).is_dir() and not (model.isidentifier() and find_spec(model)):
             raise UnsafeFragment()
+    from spacy.util import is_package
+    if any(not (Path(model).is_dir() or is_package(model)) for model in (ru_model, en_model)):
+        raise UnsafeFragment()
     from presidio_analyzer import AnalyzerEngine
     from presidio_analyzer.nlp_engine import NlpEngineProvider
     provider = NlpEngineProvider(nlp_configuration={

@@ -10,7 +10,7 @@ from services.api.viapol import dialogue, domain_mcp, store
 from tests.test_case_context import client as client  # noqa: PLC0414
 from tests.test_case_context import tools as tools  # noqa: PLC0414
 from tests.test_model_privacy import configure_telegram_models
-from tests.test_telegram_isolation import update
+from tests.test_telegram_isolation import mock_model, update
 from tests.test_web_journey import new_session
 
 DAY = "2032-01-03"
@@ -77,7 +77,7 @@ def test_one_graph_from_discovery_to_published_answer(client, tools, monkeypatch
 
     monkeypatch.setattr(dialogue._PrivateGraph, "invoke", trace)
     monkeypatch.setattr(domain_mcp, "call_tool", call)
-    monkeypatch.setattr(dialogue, "_call_model", model)
+    mock_model(monkeypatch, model)
     monkeypatch.setattr(dialogue.privacy, "entity_spans", lambda *args: [])
     monkeypatch.setattr(domain_mcp, "catalog_for_period", lambda query: observation())
     monkeypatch.setattr(domain_mcp, "published_program", lambda query: domain_mcp.ProgramObservation.model_validate({
@@ -129,7 +129,7 @@ def test_confirmed_departure_published_once_if_description_expires(client, tools
         return json.dumps({"intent": "program_availability", "people": 2, "date_options": [{"start": DAY, "end": DAY}]})
 
     monkeypatch.setattr(agenda.Agenda, "receive", observe)
-    monkeypatch.setattr(dialogue, "_call_model", model)
+    mock_model(monkeypatch, model)
     monkeypatch.setattr(dialogue.privacy, "entity_spans", lambda *args: [])
     monkeypatch.setattr(domain_mcp, "catalog_for_period", lambda _: observation())
     monkeypatch.setattr(domain_mcp, "call_tool", call)
@@ -183,7 +183,7 @@ def test_revised_date_keeps_the_description_but_not_old_availability(client, too
             "data": {"title": "Несвиж", "included": ["Admission included"], "description": []},
         })
 
-    monkeypatch.setattr(dialogue, "_call_model", model)
+    mock_model(monkeypatch, model)
     monkeypatch.setattr(dialogue.privacy, "entity_spans", lambda *args: [])
     monkeypatch.setattr(domain_mcp, "catalog_for_period", catalogue)
     monkeypatch.setattr(domain_mcp, "published_program", program)
@@ -256,7 +256,7 @@ def test_combined_reply_to_telegram_card_uses_its_program_and_early_progress(cli
             observed.append(db.execute("SELECT phase FROM inbox WHERE NOT done").fetchone()["phase"])
         return json.dumps({"intent": "program_availability", "people": 2, "date_options": [{"start": DAY, "end": DAY}]})
 
-    monkeypatch.setattr(dialogue, "_call_model", model)
+    mock_model(monkeypatch, model)
     monkeypatch.setattr(dialogue.privacy, "entity_spans", lambda *args: [])
     monkeypatch.setattr(domain_mcp, "catalog_for_period", lambda _: observation())
     monkeypatch.setattr(domain_mcp, "published_program", lambda query: domain_mcp.ProgramObservation.model_validate({

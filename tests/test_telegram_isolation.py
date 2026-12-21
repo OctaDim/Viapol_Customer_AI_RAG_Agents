@@ -2,7 +2,7 @@
 import json
 import os
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from threading import Event
 from unittest.mock import patch
 from uuid import uuid4
@@ -44,9 +44,22 @@ def update(seq, chat, text):
             "from": {"id": chat}, "text": text}}
 
 
+def mock_model(monkeypatch, respond):
+    import asyncio
+
+    from services.api.viapol import dialogue
+
+    async def invoke(settings, role, instruction, content, *, report=None):
+        options = {"report": report} if report else {}
+        return await asyncio.to_thread(respond, settings, role, instruction, content, **options)
+
+    monkeypatch.setattr(dialogue, "_call_model_async", invoke)
+
+
 def fake_telegram_model(monkeypatch, responses):
     from psycopg.types.json import Jsonb
-    from services.api.viapol import dialogue, privacy
+
+    from services.api.viapol import privacy
 
     with store.connect() as db:
         cfg = store.config(db)
@@ -62,7 +75,7 @@ def fake_telegram_model(monkeypatch, responses):
         response = responses[payload["fragments"][0]]
         return json.dumps(response(payload) if callable(response) else response)
 
-    monkeypatch.setattr(dialogue, "_call_model", call_model)
+    mock_model(monkeypatch, call_model)
 
 
 def test_webhook_authenticates_role_and_reuses_the_durable_inbox(client):
@@ -130,7 +143,7 @@ def test_only_the_unavailable_webhook_falls_back_and_requires_an_explicit_return
     for bot in directions:
         assert not control(bot)["active"]
         post(bot, "registered")
-    start = int(datetime.now(timezone.utc).timestamp())
+    start = int(datetime.now(UTC).timestamp())
     with store.connect() as db:
         db.execute("UPDATE telegram_receivers SET last_error_at=%s", (start - 1000,))
     post("public", "observed", last_error=start - 900, pending=2)
@@ -162,7 +175,7 @@ def test_queued_tomorrow_uses_message_date_after_minsk_midnight(client, monkeypa
     class FrozenDatetime(datetime):
         @classmethod
         def now(cls, tz=None):
-            return cls(2026, 12, 7, 21, 15, tzinfo=timezone.utc).astimezone(tz)
+            return cls(2026, 12, 7, 21, 15, tzinfo=UTC).astimezone(tz)
 
     monkeypatch.setattr(dialogue, "datetime", FrozenDatetime)
     day = "2026-12-08"
@@ -174,14 +187,14 @@ def test_queued_tomorrow_uses_message_date_after_minsk_midnight(client, monkeypa
         "Хочу на экскурсию 2 человека": {"intent": "plan", "people": 2},
         "завтра": tomorrow,
     })
-    departure = dict(key="one", date=day, price="180 BYN", seats="2", route="Несвиж",
-                     title="Несвиж", photo="", url="https://viapol.by/test", cached=False, checked=day)
+    departure = {"key": "one", "date": day, "price": "180 BYN", "seats": "2", "route": "Несвиж",
+                     "title": "Несвиж", "photo": "", "url": "https://viapol.by/test", "cached": False, "checked": day}
     monkeypatch.setattr(dialogue.catalog, "refresh", lambda db, cfg: [departure])
 
     with store.connect() as db:
         for seq, text in [(1, "Хочу на экскурсию 2 человека"), (2, "завтра")]:
             event = update(seq, 101, text)
-            event["message"]["date"] = int(datetime(2026, 12, 7, 20, 45, tzinfo=timezone.utc).timestamp())
+            event["message"]["date"] = int(datetime(2026, 12, 7, 20, 45, tzinfo=UTC).timestamp())
             assert ingress.accept(db, "public", event)
     assert ingress.execute(ingress.claim("public"))
     assert ingress.execute(ingress.claim("public"))
@@ -366,7 +379,7 @@ def test_airflow_recovers_other_chats_and_staff_while_one_search_waits(client, m
         assert db.execute("SELECT count(*) AS n FROM messages WHERE author='ai'").fetchone()["n"] == 2
 
 
-def test_recovery_discards_uncommitted_result_and_keeps_committed_delivery(client, monkeypatch):
+def test_recovery_discards_uncommitted_result_and_keeps_committed_delivery(client, monkeypatch, caplog):
     from services.api.viapol import ingress
 
     request = "С чего начать?"
@@ -402,6 +415,8 @@ def test_recovery_discards_uncommitted_result_and_keeps_committed_delivery(clien
             release.set()
         assert not old.result(timeout=10)
 
+    timings = [json.loads(r.message) for r in caplog.records if r.name == "viapol.timing"]
+    assert {e["result"] for e in timings if e["stage"] == "dialogue_turn"} == {"success", "refused"}
     headers["Idempotency-Key"] = "recover-committed-reply"
     assert client.post(endpoint, headers=headers).is_success
     assert len(set(attempts)) == len(attempts) == 2
@@ -569,9 +584,9 @@ def test_midflight_input_preserves_only_independent_results(client, monkeypatch,
         if len(calls) == 1:
             started.set()
             assert proceed.wait(8)
-        return [dict(key="one",date="2032-01-01",price="180 BYN",seats="4",route="Несвиж",
-                     title="Семейный Несвиж",photo="",url="https://viapol.by/test",cached=False,
-                     checked="2032-01-01")]
+        return [{"key": "one","date": "2032-01-01","price": "180 BYN","seats": "4","route": "Несвиж",
+                     "title": "Семейный Несвиж","photo": "","url": "https://viapol.by/test","cached": False,
+                     "checked": "2032-01-01"}]
 
     with patch("services.api.viapol.catalog.refresh", search), ThreadPoolExecutor(2) as pool:
         first = pool.submit(client.post,"/internal/telegram/public/updates",
@@ -600,10 +615,12 @@ def test_midflight_input_preserves_only_independent_results(client, monkeypatch,
 
 
 def test_only_current_healthcheck_can_set_available(client):
-    from services.api.viapol import jobs
-    from datetime import datetime,timedelta
+    from datetime import datetime
     from zoneinfo import ZoneInfo
+
     from psycopg.types.json import Jsonb
+
+    from services.api.viapol import jobs
     with store.connect() as db:
         cfg=store.config(db)
         now=datetime.now(ZoneInfo(cfg["work_calendar"]["timezone"]))
@@ -681,6 +698,7 @@ def test_manual_restart_from_two_interfaces_replays_once(client):
 def test_previous_owner_grace_reassigns_without_resetting_deadline(client):
     from datetime import datetime, timedelta
     from zoneinfo import ZoneInfo
+
     from services.api.viapol import availability
     with store.connect() as db:
         cfg=store.config(db)
@@ -710,6 +728,7 @@ def test_previous_owner_grace_reassigns_without_resetting_deadline(client):
 
 def test_unmapped_staff_topic_enters_recovery_without_public_reply(client):
     from psycopg.types.json import Jsonb
+
     from services.api.viapol import ingress
     with store.connect() as db:
         cfg=store.config(db)
@@ -729,6 +748,7 @@ def test_unmapped_staff_topic_enters_recovery_without_public_reply(client):
 def test_existing_prototype_migrates_in_place_with_pending_topic(client,monkeypatch):
     """Exercise the production adoption path, including a pre-Alembic unfinished event."""
     from psycopg.types.json import Jsonb
+
     from services.api.viapol import ingress
     schema='legacy_'+uuid4().hex
     with store.connect() as db:
@@ -803,6 +823,7 @@ def test_expired_callback_never_blocks_public_text(client):
 
 def test_change_after_handoff_keeps_deadline_and_topic(client):
     from psycopg.types.json import Jsonb
+
     from services.api.viapol.routing import publish_turn
 
     with store.connect() as db:
@@ -832,6 +853,7 @@ def test_change_after_handoff_keeps_deadline_and_topic(client):
 
 def test_delayed_catalog_response_cannot_replace_fresh_snapshot(client, monkeypatch):
     import httpx
+
     from services.api.viapol import catalog
 
     started, release = Event(), Event()

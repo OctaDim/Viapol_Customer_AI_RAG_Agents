@@ -1,11 +1,12 @@
 """Durable Telegram intake; network work never holds the conversation lock."""
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from threading import Event, Thread
 from uuid import uuid4
 
 from psycopg.types.json import Jsonb
+from viapol_mcp.timing import measure
 
 from . import (
     case_context,
@@ -77,7 +78,7 @@ def bind_tourist_turn(db, seq, update, stream):
     if callback:
         routing.queue(db, "public", chat["id"], "answerCallbackQuery", {"callback_query_id":callback["id"]})
     timestamp = message.get("date") if not callback else None
-    posted_at = datetime.fromtimestamp(timestamp, timezone.utc) if timestamp else None
+    posted_at = datetime.fromtimestamp(timestamp, UTC) if timestamp else None
     bind_turn(db, case, "public", seq, text, posted_at=posted_at)
 
     reference = (message.get("reply_to_message") or {}).get("message_id")
@@ -108,7 +109,7 @@ def accept_web(db, case, text, lang, program_context, mode=None, *, operation=No
 
 
 def bind_turn(db, case, bot, seq, text, *, posted_at=None):
-    posted_at = posted_at or datetime.now(timezone.utc)
+    posted_at = posted_at or datetime.now(UTC)
     message_id = store.message(db, case["id"], "tourist", routing.tourist_turn_text(text, case["lang"]))
     part = {"text": text, "posted_at": posted_at.isoformat(), "message_id": message_id}
     db.execute("UPDATE cases SET last_tourist=clock_timestamp() WHERE id=%s", (case["id"],))
@@ -221,7 +222,7 @@ def heartbeat(item):
                         (item["duration"], item["bot"],item["seq"],item["attempt_id"]))
                     if not result.rowcount:
                         return
-            except Exception:
+            except Exception:  # noqa: BLE001 - never expose connection details from a background thread
                 # The final transaction rechecks the lease on database time.
                 return
     thread=Thread(target=renew,daemon=True)
@@ -492,8 +493,11 @@ def execute(item):
         retry = case_context.resume(db, case, saved) if source_mcp.enabled() else None
         if assistant_free_form(case, item) or (item["bot"] == "web" and not item["work_text"].startswith("/")):
             catalog_progress.report(db, case, item, "searching")
-    with turn_limits.scope(cfg, saved if source_mcp.enabled() else None):
-        return execute_dialogue(item, case, cfg, deferred, retry)
+    with measure("dialogue_turn") as timing, turn_limits.scope(cfg, saved if source_mcp.enabled() else None):
+        result = execute_dialogue(item, case, cfg, deferred, retry)
+        if result is not True:
+            timing.result = "refused"
+        return result
 
 
 def execute_dialogue(item, case, cfg, deferred, retry):
@@ -675,7 +679,7 @@ def process_one(bot, *, stream=None, case_id=None):
     try:
         result = execute(item)
         return {"processed": result is True or result == "recalculate", "case_id": item["case_id"], "claimed": True}
-    except Exception:
+    except Exception:  # noqa: BLE001 - every failed attempt must be persisted without logging the payload
         fail(item)
         return {"processed": False, "retry": True, "claimed": True}
 

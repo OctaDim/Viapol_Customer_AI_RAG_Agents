@@ -18,7 +18,7 @@ from services.api.viapol import (
 )
 from tests.test_model_privacy import provider, turn
 from tests.test_telegram_isolation import client as client  # noqa: PLC0414 - re-export the pytest fixture
-from tests.test_telegram_isolation import update
+from tests.test_telegram_isolation import mock_model, update
 
 
 def arrange(db, lang="ru"):
@@ -453,11 +453,11 @@ def test_staff_translation_sends_only_reviewed_fragment(client, monkeypatch):
         case_id, cfg = arrange(db, "en")
         cfg["models"]["controller"]["name"] = "fixture-privacy"
         cfg["models"]["primary"]["url"] = "http://127.0.0.1:1"
-        monkeypatch.setattr(staff_translation.dialogue, "_call_model", blocked)
+        mock_model(monkeypatch, blocked)
         assert staff_translation.translate(cfg, case_id, original, "en") is None
         assert reviewed == [("controller", safe)]
 
-        monkeypatch.setattr(staff_translation.dialogue, "_call_model", approved)
+        mock_model(monkeypatch, approved)
         assert command(db, case_id, 700, f"/translate-reply {original}", cfg)
         assert reviewed[1:] == [("controller", safe), ("primary", safe)]
         assert db.execute("SELECT id FROM messages WHERE public").fetchone() is None

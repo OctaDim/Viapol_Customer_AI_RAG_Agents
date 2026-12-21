@@ -1,12 +1,15 @@
 """Read published departure rows. No script from the source page is executed."""
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from contextvars import ContextVar
 from datetime import datetime
+from itertools import batched
 
 import httpx
 from psycopg.types.json import Jsonb
 from viapol_mcp.site import parse_page as parse_page  # noqa: PLC0414 - existing parser interface
 from viapol_mcp.site import read_schedule
+from viapol_mcp.timing import measure
 
 from . import source_mcp
 
@@ -70,25 +73,50 @@ def store_observation(db, source, rows, observation, complete, checked):
     return current, complete
 
 
+def _read_schedule(url, timeout):
+    try:
+        if source_mcp.enabled():
+            with measure("schedule_mcp"):
+                return source_mcp.schedule(url, timeout)
+        return read_schedule(url, timeout)
+    except (httpx.HTTPError, ValueError):
+        return None
+
+
 def refresh(db, cfg):
     all_rows = {}
     complete_sources = set()
-    for url in dict.fromkeys(cfg["source"].values()):
-        phase("searching")
-        try:
-            observation = db.execute("SELECT nextval('catalog_observations') AS id").fetchone()["id"]
-            timeout = cfg["timeouts"]["viapol_website_seconds"]
-            reader = source_mcp.schedule if source_mcp.enabled() else read_schedule
-            result = reader(url, timeout)
-            rows = [row.model_dump() for row in result.rows]
-            departures, confirmed = store_observation(
-                db, url, rows, observation, result.complete, datetime.fromisoformat(result.checked_at),
-            )
+    urls = list(dict.fromkeys(cfg["source"].values()))
+    if not urls:
+        return Departures([], complete_sources)
+    phase("searching")
+    workers = min(len(urls), cfg.get("itinerary", {}).get("dialogue_parallel_reads", 4))
+    timeout = cfg["timeouts"]["viapol_website_seconds"]
+    results = {}
+    with measure("catalog_reads") as timing, ThreadPoolExecutor(max_workers=workers) as pool:
+        for batch in batched(urls, workers):
+            # Never allocate observation numbers for a later batch behind blocked reads.
+            pending = {}
+            for url in batch:
+                observation = db.execute("SELECT nextval('catalog_observations') AS id").fetchone()["id"]
+                pending[url] = observation, pool.submit(_read_schedule, url, timeout)
+            for url, (observation, future) in pending.items():
+                results[url] = observation, future.result()
+        successes = sum(data is not None for _, data in results.values())
+        if successes < len(urls):
+            timing.result = "partial" if successes else "failed"
+    for url, (observation, result) in results.items():
+        if result is not None:
+            with measure("catalog_snapshot"):
+                rows = [row.model_dump() for row in result.rows]
+                departures, confirmed = store_observation(
+                    db, url, rows, observation, result.complete, datetime.fromisoformat(result.checked_at),
+                )
             if confirmed:
                 complete_sources.add(url)
             elif any(row["cached"] for row in departures):
                 phase("saved_schedule")
-        except (httpx.HTTPError, ValueError):
+        else:
             phase("saved_schedule")
             saved = db.execute("SELECT * FROM snapshots WHERE source=%s", (url,)).fetchone()
             if not saved:

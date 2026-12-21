@@ -4,12 +4,14 @@ import asyncio
 import html
 import re
 from datetime import UTC, date, datetime
+from functools import lru_cache
 from urllib.parse import urljoin, urlsplit
 
 import httpx
 from bs4 import BeautifulSoup
 
 from .models import ProgramResult, ScheduleResult
+from .timing import measure
 
 GROUP_FARE = re.compile(r"(?:за|на)\s+(?:всю\s+)?группу|\bper\s+group\b", re.IGNORECASE)
 PERSON_FARE = re.compile(r"(?:за|на|с)\s+(?:1\s+)?человека|\bper\s+person\b", re.IGNORECASE)
@@ -135,26 +137,38 @@ def fetch(url: str, timeout: float) -> httpx.Response:
         raise httpx.ReadTimeout("Official page deadline exceeded") from None
 
 
+@lru_cache(maxsize=3)
+def _parse_schedule(url: str, content: bytes):
+    # Only the parser output is reusable. Never cache the observation or its timestamp.
+    with measure("schedule_parse"):
+        encoding = "cp1251" if b"windows-1251" in content[:3000].lower() else "utf-8"
+        document = content.decode(encoding)
+        rows = parse_page(document, url)
+        links = list(re.finditer(r'\bid="VApublish_ahref_t\d+"', document, re.IGNORECASE))
+        complete = len(links) == len(rows) and bool(re.search(r"</html\s*>", document[links[-1].end():], re.IGNORECASE))
+        return rows, complete
+
+
 def read_schedule(url: str, timeout: float) -> ScheduleResult:
-    response = fetch(url, timeout=timeout)
-    response.raise_for_status()
+    with measure("schedule_download"):
+        response = fetch(url, timeout=timeout)
+        response.raise_for_status()
     checked = datetime.now(UTC).isoformat()
-    encoding = "cp1251" if b"windows-1251" in response.content[:3000].lower() else "utf-8"
-    document = response.content.decode(encoding)
-    rows = parse_page(document, url)
-    links = list(re.finditer(r'\bid="VApublish_ahref_t\d+"', document, re.IGNORECASE))
-    complete = len(links) == len(rows) and bool(re.search(r"</html\s*>", document[links[-1].end():], re.IGNORECASE))
-    return ScheduleResult.model_validate({
-        "source": url, "checked_at": checked, "complete": complete, "rows": rows,
-    })
+    rows, complete = _parse_schedule(url, response.content)
+    with measure("schedule_validation"):
+        return ScheduleResult.model_validate({
+            "source": url, "checked_at": checked, "complete": complete, "rows": rows,
+        })
 
 
 def read_program(url: str, timeout: float) -> ProgramResult:
-    response = fetch(url, timeout=timeout)
-    response.raise_for_status()
+    with measure("program_download"):
+        response = fetch(url, timeout=timeout)
+        response.raise_for_status()
+        if str(response.url) != url:
+            raise ValueError("Unexpected program address")
     checked = datetime.now(UTC).isoformat()
-    if str(response.url) != url:
-        raise ValueError("Unexpected program address")
-    return ProgramResult.model_validate({
-        "source": url, "checked_at": checked, "data": parse_program(response.content),
-    })
+    with measure("program_parse"):
+        return ProgramResult.model_validate({
+            "source": url, "checked_at": checked, "data": parse_program(response.content),
+        })

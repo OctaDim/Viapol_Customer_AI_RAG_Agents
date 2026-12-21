@@ -23,6 +23,7 @@ from viapol_mcp.protocol import (
     protected_app,
     session,
 )
+from viapol_mcp.timing import measure
 
 from . import (
     case_context,
@@ -177,6 +178,10 @@ def rechecked_departure(reference: DepartureReference) -> RecheckResult:
 
 
 def build_app():
+    # Resolve the lazy context dependencies here, after module initialization.
+    with measure("context_startup"):
+        from . import ingress, questions, routing  # noqa: F401
+
     server = create_server("Viapol domain operations", "DOMAIN", 8110, progress=True)
 
     @server.tool()
@@ -291,8 +296,9 @@ async def list_tools(allowed: Collection[str], timeout: float):
     """Return only the discovered definitions eligible for this request."""
     budget = turn_limits.active.get()
     seconds = min(timeout, budget.work_seconds()) if budget else timeout
-    async with turn_limits.bounded(seconds), session(peer("DOMAIN", 8110), timeout) as client:
-        return [tool for tool in await discover(client) if tool.name in allowed and tool.name in TOOLS]
+    with measure("list_tools"):
+        async with turn_limits.bounded(seconds), session(peer("DOMAIN", 8110), timeout) as client:
+            return [tool for tool in await discover(client) if tool.name in allowed and tool.name in TOOLS]
 
 
 async def call_tool(name: str, arguments: dict, allowed: Collection[str], timeout: float, *, progress=None):
@@ -301,8 +307,9 @@ async def call_tool(name: str, arguments: dict, allowed: Collection[str], timeou
         raise ValueError("MCP operation is not allowed for this request")
     input_model, output_model = TOOLS[name]
     command = input_model.model_validate(arguments)
-    async with turn_limits.operation(name):
-        return await _request(name, command, output_model, timeout, progress)
+    with measure(name):
+        async with turn_limits.operation(name):
+            return await _request(name, command, output_model, timeout, progress)
 
 
 async def _request(name, command, output_model, timeout, progress):

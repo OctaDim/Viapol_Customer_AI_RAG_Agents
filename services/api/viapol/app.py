@@ -4,14 +4,22 @@ import uuid
 from contextlib import asynccontextmanager
 from typing import Literal
 
-from fastapi import BackgroundTasks, Depends, FastAPI, Header, HTTPException, Response
+from fastapi import BackgroundTasks, Depends, FastAPI, Header, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, ConfigDict, Field
-from psycopg.types.json import Jsonb
 from starlette.concurrency import run_in_threadpool
 from starlette.datastructures import Headers
+from viapol_mcp.timing import measure
 
-from . import catalog, catalog_progress, ingress, reply_stream, routing, store, telegram_receivers
+from . import (
+    catalog_progress,
+    ingress,
+    privacy,
+    reply_stream,
+    routing,
+    store,
+    telegram_receivers,
+)
 from .admin import router as admin_router
 from .delivery import CASE_NOT_EXPIRED, SYSTEM_NOTICE, retention_parameters
 from .web import router as web_router
@@ -24,6 +32,14 @@ async def lifespan(app):
             store.ready(db)
     else:
         store.setup()
+    with store.connect() as db:
+        settings = store.config(db).get("privacy")
+    with measure("privacy_startup") as startup:
+        try:
+            privacy.preload(settings)
+        except Exception:  # noqa: BLE001 - keep staff operations available without logging model paths
+            # Failed loads are never cached. Each request must still pass local screening.
+            startup.result = "failed"
     yield
 
 

@@ -12,6 +12,7 @@ from tests.test_case_context import client as client  # noqa: PLC0414
 from tests.test_case_context import tools as tools  # noqa: PLC0414
 from tests.test_dialogue_graph import DAY, STAMP, URL, channel_session, observation
 from tests.test_model_privacy import configure_telegram_models
+from tests.test_telegram_isolation import mock_model
 
 
 def install(monkeypatch, respond):
@@ -24,7 +25,7 @@ def install(monkeypatch, respond):
         response = respond(role, json.loads(content))
         return json.dumps(response, ensure_ascii=False) if response else None
 
-    monkeypatch.setattr(dialogue, "_call_model", model)
+    mock_model(monkeypatch, model)
 
 
 def state(ident):
@@ -167,7 +168,7 @@ def test_privacy_denial_cannot_trigger_the_backup(client, tools, monkeypatch, bl
 
     configure_telegram_models()
     monkeypatch.setattr(dialogue.privacy, "entity_spans", lambda *args: [])
-    monkeypatch.setattr(dialogue, "_call_model", model)
+    mock_model(monkeypatch, model)
     send(1, "We will be changing trains")
     assert calls == (["primary"] if blocked else ["primary", "fallback"])
     profile, answers = state(ident)
@@ -201,7 +202,7 @@ def test_rejected_standalone_question_uses_backup_with_the_same_safe_context(mon
         return json.dumps({"missing": ["arrival"], "question": "К какому времени вы приедете?"})
 
     monkeypatch.setattr(dialogue.privacy, "entity_spans", lambda *args: [])
-    monkeypatch.setattr(dialogue, "_call_model", model)
+    mock_model(monkeypatch, model)
     result = clarifications.ask(request, "Resolve arrival after a train connection")
     assert [role for role, _ in calls] == ["primary", "fallback"]
     assert calls[0][1] == calls[1][1]
