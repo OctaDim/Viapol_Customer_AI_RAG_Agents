@@ -70,7 +70,8 @@ def test_one_graph_from_discovery_to_published_answer(client, tools, monkeypatch
         payload = json.loads(content)
         assert {"read_catalog", "read_program"} <= {tool["name"] for tool in payload["available_tools"]}
         events.append("plan")
-        return json.dumps({"intent": "plan", "people": 2, "date_options": [{"start": DAY, "end": DAY}],
+        return json.dumps({"intent": "plan", "requested_results": ["program", "availability"],
+                           "people": 2, "date_options": [{"start": DAY, "end": DAY}],
                            "tasks": [{"id": "places", "tool": "read_catalog", "arguments": {"start": DAY, "end": DAY}},
                                      {"id": "details", "tool": "read_program", "arguments": {"url": URL}}]})
 

@@ -97,6 +97,7 @@ class Turn(TypedDict, total=False):
     model_messages: list[tuple[str, datetime]]
     clarification: clarifications.Proposal | None
     provisional_search: bool
+    requested_results: list[str]
     same_search: bool | None
     published_profile: dict | None
     provisional_reply: bool
@@ -138,6 +139,7 @@ class _PrivateGraph:
         try:
             return self._compiled.invoke(state | {"agenda": flow}, {"recursion_limit": 100})
         except turn_limits.Reached:
+            _record("graph", "", flow.budget.started, "limit_reached")
             return limited_answer(state, flow)
         finally:
             flow.close()
@@ -152,12 +154,16 @@ def limited_answer(state, flow):
         parts.extend([program.data.title, *program.data.included, *program.data.description[:1]])
         if program.cached:
             parts.append(tr(state, "Последняя проверка — ", "Last checked on ") + program.checked_at)
+    profile = dict(flow.evidence.get("preferences", state["profile"]))
+    cards = [_option(row.model_dump(), profile) for row in flow.evidence.get("confirmed", [])]
+    if cards:
+        questions.record_list(profile, cards)
     for row in flow.evidence.get("confirmed", []):
         parts.append(tr(state, f"На {row.date} свободных мест — {row.seats}.",
                         f"Available places on {row.date} — {row.seats}."))
     parts.append(tr(state, "Остальные сведения проверить не удалось. Сотрудник может помочь с уточнением.",
                     "I could not verify all the details. A member of staff can help."))
-    return state | {"intent": "plan", "agenda": flow, "profile": flow.evidence.get("preferences", state["profile"]),
+    return state | {"intent": "plan", "agenda": flow, "profile": profile, "cards": cards,
                     "reply": "\n".join(parts),
                     "actions": [{"text": tr(state, "Поговорить с сотрудником", "Talk to Viapol staff"),
                                  "action": "/staff"}]}
@@ -819,6 +825,7 @@ def build_graph(db, *, on_interpretation=None, on_reply=None):
                 result["card_evidence"] = questions.published_details(db, t, cards, scheduled_cards=True)
                 result["fact_candidates"] = company_facts.read(t)
             except turn_limits.Reached:
+                _record("graph", "", t["agenda"].budget.started, "limit_reached")
                 result["reply"] += tr(t, " Дополнительные условия проверить не удалось.",
                                       " Additional details could not be verified.")
         return result

@@ -3,7 +3,6 @@
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from contextvars import copy_context
 from dataclasses import dataclass, field
-from time import monotonic
 
 from . import turn_limits
 from .tool_plan import Proposal
@@ -16,7 +15,6 @@ class Agenda:
     selection: int
     assignment: int
     channel: str
-    deadline: float
     definitions: list[dict] = field(default_factory=list)
     tasks: dict[str, Proposal] = field(default_factory=dict)
     pending: dict[str, Future] = field(default_factory=dict)
@@ -44,10 +42,8 @@ class Agenda:
     def start(cls, turn):
         cfg = turn["cfg"]
         versions = turn.get("versions", {})
-        timeout = cfg.get("timeouts", {}).get("viapol_website_seconds", 10)
         return cls(turn.get("message_id") or 0, versions.get("context", 0), versions.get("selection", 0),
                    versions.get("assignment", 0), turn.get("channel", "telegram" if turn.get("telegram") else "web"),
-                   monotonic() + timeout * (len(cfg.get("source", {})) + 1),
                    budget=turn_limits.active.get() or turn_limits.Budget(cfg))
 
     def add(self, name, args, dependencies=()):
@@ -64,6 +60,7 @@ class Agenda:
                 and set(task.depends_on) <= self.completed.keys()]
 
     def dispatch(self, execute):
+        self.budget.data_seconds()
         if self.executor is None:
             self.executor = ThreadPoolExecutor(max_workers=self.workers)
         for task in self.ready()[:self.workers - len(self.pending)]:
@@ -72,7 +69,7 @@ class Agenda:
             raise turn_limits.Reached()
 
     def receive(self):
-        ready, _ = wait(self.pending.values(), return_when=FIRST_COMPLETED, timeout=max(0, self.deadline - monotonic()))
+        ready, _ = wait(self.pending.values(), return_when=FIRST_COMPLETED, timeout=self.budget.data_seconds())
         if not ready:
             raise turn_limits.Reached()
         key = next(key for key, future in self.pending.items() if future in ready)
@@ -101,12 +98,10 @@ def plan(turn):
     flow.tasks = {task.id: task for task in turn.get("tasks", [])}
     if turn["intent"] not in ("staff", "staff_question", "choose", "fare_decision"):
         flow.budget.proposals(flow.tasks.values())
-    names = {task.tool for task in flow.tasks.values()}
     intent = turn["intent"]
     # Mandatory confirmations and user actions cannot be replaced by proposals.
-    if intent in ("program", "plan", "program_availability") and {"read_program", "read_catalog"} <= names:
-        intent = "program_availability"
-    if turn.get("previous_program") and intent == "plan" and turn.get("same_search") is not False:
+    if (turn.get("previous_program") and intent == "plan" and turn.get("same_search") is not False
+            and not turn.get("requested_results")):
         intent = "program_availability"
     if not flow.tasks:
         if intent == "plan":

@@ -156,7 +156,7 @@ def test_cached_program_repeated_on_two_dates_remains_two_departures(monkeypatch
                 "checked":datetime.now(timezone.utc)})
     def timeout(*args, **kwargs):
         raise httpx.ReadTimeout("test")
-    monkeypatch.setattr(httpx,"get",timeout)
+    monkeypatch.setattr("viapol_mcp.site.fetch",timeout)
     result=catalog.refresh(CachedDatabase(), {"source":{"tours":"https://viapol.by/test"},
                                                "timeouts":{"viapol_website_seconds":1}})
     assert [r["date"] for r in result]==[START,NEXT]

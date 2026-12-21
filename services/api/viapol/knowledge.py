@@ -15,7 +15,7 @@ import httpx
 from psycopg.types.json import Jsonb
 from viapol_mcp.knowledge import SearchStarted
 
-from . import store
+from . import store, turn_limits
 from .delivery import CASE_NOT_EXPIRED, retention_parameters
 from .staff_access import administrator_chats
 
@@ -534,11 +534,16 @@ def read_initial(cfg, pending):
         return None, False
     query, future, dispatched = pending
     short = cfg["timeouts"]["knowledge_base_initial_seconds"]
+    budget = turn_limits.active.get()
+    if budget:
+        short = min(short, budget.work_seconds())
     if isinstance(future, KnowledgeFuture) and future.external_started is None and not future.done():
         future.ready.wait(max(0, dispatched + short - monotonic()))
     actual = getattr(future, "external_started", None)
     start = max(dispatched, actual) if actual is not None else dispatched
     deadline = start + short
+    if budget:
+        deadline = min(deadline, monotonic() + budget.work_seconds())
     try:
         items = future.result(timeout=max(0, deadline - monotonic()))
         finished = getattr(future, "finished_at", None) or start

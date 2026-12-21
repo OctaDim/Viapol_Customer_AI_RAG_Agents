@@ -48,7 +48,8 @@ def enabled() -> bool:
 async def _read[T: MCPModel](
     tool: str, arguments, model: type[T], progress=None,
 ) -> T:
-    async with session(peer("SOURCE", 8111), arguments.timeout_seconds) as client:
+    async with (asyncio.timeout(arguments.timeout_seconds),
+                session(peer("SOURCE", 8111), arguments.timeout_seconds) as client):
         if tool not in {entry.name for entry in await discover(client)}:
             raise SourceUnavailable("Expected tool is unavailable")
         response = await client.call_tool(tool, arguments.model_dump(exclude_none=True), progress_callback=progress)
@@ -64,7 +65,7 @@ def _observe[T: (ScheduleResult, ProgramResult)](
         if result.source != url:
             raise SourceUnavailable("Unexpected observation source")
         return result
-    except (httpx.HTTPError, McpError, ValueError, ExceptionGroup):
+    except (TimeoutError, httpx.HTTPError, McpError, ValueError, ExceptionGroup):
         raise SourceUnavailable("Official observation unavailable") from None
 
 

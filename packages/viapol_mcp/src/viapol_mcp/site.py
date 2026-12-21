@@ -1,5 +1,6 @@
 """Read and parse published Viapol schedules and programs."""
 
+import asyncio
 import html
 import re
 from datetime import UTC, date, datetime
@@ -121,8 +122,21 @@ def parse_program(content):
     return {"title": normalize(title), "included": includes, "description": description}
 
 
+async def _download(url: str, timeout: float) -> httpx.Response:
+    async with asyncio.timeout(timeout), httpx.AsyncClient(timeout=timeout) as client:
+        return await client.get(url)
+
+
+def fetch(url: str, timeout: float) -> httpx.Response:
+    # The MCP server invokes this synchronous parser in a worker thread.
+    try:
+        return asyncio.run(_download(url, timeout))
+    except TimeoutError:
+        raise httpx.ReadTimeout("Official page deadline exceeded") from None
+
+
 def read_schedule(url: str, timeout: float) -> ScheduleResult:
-    response = httpx.get(url, timeout=timeout)
+    response = fetch(url, timeout=timeout)
     response.raise_for_status()
     checked = datetime.now(UTC).isoformat()
     encoding = "cp1251" if b"windows-1251" in response.content[:3000].lower() else "utf-8"
@@ -136,7 +150,7 @@ def read_schedule(url: str, timeout: float) -> ScheduleResult:
 
 
 def read_program(url: str, timeout: float) -> ProgramResult:
-    response = httpx.get(url, timeout=timeout)
+    response = fetch(url, timeout=timeout)
     response.raise_for_status()
     checked = datetime.now(UTC).isoformat()
     if str(response.url) != url:

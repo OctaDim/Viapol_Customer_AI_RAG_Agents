@@ -210,7 +210,7 @@ def test_partial_catalog_refresh_preserves_unseen_departure_and_its_check_time(c
         "<html>" + published(saturday, 3),
         "<html>" + published(saturday, 2) + "</html>",
     ])
-    monkeypatch.setattr(catalog.httpx, "get", lambda *_args, **_kwargs: httpx.Response(
+    monkeypatch.setattr("viapol_mcp.site.fetch", lambda *_args, **_kwargs: httpx.Response(
         200, request=httpx.Request("GET", url), text=next(pages)))
     with store.connect() as db:
         config = store.config(db) | {"source": {"test": url}}
@@ -787,7 +787,7 @@ def test_delayed_catalog_response_cannot_replace_fresh_snapshot(client, monkeypa
             return schedule(5)
         return schedule(2)
 
-    monkeypatch.setattr(catalog.httpx, "get", source)
+    monkeypatch.setattr("viapol_mcp.site.fetch", source)
 
     def refresh():
         with store.connect() as db:

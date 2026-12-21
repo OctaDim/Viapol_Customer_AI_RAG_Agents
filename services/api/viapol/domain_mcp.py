@@ -289,7 +289,9 @@ TOOLS: dict[str, tuple[type[MCPModel], type[MCPModel]]] = {
 
 async def list_tools(allowed: Collection[str], timeout: float):
     """Return only the discovered definitions eligible for this request."""
-    async with session(peer("DOMAIN", 8110), timeout) as client:
+    budget = turn_limits.active.get()
+    seconds = min(timeout, budget.work_seconds()) if budget else timeout
+    async with turn_limits.bounded(seconds), session(peer("DOMAIN", 8110), timeout) as client:
         return [tool for tool in await discover(client) if tool.name in allowed and tool.name in TOOLS]
 
 

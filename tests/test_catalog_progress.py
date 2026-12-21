@@ -58,7 +58,7 @@ def held_catalog(client, monkeypatch):
             assert release_saved.wait(25)
         return original_snapshot_rows(*args, **kwargs)
 
-    monkeypatch.setattr(catalog.httpx, "get", source)
+    monkeypatch.setattr("viapol_mcp.site.fetch", source)
     monkeypatch.setattr(catalog, "snapshot_rows", snapshot_rows)
     yield source_result, started, release_source, reading, release_saved
 
@@ -198,7 +198,7 @@ def test_replaced_web_operation_keeps_new_progress_after_late_fallback(client, h
     _, _, release_source, _, release_saved = held_catalog
     release_source.set()
     release_saved.set()
-    source = catalog.httpx.get
+    from viapol_mcp.site import fetch as source
     first_started, second_started = Event(), Event()
     release_first, release_second = Event(), Event()
     guard = Lock()
@@ -213,7 +213,7 @@ def test_replaced_web_operation_keeps_new_progress_after_late_fallback(client, h
         assert release_second.wait(25)
         return source(url, **options)
 
-    monkeypatch.setattr(catalog.httpx, "get", delayed)
+    monkeypatch.setattr("viapol_mcp.site.fetch", delayed)
     case, headers = new_session(client, "widget")
     original, replacement = str(uuid4()), str(uuid4())
     correction = "Теперь нас 3 человека"
