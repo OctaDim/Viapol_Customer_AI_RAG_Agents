@@ -475,3 +475,12 @@ Ruff и mypy с `--follow-imports=skip` прошли на 15 изменённы�
 - AE84 и AE158. Изолированные проверки включают двух туристов, перезапуск обработки после прерванной публикации, данные программы через MCP и управляемые ответы моделей. Эти результаты не подтверждают реальные внешние подключения. Живые сценарии, вся матрица каналов и проверка на новых формулировках остаются открыты до A9.
 
 Итог A1 на версии этого раздела — 176 из 176 за 186,67 с. Команда из корня с изолированной `VIAPOL_TEST_DATABASE_URL` и `PYTHONPATH=.:packages/viapol_mcp/src` — `uv run --locked --no-sync python -m pytest -q tests/test_selection_privacy.py tests/test_model_privacy.py tests/test_contextual_questions.py tests/test_tool_plan.py tests/test_turn_deadlines.py tests/test_dialogue_graph.py tests/test_catalog_workflow.py tests/test_selection_latency.py`. В предыдущих прогонах срабатывал тест тайм-аута контроллера и выявлялась повторная запись отказа. Оба прошли при повторе. Ruff, mypy с `--follow-imports=skip --explicit-package-bases` по шести изменённым файлам Python и `git diff --check` прошли.
+
+### A2 · независимые изменения поиска
+
+База `96d64e1`, результат в коммите этого раздела. На исходной версии три падения из восьми в [test_preference_edits.py](../../tests/test_preference_edits.py). Повторное указание взрослых сбрасывало состав, добавление и снятие не поддерживались. Состояние теперь хранит тип, приоритет, актуальность и источник условия. API связывает изменение с сообщением. Старый текст сохраняется как единое условие до явной правки.
+
+- AE2, AE5 и AE75. Проверены добавление второго требования, замена бюджета, замена и снятие пожелания, отмена длительности, сохранность выбранной карточки и состава. Неизвестная цель и конфликт операций отклоняются. Проверено чтение состояния после записи в PostgreSQL через новое соединение.
+- AE74 и AE167. Проверены конфликты версий, повтор команды через MCP, недоступность чужого состояния и отсутствие повторной публикации. Полный перезапуск стенда и живой проход остаются на A9.
+
+На той же изолированной установке выполнено `uv run --locked --no-sync python -m pytest -q tests/test_preference_edits.py tests/test_case_context.py tests/test_contextual_questions.py tests/test_confirm_departure.py tests/test_model_privacy.py tests/test_selection_privacy.py tests/test_tool_plan.py tests/test_turn_deadlines.py`. Прошли 188 из 188 за 144,22 с. Ruff, mypy с областью A2 и `git diff --check` прошли.

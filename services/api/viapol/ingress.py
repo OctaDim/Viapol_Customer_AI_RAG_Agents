@@ -25,7 +25,7 @@ from . import (
 
 SEARCH_FIELDS = ("route", "start", "end", "date_options", "people", "party_sizes",
                  "adults", "children", "budget", "duration_days", "interests", "priority", "accommodation",
-                 "departure_city", "special_conditions", "earliest_departure")
+                 "departure_city", "special_conditions", "conditions", "earliest_departure")
 PUBLISHED_LISTS = ("options", "previous_options")
 
 
@@ -320,6 +320,9 @@ def acknowledge_preferences(case, context, item, provisional, result):
             count = after["people"]
             note = dialogue.tr(t, f"Учёл изменение: вас {count}. Проверю места для всей группы.",
                                f"I’ve updated the group to {count}. I’ll check places for everyone.")
+        elif before.get("duration_days") and "duration_days" not in after:
+            note = dialogue.tr(t, "Снял ограничение по длительности. Проверю выезды.",
+                               "I’ve removed the duration limit. I’ll check departures.")
         elif before.get("date_options") != after.get("date_options") or before.get("start") != after.get("start"):
             note = dialogue.tr(t, "Учёл новые даты. Проверю выезды по обновлённым датам.",
                                "I’ve updated your dates. I’ll check departures on those dates.")

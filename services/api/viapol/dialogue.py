@@ -22,6 +22,7 @@ from . import (
     clarifications,
     company_facts,
     model_transport,
+    preferences,
     pricing,
     privacy,
     questions,
@@ -357,6 +358,9 @@ def interpret_telegram(t):
               "duration_days", "interests", "priority", "accommodation", "departure_city", "special_conditions",
               "awaiting_people", "pending_clarification", "earliest_departure")
     remembered = {field: profile[field] for field in fields if field in profile}
+    if profile.get("conditions") or profile.get("special_conditions"):
+        remembered["conditions"] = [row.model_dump(include={"id", "description", "kind", "priority"})
+                                    for row in preferences.conditions(profile) if row.active]
     if profile.get("tour_choice"):
         remembered["tour_choice"] = profile["tour_choice"]
     if profile.get("chosen"):
@@ -372,6 +376,10 @@ def interpret_telegram(t):
     fragments = [message for message, _ in messages]
     if remembered:
         fragments.append(json.dumps(remembered, ensure_ascii=False))
+    replies = [m.body for m in t.get("conversation") or []
+               if m.author == "ai" and m.id < (t.get("message_id") or 0)]
+    if replies:
+        fragments.append(json.dumps({"previous_assistant_reply": replies[-1]}, ensure_ascii=False))
     history = [m.body for m in t.get("conversation") or []
                if m.author == "tourist" and m.id < (t.get("message_id") or 0)]
     if history:
@@ -403,7 +411,8 @@ def interpret_telegram(t):
             rejection: list[str] = []
             if answer and (result := telegram_intent.apply(
                     answer, profile, dates[-1], ROUTES, independent_profile=t.get("published_profile"),
-                    contact=callback_contact, rejection=rejection, definitions=request.get("available_tools", []))):
+                    contact=callback_contact, rejection=rejection, message_id=t.get("message_id"),
+                    definitions=request.get("available_tools", []))):
                 _record("intent", model, started, "success")
                 result["available_tools"] = request.get("available_tools", [])
                 if result["intent"] == "compare" and not (

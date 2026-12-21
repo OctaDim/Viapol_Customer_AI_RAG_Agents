@@ -12,7 +12,7 @@ from pydantic import (
     field_validator,
 )
 
-from . import clarifications, tool_plan
+from . import clarifications, preferences, tool_plan
 from .pricing import CURRENCY, Budget
 
 TravelPreference = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=180,
@@ -57,6 +57,8 @@ class Interpretation(BaseModel):
     accommodation: TravelPreference | None = None
     departure_city: TravelPreference | None = None
     special_conditions: TravelPreference | None = None
+    condition_edits: list[preferences.Edit] = Field(default_factory=list)
+    clear: list[preferences.ClearField] = Field(default_factory=list)
     same_search: bool | None = None
     callback_contact: bool = False
     clarification: clarifications.Proposal | None = None
@@ -124,8 +126,15 @@ route (the place or program name, or an empty string for any route), people (tot
 adults, children, party_sizes (alternative headcounts), party_decision_date, date_options,
 budget, budget_basis, duration_days (when it is the required tour duration, not the traveller's
 stay), interests (an array of places or activities), accommodation, departure_city, and
-special_conditions (one concise string describing all constraints such as a slower pace
-or step-free access). Do not promise that these conditions are met.
+condition_edits. Each new constraint has the shape {"op":"add","description":"no stairs",
+"kind":"required"} with kind required, forbidden or preferred, optionally priority (positive integer,
+1 highest). Use the traveller's language. Keep independent preferences separate. For an explicit
+replacement use op replace with target (the existing condition id), description and kind. To remove
+one condition use {"op":"remove","target":1}. Use only active ids from the current search.
+Never weaken a requirement without an explicit request. For a specific cancelled field use clear,
+an array of field names (e.g. ["duration_days"]). Use date_options to cancel the date restriction.
+Omission or uncertainty preserves the old value. A discussed program is independent of the search
+and the chosen departure. Never treat a comparison count as the party size. Do not promise that these conditions are met.
 Set priority to budget or program only when
 the tourist explicitly names it as more important. For a private tour, collect the relevant
 preferences in the same conversation. Use staff when the tourist explicitly requests contact.
@@ -152,7 +161,7 @@ Propose tasks only for advertised tools and known arguments. Never copy an examp
 """.strip() + "\n" + clarifications.INSTRUCTION
 
 
-def apply(reply, profile, today, routes, *, independent_profile=None, contact=None, definitions=(), rejection=None):
+def apply(reply, profile, today, routes, *, independent_profile=None, contact=None, definitions=(), rejection=None, message_id=None):
     try:
         data = Interpretation.model_validate_json(reply, strict=True)
     except ValueError:
@@ -177,36 +186,15 @@ def apply(reply, profile, today, routes, *, independent_profile=None, contact=No
         else:
             p.pop("route", None)
 
-    sizes = sorted(set(data.party_sizes)) if data.party_sizes else []
-    people = data.people
-    if data.adults is not None:
-        combined = data.adults + (data.children or 0)
-        if data.children is not None and people is not None and people != combined:
-            return None
-        if people is None:
-            people = combined
-    if sizes:
-        if len(sizes) < 2 or (people is not None and people not in sizes):
-            return None
-        people = sizes[0]
-    if people is not None:
-        p["people"] = people
-        p.pop("party_sizes", None)
-        p.pop("party_decision_date", None)
-        p.pop("adults", None)
-        p.pop("children", None)
-    if sizes:
-        p["party_sizes"] = sizes
+    try:
+        preferences.update(p, data, message_id)
+        preferences.update_party(p, data)
+    except ValueError:
+        return None
     if data.party_decision_date:
         if not p.get("party_sizes") or data.party_decision_date < today:
             return None
         p["party_decision_date"] = data.party_decision_date.isoformat()
-    for field in ("adults", "children"):
-        if (count := getattr(data, field)) is not None:
-            if count > p.get("people", count):
-                return None
-            p[field] = count
-
     if data.budget is not None:
         if data.budget.currency not in CURRENCY.values():
             return None
@@ -214,7 +202,7 @@ def apply(reply, profile, today, routes, *, independent_profile=None, contact=No
     if data.budget_basis and p.get("budget"):
         p["budget"] = p["budget"] | {"basis": data.budget_basis}
     p.update(data.model_dump(include={"duration_days", "interests", "priority", "accommodation", "departure_city",
-                                      "special_conditions", "earliest_departure"},
+                                      "earliest_departure"},
                              exclude_none=True))
     date_options = data.date_options
     if data.weekday:

@@ -15,6 +15,7 @@ from viapol_mcp.models import DepartureDate, MCPModel
 
 from . import handoff_mcp, store
 from .delivery import CASE_NOT_EXPIRED, retention_parameters
+from .preferences import Condition
 
 Section = Literal[
     "preferences",
@@ -52,6 +53,7 @@ class Preferences(TypedDict, total=False):
     accommodation: str
     departure_city: str
     special_conditions: str
+    conditions: list[Condition]
     earliest_departure: str
     reference_price: Record
 
@@ -78,7 +80,7 @@ class Changes(MCPModel):
     pending_questions: Questions = Field(default_factory=Questions)
 
     def profile(self):
-        profile = {**self.preferences, **self.pending_questions}
+        profile = self.model_dump(mode="json")["preferences"] | dict(self.pending_questions)
         for key, value in (
             ("options", self.current_selection),
             ("previous_options", self.previous_selection),
