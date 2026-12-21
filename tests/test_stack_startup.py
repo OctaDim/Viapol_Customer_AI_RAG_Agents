@@ -47,19 +47,19 @@ def expect_ready(client, url, *, headers=None, predicate=lambda data: bool(data)
     raise AssertionError(f"Endpoint did not become ready: {url}")
 
 
-def unused_subnets():
+def unused_subnets(count):
     identifiers = subprocess.check_output(["docker", "network", "ls", "--quiet"], text=True).splitlines()
     used = []
     for network in json.loads(subprocess.check_output(["docker", "network", "inspect", *identifiers])):
         for item in network.get("IPAM", {}).get("Config") or []:
             if item.get("Subnet"):
                 used.append(ip_network(item["Subnet"]))
-    candidates = ip_network("172.30.240.0/20").subnets(new_prefix=24)
+    candidates = ip_network("172.30.224.0/19").subnets(new_prefix=24)
     free = [candidate for candidate in candidates
             if not any(candidate.version == existing.version and candidate.overlaps(existing) for existing in used)]
-    if len(free) < 4:
-        raise AssertionError("Four unused subnets are required for the fixture")
-    return free[:4]
+    if len(free) < count:
+        raise AssertionError(f"The fixture requires {count} unused subnets, found {len(free)}")
+    return free[:count]
 
 
 def isolated_copy(root):
@@ -207,7 +207,7 @@ def verify_airflow_metadata_move(root, tag, env, environments, ports, client, ap
     source_db = environments["airflow/metadata-db"]
     password = source_db["AIRFLOW_DB_PASSWORD"]
     target_db = source_db | {"AIRFLOW_DB_PORT": database_port, "COMPOSE_PROJECT_NAME": tag + "-moved-db"}
-    for path, subnet in zip((db_target, target), unused_subnets()[:2], strict=True):
+    for path, subnet in zip((db_target, target), unused_subnets(2), strict=True):
         (path / "compose.override.yaml").write_text(f"networks:\n  default:\n    ipam:\n      config:\n        - subnet: {subnet}\n")
     with (target / "compose.override.yaml").open("a") as override:
         override.write(f"  metadata:\n    external: true\n    name: {tag}-moved-db_default\nservices:\n")
@@ -311,7 +311,7 @@ def move_compose_volume(root, component, service, volume, variables, port_key, p
     target = root / f"moved-{component}"
     shutil.copytree(source, target, ignore=shutil.ignore_patterns(".env", "compose.override.yaml"))
     project = variables["COMPOSE_PROJECT_NAME"]
-    subnet = unused_subnets()[0]
+    subnet = unused_subnets(1)[0]
     (target / "compose.override.yaml").write_text(f"""networks:
   default:
     ipam:
@@ -396,6 +396,17 @@ def verify_relocated_stack(root, env, environments, ports, client, admin, state,
     original = identities()
     assert len(original) == 2
 
+    def await_receipts():
+        # Seeing the message at the fake Telegram endpoint precedes its API
+        # receipt. A planned cutover must not interrupt that acknowledgement.
+        end = time.monotonic() + 40
+        with psycopg.connect(dsn, autocommit=True) as db:
+            while db.execute("""
+                SELECT 1 FROM outbox WHERE status='ready' AND case_id=ANY(%s) LIMIT 1
+            """, ([case for case, _, _ in original],)).fetchone():
+                assert time.monotonic() < end, "Pending delivery before planned relocation"
+                time.sleep(0.1)
+
     def after_step(step, since):
         assert identities() == original
         response = client.post(address("api") + "/internal/jobs/catalog", headers={
@@ -413,8 +424,10 @@ def verify_relocated_stack(root, env, environments, ports, client, admin, state,
             assert len(state.wait_for("public", chat, lambda m, answer=answer: answer in m["text"])) == 1
             assert not any(answer in msg.get("text", "") for role, _, msg in state.sent
                            if role == "public" and msg.get("chat_id") in chats and msg.get("chat_id") != chat)
+        await_receipts()
         print(f"Acceptance cutover {step}: two conversations, {time.monotonic() - since:.1f} s", flush=True)
 
+    await_receipts()
     with ExitStack() as moved:
         when = time.monotonic()
         compose("stop", "api", "mcp_domain")
@@ -556,7 +569,8 @@ for suffix in ("empty", "running", "failed", "paused"):
     environments["api"]["VIAPOL_AIRFLOW_PASSWORD"] = environments["airflow"]["VIAPOL_AIRFLOW_PASSWORD"] = password
     environments["mcp_sources"]["VIAPOL_MCP_SOURCE_TOKEN"] = environments["api"]["VIAPOL_MCP_SOURCE_TOKEN"]
     docker_projects = ("database", "airflow/metadata-db", "minio", "airflow")
-    for index, (folder, subnet) in enumerate(zip(docker_projects, unused_subnets(), strict=True)):
+    subnets = unused_subnets(len(docker_projects))
+    for index, (folder, subnet) in enumerate(zip(docker_projects, subnets, strict=True)):
         environments[folder]["COMPOSE_PROJECT_NAME"] = f"{tag}-{index}"
         (root / "services" / folder / "compose.override.yaml").write_text(
             f"networks:\n  default:\n    ipam:\n      config:\n        - subnet: {subnet}\n"
@@ -575,7 +589,10 @@ for suffix in ("empty", "running", "failed", "paused"):
             "source": {kind: provider + "/schedule" for kind in ("excursions", "tours", "seasonal")},
             "models": {"primary": {"name": "primary", "url": provider + "/v1"},
                        "controller": {"name": "controller"}},
-            "transport": {"telegram_url": provider, "delivery_concurrency": 2, "assignment_wait_seconds": 1},
+            # Relocation can interrupt the interval between claiming an edit
+            # and starting it. Allow lease recovery within the 40 s assertion.
+            "transport": {"telegram_url": provider, "delivery_concurrency": 2, "assignment_wait_seconds": 1,
+                          "request_timeout_seconds": 5, "lease_seconds": 8},
             "web": {"origins": [addresses["pwa"], addresses["widget"]]},
             "airflow": {"url": addresses["airflow"]},
             "work_calendar": {"exceptions": {
