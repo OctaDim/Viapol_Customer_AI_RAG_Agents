@@ -6,12 +6,13 @@ import re
 from datetime import UTC, date, datetime, timedelta
 from itertools import batched
 from time import monotonic
-from typing import TypedDict
+from typing import Literal, TypedDict
 from zoneinfo import ZoneInfo
 
 from langchain_openai import ChatOpenAI
 from langgraph.graph import END, START, StateGraph
 from langsmith import tracing_context
+from pydantic import BaseModel, ConfigDict, Field
 from viapol_mcp.timing import measure
 
 from . import (
@@ -177,12 +178,24 @@ PUBLIC_MODEL_IDS = {"nvidia/nemotron-3.5-super-vl:free", "nvidia/nemotron-3.5-li
                     "gpt-6.3-astra", "gpt-6.2-sol", "gpt-6-luna"}
 
 
+class ModelEvent(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    time: datetime
+    stage: Literal["intent", "controller", "question", "semantic", "public_reply", "reply", "graph"]
+    model: str
+    duration_seconds: float = Field(ge=0, allow_inf_nan=False)
+    result: Literal["success", "fallback", "unconfigured", "cancelled", "approved", "controller_refused",
+                    "invalid_output", "timeout", "rate_limit", "provider_unavailable", "invalid_json",
+                    "schema_rejected", "business_rejected", "tool_rejected", "question_rejected",
+                    "limit_reached", "both_failed"]
+
+
 def _record(stage, model, started, result):
     if model and model not in PUBLIC_MODEL_IDS:
         model = "configured"
-    _audit.info(json.dumps({"time": datetime.now(UTC).isoformat(),
-                            "stage": stage, "model": model,
-                            "duration_seconds": monotonic() - started, "result": result}))
+    event = ModelEvent(time=datetime.now(UTC), stage=stage, model=model,
+                       duration_seconds=monotonic() - started, result=result)
+    _audit.info(event.model_dump_json())
 
 
 def invalid_proposal(answer):
@@ -215,7 +228,7 @@ async def _call_model_async(settings, role, instruction, content, *, report=None
     model = settings["models"][role]["name"]
     started = monotonic()
     task = _task(role, instruction)
-    stage = "public_reply" if report else role
+    stage = "public_reply" if report else "question" if instruction == clarifications.INSTRUCTION else task
     if role == "fallback":
         _record(stage, model, started, "fallback")
     if not model_transport.configured(settings, role):
@@ -387,10 +400,11 @@ def interpret_telegram(t):
             started = monotonic()
             model = t["cfg"]["models"][role]["name"]
             answer = turn_limits.invoke(_call_model, t["cfg"], role, telegram_intent.INSTRUCTION, content)
+            rejection: list[str] = []
             if answer and (result := telegram_intent.apply(
                     answer, profile, dates[-1], ROUTES, independent_profile=t.get("published_profile"),
-                    contact=callback_contact, definitions=request.get("available_tools", []))):
-                _record(role, model, started, "success")
+                    contact=callback_contact, rejection=rejection, definitions=request.get("available_tools", []))):
+                _record("intent", model, started, "success")
                 result["available_tools"] = request.get("available_tools", [])
                 if result["intent"] == "compare" and not (
                     t.get("context_read") and (questions.URL.search(t["text"])
@@ -404,7 +418,8 @@ def interpret_telegram(t):
                 result["profile"].pop("fallback_question", None)
                 return tour_choice.resolve(t, result, ROUTES)
             if answer:
-                _record(role, model, started, invalid_proposal(answer))
+                code = rejection[0] if rejection else "business_rejected"
+                _record("intent", model, started, invalid_proposal(answer) if code == "schema_rejected" else code)
         budget = turn_limits.active.get()
         if budget and budget.model_refused:
             _record("graph", "", budget.started, "limit_reached")

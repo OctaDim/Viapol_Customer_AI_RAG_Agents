@@ -91,8 +91,10 @@ def ask(turn, reason, *, evidence="", prefix="", actions=None):
     )
 
     case_context.check_active()
+    check_started = monotonic()
     proposal = turn.get("clarification")
     if proposal and not acceptable(turn, proposal):
+        _record("question", "", check_started, "question_rejected")
         # Never forward the rejected text or relax the controller. Generate a fresh question.
         proposal = None
         reason += " Ask a different, safe question without repeating what is already known."
@@ -114,12 +116,12 @@ def ask(turn, reason, *, evidence="", prefix="", actions=None):
                 try:
                     candidate = Proposal.model_validate_json(reply)
                 except ValueError:
-                    _record(role, model, started, invalid_proposal(reply))
+                    _record("question", model, started, invalid_proposal(reply))
                     continue
                 if not acceptable(turn, candidate):
-                    _record(role, model, started, "question_rejected")
+                    _record("question", model, started, "question_rejected")
                     continue
-                _record(role, model, started, "success")
+                _record("question", model, started, "success")
                 proposal = candidate
                 break
     if proposal and acceptable(turn, proposal):
@@ -130,6 +132,7 @@ def ask(turn, reason, *, evidence="", prefix="", actions=None):
             profile["pending_clarification"] = {"missing": proposal.missing, "question": proposal.question,
                                                 "task": turn["intent"]}
             return {"reply": prefix + proposal.question, "profile": profile, "actions": actions or []}
+        _record("question", "", check_started, "question_rejected")
     result = unavailable_reply(turn)
     result["reply"] = prefix + result["reply"]
     return result

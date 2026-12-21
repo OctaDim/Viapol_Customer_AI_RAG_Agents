@@ -1,4 +1,5 @@
 """Local preparation of message fragments for the independent privacy check."""
+import itertools
 import re
 from datetime import date
 from functools import lru_cache
@@ -17,6 +18,8 @@ _HORIZONTAL_SPACE = r"[ \t\u00a0\u202f]"
 
 # Labelled values supplement Presidio's language-specific entity recognizers.
 _PATTERNS = (
+    ("имя", re.compile(r"\b(?:меня зовут|мо[её] имя|фамилия|my name is|full name|surname)\s*[:=-]?\s*([^,;.!?\n\"]+)", re.IGNORECASE)),
+    ("адрес", re.compile(r"\b(?:адрес|address|живу по адресу|live at)\s*[:=-]?\s*([^;\n\"]+)", re.IGNORECASE)),
     ("паспорт", re.compile(r"\b(?:passport(?:\s+(?:number|no\.?))?|паспорт(?:а|ные данные)?(?:\s+№)?)\s*[:#№=-]?\s*([A-ZА-Я]{0,3}\s*\d[\d -]*\d)", re.IGNORECASE)),
     ("паспорт", re.compile(r"(?<!\w)([A-ZА-Я]{2}\d{7})(?!\w)", re.IGNORECASE)),
     ("секрет", re.compile(r"\b(?:api[ _-]?key|token|password|secret|bearer|пароль|токен|ключ)\b\s*(?:(?:is|это)\b\s*)?[:=]?\s*([^\n,;]+)", re.IGNORECASE)),
@@ -68,14 +71,81 @@ def _analyzer(ru_model, en_model):
     return AnalyzerEngine(nlp_engine=provider.create_engine(), supported_languages=["ru", "en"])
 
 
+# Names from published programmes. These are used for local screening only,
+# never to infer a destination, task or trip constraint.
+_PUBLIC = {
+    "минска", "минске", "минску", "беларусь", "belarus", "дудутки", "дудутках",
+    "дудуток", "dudutki", "trinity suburb", "троицкое предместье", "музей маляванки",
+    'музей материальной культуры "дудутки"', "легенды старого заславля",
+}
+_PRIVATE_CONTEXT = re.compile(
+    r"\b(?:имя|зовут|фамили\w*|живу|адрес\w*|улиц\w*|ул\.|name|address|live at|street)\b", re.IGNORECASE
+)
+_TRAVEL_CONTEXT = re.compile(
+    r"\b(?:из|в|по|город\w*|направлени\w*|отправлени\w*|выезд\w*|тур\w*|программ\w*|экскурси\w*|"
+    r"from|in|to|tour|tours|excursions?|departures?|city|trip|route|program)\b", re.IGNORECASE
+)
+
+
+def _public_entity(text, start, end, kind, routes):
+    if kind not in {"LOCATION", "ORGANIZATION", "PERSON", "NRP"}:
+        return False
+    value = text[start:end].casefold()
+    if value == "byn" and re.search(r"\d\s*$", text[:start]):
+        return True
+    if value == "музеи" and text[end:].startswith(" не "):
+        return True
+    if value == "russian" and text[:start].endswith("in "):
+        return True
+    if value not in routes and value not in _PUBLIC:
+        return False
+    context = text[text.rfind(";", 0, start) + 1:]
+    if _PRIVATE_CONTEXT.search(context):
+        return False
+    return kind != "PERSON" and bool(_TRAVEL_CONTEXT.search(context))
+
+
 def entity_spans(text, lang, cfg):
     analyzer = _analyzer(cfg["ru_model"], cfg["en_model"])
     # A tourist can use either language irrespective of the interface language.
     languages = dict.fromkeys([lang, *(["ru"] if re.search(r"[А-Яа-яЁё]", text) else []),
                                    *(["en"] if re.search(r"[a-zA-Z]", text) else [])])
-    for language in languages:
-        for item in analyzer.analyze(text=text, language=language):
+    artifacts = {code: analyzer.nlp_engine.process_text(text, code) for code in languages}
+    for language, doc in artifacts.items():
+        for item in analyzer.analyze(text=text, language=language, nlp_artifacts=doc):
+            if _foreign_noise(text, item, language, artifacts):
+                continue
             yield item.start, item.end, item.entity_type
+
+
+def _foreign_noise(text, item, language, artifacts):
+    # Judge a cross-script NER hit against the native parse. Retain unknown
+    # proper names, mixed scripts, partial tokens and all structured identifiers.
+    if item.entity_type not in {"PERSON", "ORGANIZATION", "NRP", "LOCATION"}:
+        return False
+    value = text[item.start:item.end]
+    native = "ru" if language == "en" else "en"
+    if native not in artifacts or _PRIVATE_CONTEXT.search(text[:item.start].rsplit(";", 1)[-1]):
+        return False
+    if not re.fullmatch(r"[а-яёА-ЯЁ \d-]+" if native == "ru" else r"[a-zA-Z \d-]+", value):
+        return False
+    span = artifacts[native].tokens.char_span(item.start, item.end)
+    if not span:
+        return False
+    for token in span:
+        if token.pos_ in {"PROPN", "X", "SYM"} and not (_public_entity(text, token.idx, token.idx + len(token), "LOCATION", {})
+                    or token.text.casefold() in {"минск", "minsk"} and _TRAVEL_CONTEXT.search(text)):
+            return False
+    return True
+
+
+def _segmented_entities(text, lang, cfg, boundaries):
+    for left, right in itertools.pairwise(boundaries):
+        fragment = text[left:right]
+        for start, end, kind in entity_spans(fragment, lang, cfg):
+            if not 0 <= start < end <= len(fragment):
+                raise UnsafeFragment()
+            yield left + start, left + end, kind
 
 
 def prepare_fragment(text, lang, case_id, cfg, public_routes, *, replacements=None):
@@ -99,10 +169,12 @@ def prepare_fragment(text, lang, case_id, cfg, public_routes, *, replacements=No
 
     for label, pattern in _PATTERNS:
         spans.extend((*match.span(1), f"<{label}>") for match in pattern.finditer(text))
-    for start, end, kind in entity_spans(text, lang, cfg):
-        if not 0 <= start < end <= len(text):
-            raise UnsafeFragment()
-        if kind == "DATE_TIME" or (kind == "LOCATION" and text[start:end].casefold() in public_routes):
+    # A labelled secret can contaminate NER of the next sentence. Screen
+    # the text after that boundary independently, preserving source offsets.
+    boundaries = [0, *(end + 1 for _, end, mask in spans
+                       if mask == "<секрет>" and text[end:end + 1] == ";"), len(text)]
+    for start, end, kind in _segmented_entities(text, lang, cfg, sorted(set(boundaries))):
+        if kind == "DATE_TIME" or _public_entity(text, start, end, kind, public_routes):
             continue
         mask = f"<ID: {case_id}>" if kind == "PERSON" else "<" + _MASKS.get(kind, "данные") + ">"
         spans.append((start, end, mask))

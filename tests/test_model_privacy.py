@@ -3,7 +3,7 @@ import asyncio
 import json
 import logging
 from contextlib import contextmanager
-from datetime import UTC, datetime, timezone
+from datetime import UTC, datetime
 from functools import partial
 from types import SimpleNamespace
 
@@ -331,7 +331,7 @@ def test_continuous_output_cannot_extend_model_deadlines(monkeypatch, caplog, op
     assert "timeout" in audit_results(caplog)
 
 
-def test_failed_local_processing_blocks_all_external_calls(monkeypatch):
+def test_failed_local_processing_blocks_all_external_calls(monkeypatch, caplog):
     from services.api.viapol import privacy
     def failed(*args):
         raise RuntimeError("SYNTHETIC_SECRET_IN_ERROR")
@@ -342,6 +342,9 @@ def test_failed_local_processing_blocks_all_external_calls(monkeypatch):
         assert "сотруднику" in result["reply"]
         assert result["profile"]["phone"]==t["profile"]["phone"]
     assert not calls
+    events = [json.loads(r.message) for r in caplog.records if r.name == "viapol.timing"]
+    assert [(e["stage"], e["result"]) for e in events] == [("local_privacy", "unavailable")]
+    assert "SYNTHETIC_SECRET_IN_ERROR" not in caplog.text
 
 
 def test_graph_disables_tracing_around_original_state(monkeypatch):
@@ -533,16 +536,15 @@ def test_telegram_free_form_checks_model_alternatives_against_catalog(client, mo
         ("12 января", {"start": f"{year}-01-12", "end": f"{year}-01-12"}),
     ]
     dates = [f"{year}-01-{day:02}" for day in (6, 9, 12, 18, 20)]
-    rows = [dict(key=str(i), date=day, price="180 BYN", seats="2", route="Несвиж",
-                 title="Несвиж", photo="", url="https://viapol.by/test", cached=False, checked=day)
+    rows = [{"key": str(i), "date": day, "price": "180 BYN", "seats": "2", "route": "Несвиж",
+                 "title": "Несвиж", "photo": "", "url": "https://viapol.by/test", "cached": False, "checked": day}
             for i, day in enumerate(dates)]
     monkeypatch.setattr(dialogue.catalog, "refresh", lambda *args: rows)
     ordered_mentions = ", ".join(readings[i][0] for i in order)
     text = f"Хочу в Несвиж на двоих, можно {ordered_mentions}. Телефон +375291234567."
     response = {"intent": "plan", "route": "Несвиж", "people": 2,
                 "callback_contact": True,
-                "date_options": [readings[i][1] for i in order],
-                "reply": "Цена 999 BYN, места гарантированы."}
+                "date_options": [readings[i][1] for i in order]}
     with provider(monkeypatch, primary_timeout=not primary_ok, answer=json.dumps(response)) as calls:
         result = client.post("/internal/telegram/public/updates", json=update(11, 55, text))
     assert result.json() == {"stored": True}
@@ -607,11 +609,12 @@ def test_telegram_provider_failure_preserves_preferences_until_model_recovers(cl
 
 @pytest.mark.parametrize("correction", [
     {"people": True},
+    {"reply": "Цена 999 BYN, места гарантированы."},
     {"date_options": [{"start": "2030-01-20", "end": "2030-01-12"}]},
 ])
 def test_invalid_telegram_model_output_preserves_saved_preferences(monkeypatch, correction):
     t = turn()
-    timestamp = datetime(2029, 12, 7, tzinfo=timezone.utc)
+    timestamp = datetime(2029, 12, 7, tzinfo=UTC)
     t["model_messages"] = [(t["text"], timestamp)]
     t["telegram"] = True
     t["profile"] = {"people": 3, "route": "Сула", "start": "2030-01-05", "end": "2030-01-05"}
@@ -628,7 +631,7 @@ def test_invalid_telegram_model_output_preserves_saved_preferences(monkeypatch, 
 
 def test_partial_telegram_interpretation_asks_in_ai_mode_without_manual_buttons(monkeypatch):
     t = turn()
-    t["model_messages"] = [(t["text"], datetime(2029, 12, 7, tzinfo=timezone.utc))]
+    t["model_messages"] = [(t["text"], datetime(2029, 12, 7, tzinfo=UTC))]
     t["telegram"] = True
     t["profile"] = {}
     monkeypatch.setattr(privacy, "entity_spans", lambda *args: [])

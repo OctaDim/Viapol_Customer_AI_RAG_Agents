@@ -21,6 +21,7 @@ Conditions = TypeAdapter(Annotated[list[TravelPreference], Field(min_length=1, m
 
 
 class DateOption(BaseModel):
+    model_config = ConfigDict(extra="forbid")
     start: date
     end: date | None
 
@@ -34,6 +35,7 @@ class TourChoice(BaseModel):
 
 
 class Interpretation(BaseModel):
+    model_config = ConfigDict(extra="forbid")
     tour_choice: TourChoice | None = None
     requested_results: list[Literal["departures", "program", "availability"]] = Field(default_factory=list, max_length=3)
     tasks: list[tool_plan.Proposal] = Field(default_factory=list)
@@ -150,11 +152,18 @@ Propose tasks only for advertised tools and known arguments. Never copy an examp
 """.strip() + "\n" + clarifications.INSTRUCTION
 
 
-def apply(reply, profile, today, routes, *, independent_profile=None, contact=None, definitions=()):
+def apply(reply, profile, today, routes, *, independent_profile=None, contact=None, definitions=(), rejection=None):
     try:
         data = Interpretation.model_validate_json(reply, strict=True)
+    except ValueError:
+        if rejection is not None:
+            rejection.append("schema_rejected")
+        return None
+    try:
         tool_plan.validate(data.tasks, definitions)
     except ValueError:
+        if rejection is not None:
+            rejection.append("tool_rejected")
         return None
     p = dict(independent_profile if data.same_search is False and independent_profile is not None else profile)
     if data.callback_contact and contact:

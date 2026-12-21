@@ -1,0 +1,88 @@
+[
+  {
+    "number": 7,
+    "language": "ru",
+    "turns": [
+      "Поменяем дату на 27 декабря 2026 года. Нас двое взрослых, выезжаем из Минска. Хотим в Дудутки, до 180 BYN на человека. Очень важно самим поработать с глиной. Покажите конкретные варианты и скажите, что подтверждено.",
+      "Меняем только направление поиска на Дудутки. Прежнюю программу больше не рассматриваем. Подберите выезды в Дудутки на 27.12.2026 для двух взрослых, по 180 BYN на человека.",
+      "Дудутки. Нас двое, 27 декабря 2026 года. Покажи, пожалуйста, доступные экскурсии.",
+      "В программе «Музей материальной культуры \"Дудутки\"» я сам смогу поработать на гончарном круге или только посмотрю на мастера?"
+    ]
+  },
+  {
+    "number": 15,
+    "language": "ru",
+    "turns": [
+      "Добрый день",
+      "Я бы что-то хотел, но пока сам не знаю что. Поможете разобраться?",
+      "Скорее тихая прогулка на природе. Но с нами бабушка, ей трудно долго стоять. Есть варианты без лестниц?",
+      "Нас двое взрослых. Только 25 декабря 2026 года, из Минска на один день, до 220 BYN на человека. Обязательно без лестниц, с возможностью присесть. Покажите конкретные экскурсии и скажите, где это подтверждено.",
+      "В туре «Легенды старого Заславля» точно можно обойтись без лестниц и делать перерывы сидя? Если информации нет, скажите прямо.",
+      "Теперь наш предел — 100 BYN на человека. Остальные условия прежние. Подберите заново, пожалуйста."
+    ]
+  },
+  {
+    "number": 16,
+    "language": "en",
+    "turns": [
+      "I'm not sure where to go. I like old workshops and would rather make something than listen to a long lecture. Any ideas?",
+      "Pottery, please. It would be just me, and I don't drive. Can I join a group from Minsk?",
+      "Sunday, 27 December 2026 only. Please show me specific one-day trips from Minsk under 190 BYN. I need to work with clay myself, not just watch a potter.",
+      "Please try again. One adult from Minsk on 2026-12-27. Show me one-day group excursions with pottery. My budget is 190 BYN per person.",
+      "Please drop the one-day duration filter. Show me excursions to Dudutki on 27 December 2026 for one adult, even if you cannot confirm the clay workshop. Please flag what is uncertain.",
+      "Compare these two departures for 27 December. Can I actually make pottery in either one? https://viapol.by/assembly/2.6.1.htm?t=30617 https://viapol.by/assembly/2.6.10.htm?t=30729"
+    ]
+  },
+  {
+    "number": 17,
+    "language": "ru",
+    "turns": [
+      "Хочу сделать сюрприз другу. Он любит поезда и совсем не любит музеи. С чего начать?",
+      "Из Минска 25 декабря 2026 года, на один день. Нас двое взрослых, до 250 BYN на каждого. Обязательно без посещения музеев. Хотелось бы прокатиться на поезде. Какие конкретные экскурсии подойдут?",
+      "Попробуем ещё раз. Покажите однодневные экскурсии из Минска на 2026-12-25 для двоих взрослых без посещения музеев. Поезд был бы плюсом.",
+      "Место отправления — Минск. Нас двое. Нужны выезды 25 декабря 2026 года без музеев, до 250 BYN с человека. Длительность не ограничиваю. Покажите карточки.",
+      "Любые направления. Покажите варианты на 25 декабря 2026 для двоих. Исключите экскурсии с посещением музея.",
+      "Сравните эти выезды на 25 декабря. Куда можно поехать без посещения музеев? https://viapol.by/assembly/2.29.1.htm?t=30779 https://viapol.by/assembly/5.1.htm?t=30112"
+    ]
+  },
+  {
+    "number": 18,
+    "language": "en",
+    "turns": [
+      "Hi! We'd like a day out that still works if it pours. We're two adults coming by train. What would you suggest?",
+      "Minsk or nearby, on 25 December 2026 only. Please show specific one-day excursions departing from Minsk no earlier than 10:00. Our train arrives at 09:15. We need a mostly indoor program and can spend up to 200 BYN per person.",
+      "Minsk, Belarus. A city tour of Minsk, please. Show departures for two adults on 2026-12-25 at 10:00 or later. We want to stay dry.",
+      "Remove the limit on trip duration. Show available tours of Minsk on 25 December 2026 starting at or after 10:00 for two adults. Keep our budget and preference for indoor activities.",
+      "Compare these departures. Can we join either after our train arrives at 09:15, with minimal time outside? https://viapol.by/assembly/5.1.htm?t=30112 https://viapol.by/assembly/1.1.1.htm?t=29632"
+    ]
+  },
+  {
+    "number": 19,
+    "language": "en",
+    "turns": [
+      "Please show me excursions to Dudutki on 27 December 2026 for one adult from Minsk. My budget is 190 BYN. I want to make pottery myself, not just watch a demonstration.",
+      "190 BYN per person including the excursion, transport and admission. Please show me the actual trips on December 27, even if the hands-on activity is not confirmed.",
+      "Dudutki on 2026-12-27. One adult. Show the departures, please.",
+      "Same trip, just spelling the name in Russian: Дудутки. Show me the departures on 27 December 2026 for one adult for up to 190 BYN per person."
+    ]
+  },
+  {
+    "number": 20,
+    "language": "en",
+    "turns": [
+      "Show me excursions from Minsk on 25 December 2026 starting at 10:00 or later for two adults. Budget 200 BYN per person. We prefer indoor activities in case of heavy rain.",
+      "In the Minsk city tour you suggested, which parts are outdoors and can we avoid walking in the rain?",
+      "What about the walking tour in Trinity Suburb specifically? I need to know if walking outdoors is part of the tour."
+    ]
+  },
+  {
+    "number": 21,
+    "language": "ru",
+    "turns": [
+      "Подберите экскурсии из Минска на 25 декабря 2026 года для двоих взрослых до 250 BYN с человека. Обязательное условие — без посещения музеев. Если можно, хочется прокатиться на поезде.",
+      "Покажите выезды 25.12.2026 для двоих. Музеи не предлагать.",
+      "Разве в программе «Легенды старого Заславля» нет посещения музея? Проверьте, пожалуйста.",
+      "Проверьте именно «Музей маляванки» в программе «Легенды старого Заславля». Он входит в экскурсию?"
+    ]
+  }
+]
