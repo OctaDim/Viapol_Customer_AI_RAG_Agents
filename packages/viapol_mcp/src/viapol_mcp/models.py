@@ -31,12 +31,23 @@ class StructuredResult[T: MCPModel](MCPModel):
     structured_content: T
 
 
-class Departure(MCPModel):
+Clock = Annotated[str, Field(pattern=r"^(?:[01]\d|2[0-3]):[0-5]\d$")]
+
+
+class TripFacts(MCPModel):
+    duration_minutes: int | None = Field(default=None, gt=0)
+    duration_days: int | None = Field(default=None, gt=0)
+    departure_city: str | None = None
+    end_city: str | None = None
+    end_time: Clock | None = None
+
+
+class Departure(TripFacts):
+    program_id: str | None = None
     key: str
     title: str
     url: str
     start_time: str
-    duration_days: int | None
     date: DepartureDate
     seats: str
     price: str
@@ -52,7 +63,8 @@ class ScheduleResult(MCPModel):
     rows: Annotated[list[Departure], Field(min_length=1)]
 
 
-class Program(MCPModel):
+class Program(TripFacts):
+    start_time: Clock | None = None
     title: str
     included: list[str]
     description: list[str]

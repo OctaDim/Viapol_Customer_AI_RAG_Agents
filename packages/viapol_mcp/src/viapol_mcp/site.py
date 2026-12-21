@@ -10,7 +10,7 @@ from urllib.parse import urljoin, urlsplit
 import httpx
 from bs4 import BeautifulSoup
 
-from .models import ProgramResult, ScheduleResult
+from .models import Program, ProgramResult, ScheduleResult
 from .timing import measure
 
 GROUP_FARE = re.compile(r"(?:за|на)\s+(?:всю\s+)?группу|\bper\s+group\b", re.IGNORECASE)
@@ -70,8 +70,8 @@ def parse_page(text, url):
         photo = re.search(r'<img[^>]*src="([^"]+)"', row)
         seats = clean(dep[2]) if dep else cell(7 if excursion or seasonal else 6).split("var VA_")[0].strip()
         seats = seats.split("</")[0][:50]
-        program_url = official(url, link[2])
-        if not program_url:
+        address = official(url, link[2])
+        if not address:
             continue
         start = re.fullmatch(r"(\d{1,2})[.:](\d{2})", cell(3)) if excursion else None
         start_time = f"{int(start[1]):02d}:{start[2]}" if start else ""
@@ -88,7 +88,7 @@ def parse_page(text, url):
             basis = "unknown"
         route = cell(5 if excursion or seasonal else 4)
         rows.append({
-            "key": link[1], "title": title, "url": program_url, "start_time": start_time,
+            "key": link[1], "program_id": program_url(address), "title": title, "url": address, "start_time": start_time,
             "duration_days": int(duration[1]) if duration else None,
             "date": departure.isoformat(), "seats": seats,
             "price": price, "price_basis": basis, "route": route,
@@ -114,6 +114,38 @@ def normalize(element):
     return " ".join(element.get_text(" ", strip=True).replace("\xad", "").split())
 
 
+_DURATION = re.compile(
+    r"(?:продолжительность|длительность|duration)(?:\s+(?:экскурсии|тура|поездки))?\s*[:—–-]?\s*"
+    r"(?:\d+\s*км\s*,\s*)?(\d{1,3})\s*(?:час(?:а|ов)?|ч|hours?|h)\b\.?(?:\s*([0-5]?\d)\s*(?:мин\w*|min\w*))?",
+    re.IGNORECASE,
+)
+_TIME = r"([01]?\d|2[0-3])[:.]([0-5]\d)\b"
+
+
+def _published_time(label, text):
+    times = {f"{int(m[1]):02d}:{m[2]}" for m in re.finditer(
+        rf"\b(?:{label})\b[^.!?;\n\d]{{0,60}}{_TIME}", text, re.IGNORECASE)}
+    return times.pop() if len(times) == 1 else None
+
+
+def trip_facts(text):
+    durations = {int(m[1]) * 60 + int(m[2] or 0) for m in _DURATION.finditer(text)}
+    days = {int(m[1]) for m in re.finditer(r"\b(\d+)\s*(?:дн(?:я|ей)?|день|days?)\b", text, re.IGNORECASE)}
+    cities = {m[1] for m in re.finditer(
+        r"\b(?:выезд из|отправление из|departure from|departs from)\s+([а-яёa-z-]+)", text, re.IGNORECASE)}
+    cities.update(m[3] for m in re.finditer(
+        rf"место начала экскурсии:\s*{_TIME},\s*([а-яёa-z-]+)", text, re.IGNORECASE))
+    ends = set(re.findall(r"место окончания:\s*([а-яёa-z-]+)", text, re.IGNORECASE))
+    return {
+        "end_city": ends.pop() if len(ends) == 1 else None,
+        "duration_minutes": durations.pop() if len(durations) == 1 else None,
+        "duration_days": days.pop() if len(days) == 1 else None,
+        "departure_city": cities.pop() if len(cities) == 1 else None,
+        "start_time": _published_time("место начала экскурсии|отправление|выезд|departure|departs", text),
+        "end_time": _published_time("возвращение|возврат|return|returns", text),
+    }
+
+
 def parse_program(content):
     dom = BeautifulSoup(content, "html.parser")
     description = [normalize(node) for node in dom.select(".ptourtextbr") if normalize(node)]
@@ -121,7 +153,10 @@ def parse_program(content):
     title = dom.select_one(".psubtitle")
     if not (description or includes) or title is None:
         raise ValueError("Program format not recognized")
-    return {"title": normalize(title), "included": includes, "description": description}
+    name = normalize(title)
+    text = "\n".join([name, *description])
+    return Program(title=name, included=includes, description=description,
+                   **trip_facts(text)).model_dump(exclude_none=True)
 
 
 async def _download(url: str, timeout: float) -> httpx.Response:

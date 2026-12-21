@@ -24,6 +24,7 @@ from . import (
     dialogue,
     ingress,
     pricing,
+    programs,
     reply_stream,
     routing,
     store,
@@ -256,9 +257,9 @@ def settings(cfg):
 
 def cards(state, show_website, lang="ru"):
     return [{k: card[k] for k in ("key", "title", "route", "date", "seats", "photo",
-                                "cached", "checked", "duration_days", "start_time", "url", "cost_estimate",
+                                "cached", "checked", "duration_days", "duration_minutes", "end_time", "departure_city", "start_time", "url", "cost_estimate",
                                 "party_availability", "advantages", "after_cards") if k in card}
-            | {"website_enabled": show_website, "price": pricing.visible_price(card, lang)}
+            | {"start_time": programs.start_time(card), "seats": programs.availability(card.get("seats"), lang), "website_enabled": show_website, "price": pricing.visible_price(card, lang)}
             for card in state.get("options", [])]
 
 

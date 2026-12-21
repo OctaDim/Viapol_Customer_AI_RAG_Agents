@@ -110,3 +110,83 @@ def meal_included(data):
                              value, re.IGNORECASE):
                 return True
     return False
+
+
+_LETTERS = str.maketrans(dict(zip("абвгдеёжзийклмнопрстуфхцчшщъыьэюя",
+    ["a", "b", "v", "g", "d", "e", "e", "zh", "z", "i", "y", "k", "l", "m", "n", "o", "p", "r", "s", "t", "u", "f", "kh", "ts", "ch", "sh", "shch", "_", "y", "_", "e", "yu", "ya"], strict=True)))
+_FORMS = {"minska": "minsk", "minske": "minsk", "minsku": "minsk",
+          "dudutkakh": "dudutki", "dudutok": "dudutki", "dudutkam": "dudutki",
+          "nesvizha": "nesvizh", "nesvizhe": "nesvizh", "mira": "mir", "mire": "mir",
+          "bresta": "brest", "breste": "brest", "hrodna": "grodno"}
+
+
+def normalized_name(value):
+    words = re.findall(r"\w+", value.casefold().translate(_LETTERS).replace("_", ""))
+    return " ".join(_FORMS.get(word, word) for word in words)
+
+
+def matches_route(row, destination):
+    if not destination:
+        return True
+    key = normalized_name(destination)
+    return bool(key) and any(f" {key} " in f" {normalized_name(row.get(field) or '')} "
+                             for field in ("title", "route"))
+
+
+def start_time(row):
+    return row.get("start_time") or row.get("program_start_time") or ""
+
+
+def needs_details(row, profile):
+    return bool((profile.get("duration_days") and not row.get("duration_days"))
+                or (profile.get("departure_city") and not row.get("departure_city"))
+                or (profile.get("earliest_departure") and not start_time(row)))
+
+
+def with_program(row, details):
+    canonical = program_url(row.get("url"))
+    if not canonical or not details or details.get("source", canonical) != canonical:
+        return row
+    merged = row | {"program_id": canonical}
+    if details.get("start_time") and row.get("start_time") and details["start_time"] != row["start_time"]:
+        return merged
+    for key in ("duration_days", "duration_minutes", "departure_city", "end_city", "end_time"):
+        if not merged.get(key) and details.get(key):
+            merged[key] = details[key]
+    if details.get("checked_at"):
+        merged["program_checked"] = details["checked_at"]
+        merged["program_cached"] = details.get("cached", False)
+    if not row.get("start_time") and details.get("start_time"):
+        merged["program_start_time"] = details["start_time"]
+    start, end = start_time(merged), merged.get("end_time")
+    if start and end and not merged.get("duration_days"):
+        minutes = merged.get("duration_minutes")
+        if minutes and minutes < 1440 and end != start:
+            merged["duration_days"] = 1 if end > start else 2
+    elif (start and merged.get("end_city") and not merged.get("duration_days")
+          and merged.get("duration_minutes")):
+        # A published start and complete trip including a named endpoint
+        # establish the calendar boundary without publishing a guessed end time.
+        hour, minute = map(int, start.split(":"))
+        merged["duration_days"] = 1 + (60 * hour + minute + merged["duration_minutes"]) // 1440
+    return merged
+
+
+def availability(value, lang):
+    if lang == "en" and value and value.casefold().strip() == "много":
+        return "many (exact number not published)"
+    return value
+
+
+def duration_label(card, lang):
+    minutes = card.get("duration_minutes")
+    days = card.get("duration_days")
+    if minutes:
+        hours, remainder = divmod(minutes, 60)
+        label = f"{hours} h {remainder} min" if lang == "en" else f"{hours} ч {remainder} мин"
+        if not days:
+            label += " (return day unknown)" if lang == "en" else " (дата возвращения неизвестна)"
+        return label
+    if days:
+        return f"{days} дн." if lang == "ru" else f"{days} day" + ("s" if days != 1 else "")
+    return ""

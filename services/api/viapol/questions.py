@@ -50,8 +50,12 @@ def published_details(db, turn, options, *, scheduled_cards=False):
 
     def read(url):
         if scheduled_cards and not source_mcp.enabled():
+            if db is None:
+                return None
             saved = programs.observation(db, url, turn["cfg"], allow_fetch=False)
-            return saved["data"] if saved else None
+            if not saved:
+                return None
+            return saved["data"] | {k: saved[k] for k in ("source", "checked_at", "cached")}
         return programs.read(db, url, turn["cfg"])
 
     if source_mcp.enabled() and urls:
@@ -63,7 +67,7 @@ def published_details(db, turn, options, *, scheduled_cards=False):
 
 def comparison_lines(turn, card, details):
     unknown = translated(turn, "не указано", "not stated")
-    duration = card.get("duration_days")
+    duration = programs.duration_label(programs.with_program(card, details), turn["lang"])
     services = details.get("included") or []
     description = details.get("description") or []
     heading = card_name(card, turn["lang"])
@@ -71,7 +75,7 @@ def comparison_lines(turn, card, details):
     meal = official_meal(details)
     lines = [
         heading, translated(turn, "Маршрут: ", "Route: ") + route,
-        translated(turn, "Длительность: ", "Duration: ") + (str(duration) + translated(turn, " дн.", " days") if duration else unknown),
+        translated(turn, "Длительность: ", "Duration: ") + (duration or unknown),
         translated(turn, "Цена: ", "Price: ") + (pricing.visible_price(card, turn["lang"]) if card.get("price") else unknown),
         translated(turn, "Включено: ", "Included: ") + (" · ".join(services)[:360] or unknown),
     ]

@@ -25,6 +25,7 @@ from . import (
     preferences,
     pricing,
     privacy,
+    programs,
     questions,
     source_mcp,
     telegram_intent,
@@ -674,7 +675,7 @@ def meets_transfer(row, profile):
     earliest = profile.get("earliest_departure")
     if not earliest:
         return True
-    value = row.get("start_time") or ""
+    value = programs.start_time(row)
     return bool(re.fullmatch(r"(?:[01]\d|2[0-3]):[0-5]\d", value)) and value >= earliest
 
 
@@ -688,8 +689,10 @@ def _matching(rows, profile, limit):
                                          (option["end"] is None or row["date"] <= option["end"])
                                          for option in dates):
             continue
-        route = profile.get("route", "").casefold()
-        if route not in (row["route"] + " " + row["title"]).casefold():
+        if not programs.matches_route(row, profile.get("route")):
+            continue
+        if (profile.get("departure_city") and (not row.get("departure_city")
+                or programs.normalized_name(profile["departure_city"]) != programs.normalized_name(row["departure_city"]))):
             continue
         if profile.get("duration_days") and profile["duration_days"] != row.get("duration_days"):
             continue
@@ -809,6 +812,23 @@ def build_graph(db, *, on_interpretation=None, on_reply=None):
         limit = t["cfg"]["itinerary"]["recommended_options"]
         interests = [item.casefold() for item in p.get("interests", [])]
         exhaustive = interests or p.get("budget") or p.get("reference_price")
+        details = {}
+        incomplete = False
+        constraints = ("duration_days", "departure_city", "earliest_departure")
+        if any(p.get(field) for field in constraints):
+            preliminary = _matching(rows, {k: v for k, v in p.items() if k not in constraints}, len(rows))
+            missing = [r for r in preliminary if programs.needs_details(r, p)]
+            if missing:
+                budget = turn_limits.active.get()
+                room = max(0, budget.remaining_calls - 2) if budget else 8
+                unique = {programs.program_url(r["url"]): r for r in missing}
+                details = questions.published_details(db, t, list(unique.values())[:room], scheduled_cards=True)
+                rows = [programs.with_program(r, details.get(programs.program_url(r["url"]))) for r in rows]
+                for r in missing:
+                    evidence = details.get(programs.program_url(r["url"]))
+                    observed = programs.with_program(r, evidence)
+                    if programs.needs_details(observed, p):
+                        incomplete = True
         cards = _matching(rows, p, len(rows) if exhaustive else limit)
         if p.get("budget") or interests:
             def rank(card):
@@ -876,10 +896,15 @@ def build_graph(db, *, on_interpretation=None, on_reply=None):
                     label = tr(t, " По данным на ", " The last check on ") + shortage["checked"]
                 reply += label + tr(t, f" на {day} мест: {shortage['seats']}. Подходящий выезд — {cards[0]['date']}.",
                                     f" {shortage['seats']} places on {day}. A matching departure is on {cards[0]['date']}.")
+        if incomplete:
+            warning = tr(t, "Для части выездов не подтверждены длительность или условия отправления.",
+                         "Duration or departure details could not be verified for some departures.")
+            reply = reply + " " + warning if cards else warning
         result = {"profile": p, "cards": cards, "reply": reply}
         if cards and db is not None and "company_facts" in t["cfg"]:
             try:
-                result["card_evidence"] = questions.published_details(db, t, cards, scheduled_cards=True)
+                unread = [r for r in cards if programs.program_url(r["url"]) not in details]
+                result["card_evidence"] = details | questions.published_details(db, t, unread, scheduled_cards=True)
                 result["fact_candidates"] = company_facts.read(t)
             except turn_limits.Reached:
                 _record("graph", "", t["agenda"].budget.started, "limit_reached")
