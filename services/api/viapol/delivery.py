@@ -8,6 +8,9 @@ CASE_NOT_EXPIRED = """
         THEN %s ELSE %s END) * interval '24 hours'
 """
 
+# Use the original author even for notifications queued before an upgrade.
+SYSTEM_NOTICE = "EXISTS (SELECT FROM messages m WHERE m.id=public_message AND m.author='system')"
+
 
 def retention_parameters(cfg):
     limits = cfg["conversation"]

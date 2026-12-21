@@ -576,10 +576,45 @@ def test_summary_and_draft_use_the_configured_dialogue_models(client, monkeypatc
         ]
 
 
-def test_topic_summary_precedes_card_which_is_pinned_once_and_edited_in_place(client):
+def test_return_to_assistant_button_confirms_in_the_owners_topic_once(client):
     with store.connect() as db:
         case_id, cfg = arrange(db)
         case = db.execute("SELECT * FROM cases WHERE id=%s", (case_id,)).fetchone()
+        staff_navigation.case_card(db, case, 700, cfg)
+    card = client.post("/internal/telegram/staff/next").json()
+    buttons = card["args"]["reply_markup"]["inline_keyboard"]
+    [action] = [button["callback_data"] for row in buttons for button in row if "Вернуть помощнику" in button["text"]]
+    receipt = {"lease": card["lease"], "message_id": 501}
+    assert client.post(f"/internal/telegram/staff/{card['id']}/ack", json=receipt).json() == {"sent": True}
+    for _ in range(2):
+        staff_update(client, 501, 700, action, callback=True, thread=30)
+    with store.connect() as db:
+        assert db.execute("SELECT owner,mode FROM cases").fetchone() == {"owner": None, "mode": "ai"}
+        assert db.execute("""
+            SELECT target,args->>'text' AS text FROM outbox WHERE bot='public'
+        """).fetchall() == [{"target": 101, "text": "Подбор снова ведёт помощник."}]
+        assert db.execute("""
+            SELECT target,in_topic,args->>'text' AS text FROM outbox
+            WHERE bot='staff' AND method='sendMessage' AND id>%s
+        """, (card["id"],)).fetchall() == [{"target": 700, "in_topic": True, "text": "Диалог возвращён помощнику."}]
+
+
+@pytest.mark.parametrize("fields,expected", [
+    ({}, "2032-06-01"),
+    ({"start_time": ""}, "2032-06-01"),
+    ({"start_time": "08:45"}, "2032-06-01 08:45"),
+])
+def test_card_shows_only_the_published_departure_time(fields, expected):
+    card = {"title": "Несвиж", "date": "2032-06-01", **fields}
+    assert routing.card_text(card, "en").splitlines()[2] == f"{expected} · Fare to be confirmed"
+
+
+def test_topic_summary_precedes_card_which_is_pinned_once_and_edited_in_place(client):
+    with store.connect() as db:
+        case_id, cfg = arrange(db)
+        chosen = {"title": "Несвиж", "date": "2032-06-01", "start_time": "08:45"}
+        case = db.execute("UPDATE cases SET state=%s WHERE id=%s RETURNING *",
+                          (Jsonb({"chosen": chosen}), case_id)).fetchone()
         transfer = db.execute("""
             INSERT INTO transfers(id,case_id,requested,revision)
             VALUES(%s,%s,'Детское кресло',(SELECT revision FROM settings)) RETURNING *
@@ -600,10 +635,12 @@ def test_topic_summary_precedes_card_which_is_pinned_once_and_edited_in_place(cl
 
     summary = next_command("sendMessage")
     assert summary["args"]["text"].startswith("Просьба: Детское кресло")
+    assert "2032-06-01 08:45" in summary["args"]["text"]
     assert summary["args"]["message_thread_id"] == 30
     acknowledge(summary, 500)
     card = next_command("sendMessage")
     assert f"№{case_id}" in card["args"]["text"]
+    assert "2032-06-01 08:45" in card["args"]["text"]
     acknowledge(card, 501)
     acknowledge(card, 501)
     pin = next_command("pinChatMessage")

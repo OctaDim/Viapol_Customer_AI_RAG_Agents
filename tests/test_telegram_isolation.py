@@ -441,6 +441,63 @@ def test_expired_outgoing_lease_distinguishes_unstarted_and_uncertain_delivery(c
     assert client.post(f"{base}/{first_send}/ack", json=late).json() == {"sent": True}
 
 
+def test_old_unknown_system_notice_is_not_reissued_when_retry_becomes_due(client):
+    from services.api.viapol import routing
+
+    with store.connect() as db:
+        case = store.channel_case(db, "telegram", "101", "en")
+        notice = routing.public(db, case, "system", "Viapol staff received your request.")
+        db.execute("""
+            UPDATE outbox SET failure_outcome='unknown',reported_lease=%s,deadline=now()-interval '1 second'
+            WHERE public_message=%s
+        """, (uuid4(), notice))
+    assert client.post("/internal/telegram/public/next").json() == {}
+
+
+@pytest.mark.parametrize("lost", ["unknown", "worker_exit"])
+def test_system_notice_waits_for_late_receipt_without_blocking_same_chat(client, lost):
+    from services.api.viapol import routing
+
+    with store.connect() as db:
+        case = store.channel_case(db, "telegram", "101", "ru")
+        routing.public(db, case, "system", "Подбор снова ведёт помощник.")
+        routing.public(db, case, "ai", "Следующий ответ")
+    base = "/internal/telegram/public"
+    notice = client.post(base + "/next").json()
+    assert notice["args"]["text"] == "Подбор снова ведёт помощник."
+    path = f"{base}/{notice['id']}"
+    receipt = {"lease": notice["lease"]}
+    assert client.post(path + "/ack", json=receipt | {"message_id": 501}).status_code == 409
+    assert client.post(path + "/begin", json=receipt).json() == {"send": True}
+    if lost == "unknown":
+        assert client.post(path + "/fail", json=receipt | {"outcome": "unknown"}).json() == {"recorded": True}
+    else:
+        with store.connect() as db:
+            db.execute("UPDATE outbox SET deadline=now()-interval '1 second' WHERE id=%s", (notice["id"],))
+    store.setup()
+    following = client.post(base + "/next").json()
+    assert following and following["args"]["text"] == "Следующий ответ"
+    other = f"{base}/{following['id']}"
+    assert client.post(other + "/begin", json={"lease": following["lease"]}).json() == {"send": True}
+    failure = {"lease": following["lease"], "outcome": "chat_unavailable"}
+    assert client.post(other + "/fail", json=failure).json() == {"recorded": True}
+    with store.connect() as db:
+        assert db.execute("""
+            SELECT failure_outcome,sent_at,telegram_message_id FROM outbox WHERE id=%s
+        """, (notice["id"],)).fetchone() == {"failure_outcome": "unknown", "sent_at": None, "telegram_message_id": None}
+        db.execute("UPDATE outbox SET deadline=now()-interval '1 second'")
+    retry = client.post(base + "/next").json()
+    assert retry["id"] == following["id"] and retry["lease"] != following["lease"]
+    assert client.post(path + "/begin", json=receipt).json() == {"send": False}
+    assert client.post(path + "/ack", json=receipt).status_code == 422
+    for _ in range(2):
+        assert client.post(path + "/ack", json=receipt | {"message_id": 501}).json() == {"sent": True}
+    with store.connect() as db:
+        assert db.execute("SELECT status,telegram_message_id FROM outbox WHERE id=%s", (notice["id"],)).fetchone() == {
+            "status": "sent", "telegram_message_id": 501,
+        }
+
+
 def test_staff_chat_failure_delays_its_other_topics_without_blocking_another_chat(client):
     from services.api.viapol import routing
 

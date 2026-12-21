@@ -56,6 +56,11 @@ def test_old_snapshot_stays_offline_until_reconciliation(monkeypatch):
                     "text": "Карточка экскурсии", "published_card": {"key": "fixture-excursion"},
                 }, tourist["id"], selection_version=tourist["selection_version"], public_message=note)
                 db.execute("UPDATE outbox SET send_started=true WHERE id=%s", (card_command,))
+                other = store.channel_case(db, "telegram", "801", "ru")
+                notice = routing.public(db, other, "system", "Подбор снова ведёт помощник.")
+                notice_command = db.execute("""
+                    UPDATE outbox SET failure_outcome='unknown' WHERE public_message=%s RETURNING id
+                """, (notice,)).fetchone()["id"]
                 db.execute("""
                     INSERT INTO inbox(bot,seq,event,case_id,attempts,next_attempt)
                     VALUES('public','14','{}',%s,%s,now()+interval '1 day')
@@ -89,12 +94,14 @@ def test_old_snapshot_stays_offline_until_reconciliation(monkeypatch):
                 cli.main(["recovery", "resume"])
             cli.main(["recovery", "delivery", str(delivery), "discard"])
             cli.main(["recovery", "delivery", str(card_command), "retry"])
+            cli.main(["recovery", "delivery", str(notice_command), "retry"])
             cli.main(["recovery", "update", "public", "14", "retry"])
             cli.main(["recovery", "resume"])
             store.setup()
             with store.connect() as db:
                 assert db.execute("SELECT status FROM outbox WHERE id=%s", (delivery,)).fetchone()["status"] == "revoked"
             assert claim_command("public")["id"] == card_command
+            assert claim_command("public")["id"] == notice_command
             claimed = ingress.claim("public")
             assert claimed is not None and claimed["seq"] == "14"
         finally:

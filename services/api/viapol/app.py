@@ -13,7 +13,7 @@ from starlette.datastructures import Headers
 
 from . import catalog, catalog_progress, ingress, reply_stream, routing, store, telegram_receivers
 from .admin import router as admin_router
-from .delivery import CASE_NOT_EXPIRED, retention_parameters
+from .delivery import CASE_NOT_EXPIRED, SYSTEM_NOTICE, retention_parameters
 from .web import router as web_router
 
 
@@ -179,8 +179,10 @@ def claim_command(bot):
             """)
         # An uncertain card part keeps its lease for a late acknowledgement.
         # Hold later parts of that selection without blocking other conversations.
-        while cmd := db.execute("""WITH ready AS NOT MATERIALIZED (
-            SELECT d.* FROM outbox d WHERE d.bot=%s AND d.status='ready' AND (d.bot<>'public' OR NOT EXISTS (
+        while cmd := db.execute(f"""WITH ready AS NOT MATERIALIZED (
+            SELECT d.* FROM outbox d WHERE d.bot=%s AND d.status='ready'
+            AND NOT (d.failure_outcome IS NOT DISTINCT FROM 'unknown' AND {SYSTEM_NOTICE})
+            AND (d.bot<>'public' OR NOT EXISTS (
                 SELECT FROM outbox held WHERE held.bot=d.bot AND held.target=d.target AND held.id<=d.id
                     AND held.status='ready' AND held.failure_outcome='unknown' AND held.args ? 'published_card'
                     AND (held.id=d.id OR held.public_message=d.public_message
@@ -309,11 +311,11 @@ def defer_delivery(db, cmd, policy, outcome, *, keep_receipt=False):
         WHERE id=%s RETURNING deadline
     """, (keep_receipt, outcome, delay, cmd['id'])).fetchone()
     if outcome == "chat_unavailable":
-        db.execute("""
+        db.execute(f"""
             UPDATE outbox SET deadline=GREATEST(deadline,%s),reported_lease=lease,failure_outcome=%s
             WHERE bot=%s AND target=%s AND id<>%s AND status='ready' AND NOT send_started
                 AND method<>'answerCallbackQuery'
-                AND NOT (args ? 'published_card' AND failure_outcome IS NOT DISTINCT FROM 'unknown')
+                AND NOT (failure_outcome IS NOT DISTINCT FROM 'unknown' AND (args ? 'published_card' OR {SYSTEM_NOTICE}))
         """, (deferred['deadline'], outcome, cmd['bot'], cmd['target'], cmd['id']))
 
 
@@ -323,7 +325,8 @@ def send_failed(bot:Bot,command:int,body:SendFailure):
         if bot == 'staff' and body.outcome in {'topic_gone', 'message_gone'}:
             db.execute("SELECT c.id FROM cases c JOIN outbox o ON o.case_id=c.id WHERE o.id=%s FOR NO KEY UPDATE OF c",
                        (command,))
-        cmd=db.execute("SELECT * FROM outbox WHERE id=%s AND bot=%s FOR UPDATE",(command,bot)).fetchone()
+        cmd=db.execute(f"SELECT *,{SYSTEM_NOTICE} AS system_notice FROM outbox WHERE id=%s AND bot=%s FOR UPDATE",
+                       (command,bot)).fetchone()
         if cmd and cmd['reported_lease']==body.lease:
             return {'recorded':True}
         if not cmd or cmd['lease']!=body.lease:
@@ -369,9 +372,9 @@ def send_failed(bot:Bot,command:int,body:SendFailure):
             if cmd['method'] in ('editMessageText', 'pinChatMessage'):
                 db.execute("UPDATE outbox SET status='superseded',reported_lease=lease WHERE id=%s", (command,))
                 return {'recorded':True}
-        uncertain_card = body.outcome == "unknown" and "published_card" in cmd["args"]
-        defer_delivery(db, cmd, store.config(db)['telegram_delivery'], body.outcome, keep_receipt=uncertain_card)
-        if uncertain_card:
+        uncertain = body.outcome == "unknown" and ("published_card" in cmd["args"] or cmd["system_notice"])
+        defer_delivery(db, cmd, store.config(db)['telegram_delivery'], body.outcome, keep_receipt=uncertain)
+        if uncertain:
             db.execute("SELECT pg_notify('viapol_delivery','')")
         return {'recorded':True}
 
@@ -384,14 +387,17 @@ def ack(bot:Bot,command:int,body:Ack):
         """, (command, bot)).fetchone()
         if progress_case:
             db.execute("SELECT id FROM cases WHERE id=%s FOR NO KEY UPDATE", (progress_case["case_id"],))
-        cmd=db.execute('SELECT * FROM outbox WHERE id=%s AND bot=%s AND lease=%s FOR UPDATE',(command,bot,body.lease)).fetchone()
+        cmd=db.execute(f"""SELECT *,{SYSTEM_NOTICE} AS system_notice FROM outbox
+                           WHERE id=%s AND bot=%s AND lease=%s FOR UPDATE""",(command,bot,body.lease)).fetchone()
         if not cmd:raise HTTPException(409)
         if cmd['status']=='sent':return {'sent':True}
         card = bot == "public" and "published_card" in cmd["args"]
-        if card and (cmd["status"] != "ready" or not (cmd["send_started"] or cmd["failure_outcome"] == "unknown")):
+        uncertain_notice = cmd["system_notice"] and cmd["failure_outcome"] == "unknown"
+        if (card or cmd["system_notice"]) and (cmd["status"] != "ready" or not (
+                cmd["send_started"] or cmd["failure_outcome"] == "unknown")):
             raise HTTPException(409)
-        if card and body.message_id is None:
-            raise HTTPException(422, "A card receipt requires a Telegram message ID")
+        if (card or uncertain_notice) and body.message_id is None:
+            raise HTTPException(422, "A delivery receipt requires a Telegram message ID")
         if body.message_id is not None:
             from .failure_cycles import receipt
             receipt(db,command,body.message_id)
@@ -400,7 +406,7 @@ def ack(bot:Bot,command:int,body:Ack):
                 acknowledge_incident(db, command, body.message_id)
                 from .staff_navigation import acknowledge_card
                 acknowledge_card(db,cmd,body.message_id)
-        if card:
+        if card or uncertain_notice:
             db.execute("UPDATE outbox SET telegram_message_id=%s WHERE id=%s", (body.message_id, command))
             if cmd["args"].get("card_photo") == "full":
                 db.execute("""

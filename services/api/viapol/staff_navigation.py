@@ -7,6 +7,7 @@ from psycopg.types.json import Jsonb
 from .delivery import CASE_NOT_EXPIRED, retention_parameters
 from .routing import (
     STAFF_MENU_ICONS,
+    departure_datetime,
     ensure_topic,
     handoff_request_text,
     queue,
@@ -59,7 +60,7 @@ def case_card(db, case, chat, cfg, *, existing_only=False):
              f"Ведущий: {staff_name(db, case['owner'])}"]
     selected = case["state"].get("chosen")
     if selected:
-        lines.append(f"Выбранный выезд: {selected['title']} · {selected['date']}")
+        lines.append(f"Выбранный выезд: {selected['title']} · {departure_datetime(selected)}")
     confirmations = case["state"].get("confirmed_conditions", {}).values()
     latest = max(confirmations, key=lambda item: item.get("message", 0), default=None)
     if latest:

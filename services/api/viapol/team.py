@@ -285,6 +285,7 @@ def command(db, case, chat, text, cfg):
         phone(db, case, chat)
     elif name == "/ai" and not arg:
         return_to_ai(db, case, cfg)
+        notify("Диалог возвращён помощнику.")
     elif name in ("/book", "/book-confirm"):
         confirm_booking(db, case, chat, name, arg)
     else:

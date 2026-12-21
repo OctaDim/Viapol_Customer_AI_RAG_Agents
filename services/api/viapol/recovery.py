@@ -4,7 +4,7 @@ import json
 from psycopg.types.json import Jsonb
 
 from . import store
-from .delivery import expire_cases
+from .delivery import SYSTEM_NOTICE, expire_cases
 
 
 def review(db, *, lock=False):
@@ -96,9 +96,9 @@ def decide(db, args):
     retry = args.resolution == "retry"
     if args.recovery_action == "delivery":
         target = str(args.command_id)
-        updated = db.execute("""
+        updated = db.execute(f"""
             UPDATE outbox SET status=%s,
-                failure_outcome=CASE WHEN %s AND args ? 'published_card' THEN NULL ELSE failure_outcome END
+                failure_outcome=CASE WHEN %s AND (args ? 'published_card' OR {SYSTEM_NOTICE}) THEN NULL ELSE failure_outcome END
             WHERE id=%s AND status='restore_review' RETURNING id
         """, ("ready" if retry else "revoked", retry, args.command_id)).fetchone()
     else:

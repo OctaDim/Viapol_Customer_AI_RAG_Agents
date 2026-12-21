@@ -157,13 +157,17 @@ def staff_text(db,chat,case,text,buttons=None,transfer=None,admin_summary=False,
     return command
 
 
+def departure_datetime(card):
+    return card["date"] + (" " + start if (start := card.get("start_time")) else "")
+
+
 def card_text(card,lang):
     en=lang=='en'
     from .pricing import explanation, visible_price
     availability = (("Places at the last check: " if en else "Мест при последней проверке: ") if card.get('cached')
                     else ("Published availability: " if en else "На сайте мест: "))
     price = visible_price(card, lang) if card.get("price") else ("Fare to be confirmed" if en else "Тариф уточняется")
-    lines = [card['title'], card.get('route', card['title']), card['date'] + ' · ' + price,
+    lines = [card['title'], card.get('route', card['title']), departure_datetime(card) + ' · ' + price,
              availability + (card.get('seats') or ('unconfirmed' if en else 'не подтверждено'))]
     groups = card.get("party_availability", [])
     estimate = explanation(card.get("cost_estimate"), lang).strip() if not groups else ""

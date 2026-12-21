@@ -31,7 +31,7 @@ class TelegramJourney(unittest.TestCase):
         day=(date.today()+timedelta(days=10)).isoformat()
         rows = [
             dict(key=str(i), date=day, price='180 BYN', seats='5', route=route, title=route+' '+str(i),
-                 photo='', url=f'https://viapol.by/test-{i}.htm', cached=False, checked=day)
+                 start_time='08:45', photo='', url=f'https://viapol.by/test-{i}.htm', cached=False, checked=day)
             for i, route in enumerate(['Несвиж']*3+['Мир']*3, 1)
         ]
         with (patch('services.api.viapol.catalog.refresh', return_value=rows),
@@ -94,6 +94,8 @@ class TelegramJourney(unittest.TestCase):
             cards=drain('public')
             picks=[c for c in cards if 'reply_markup' in c['args']]
             self.assertEqual(len(picks),6)
+            for pick in picks:
+                self.assertIn(day + " 08:45", pick["args"]["text"])
             for n,who in enumerate([101,102]):
                 card=next(c for c in picks if c['args']['chat_id']==who)
                 data=card['args']['reply_markup']['inline_keyboard'][0][0]['callback_data']
