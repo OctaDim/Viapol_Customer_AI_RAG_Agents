@@ -430,7 +430,8 @@ name = "controller"
         state.wait_for("staff", 700, lambda msg: msg["text"] == "Вы на работе и можете принимать обращения")
         for chat, question in [(101,"Подберите поездку"), (102,"Help me choose a tour")]:
             state.push("public", chat, question)
-            state.wait_for("public", chat, lambda msg: bool(msg["text"]))
+            # Wait for the actual clarification before providing the next preferences.
+            state.wait_for("public", chat, lambda msg: "?" in msg["text"])
         for chat, request in [(101,"Несвиж, нас 4"), (102,"Mir, 2 adults")]:
             state.push("public", chat, request+" "+state.day)
         topics = {}

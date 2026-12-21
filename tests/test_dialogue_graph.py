@@ -97,6 +97,57 @@ def test_one_graph_from_discovery_to_published_answer(client, tools, monkeypatch
         assert db.execute("SELECT count(*) AS n FROM messages WHERE author='ai' AND primary_answer").fetchone()["n"] == 1
 
 
+def test_confirmed_departure_published_once_if_description_expires(client, tools, monkeypatch):
+    from threading import Event
+
+    from services.api.viapol import agenda, turn_limits
+
+    configure_telegram_models()
+    ident, send = channel_session(client, "telegram", "ru")
+    with store.connect() as db:
+        db.execute("UPDATE cases SET state=%s WHERE id=%s",
+                   (Jsonb({"chosen": {"url": URL, "title": "Несвиж", "route": "Несвиж"}}), ident))
+    received = Event()
+    receive = agenda.Agenda.receive
+    call_tool = domain_mcp.call_tool
+
+    def observe(flow):
+        key = receive(flow)
+        if flow.tasks[key].tool == "read_catalog":
+            received.set()
+        return key
+
+    async def call(name, args, *rest, **kw):
+        if name == "read_program":
+            assert received.wait(5)
+            raise turn_limits.Reached()
+        return await call_tool(name, args, *rest, **kw)
+
+    def model(settings, role, instruction, content):
+        if role == "controller":
+            return "SAFE"
+        return json.dumps({"intent": "program_availability", "people": 2, "date_options": [{"start": DAY, "end": DAY}]})
+
+    monkeypatch.setattr(agenda.Agenda, "receive", observe)
+    monkeypatch.setattr(dialogue, "_call_model", model)
+    monkeypatch.setattr(dialogue.privacy, "entity_spans", lambda *args: [])
+    monkeypatch.setattr(domain_mcp, "catalog_for_period", lambda _: observation())
+    monkeypatch.setattr(domain_mcp, "call_tool", call)
+    send(1, "Что входит и есть ли два места на субботу?")
+    with store.connect() as db:
+        answer, = db.execute("SELECT body FROM messages WHERE case_id=%s AND primary_answer", (ident,))
+        assert DAY in answer["body"] and "не удалось" in answer["body"]
+        card, = db.execute("""
+            SELECT o.args,c.state,c.selection_version,o.selection_version AS delivered_version
+            FROM outbox o JOIN cases c ON c.id=o.case_id
+            WHERE o.case_id=%s AND o.bot='public' AND o.args ? 'published_card'
+        """, (ident,))
+        option, = card["state"]["options"]
+        assert card["delivered_version"] == card["selection_version"]
+        assert option["date"] == DAY and option["key"] == card["args"]["published_card"]["key"]
+        assert card["args"]["reply_markup"]["inline_keyboard"][0][0]["callback_data"] == "pick:" + option["key"]
+
+
 def test_revised_date_keeps_the_description_but_not_old_availability(client, tools, monkeypatch):
     from concurrent.futures import ThreadPoolExecutor
     from threading import Event
