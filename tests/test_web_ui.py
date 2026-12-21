@@ -628,12 +628,12 @@ def test_replies_return_to_three_independent_original_channels(browser, dialogue
         assert len({record["message_thread_id"] for record in summaries}) == 3
         replies.append("Meet by the ticket office" if widget_lang == "en" else "Сбор у касс")
 
-        for summary, lang in zip(summaries, (widget_lang, pwa_lang, widget_lang), strict=True):
+        for summary in summaries:
             topic = summary["message_thread_id"]
+            assert "/translate" not in str(summary.get("reply_markup", {}))
             provider.push("staff", 700, "/translate-summary", topic=topic)
-            translation, = provider.wait_for("staff", 700, lambda msg, current=topic: msg.get("message_thread_id") == current
-                                             and msg["text"].startswith("Оригинал\n"))
-            assert summary["text"] in translation["text"] and expected_translation[lang] in translation["text"]
+            provider.wait_for("staff", 700, lambda msg, current=topic: msg.get("message_thread_id") == current
+                              and msg["text"].startswith("Перевод отключён"))
 
         for summary, reply in zip(summaries, replies, strict=True):
             provider.push("staff", 700, reply, topic=summary["message_thread_id"])

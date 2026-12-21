@@ -11,11 +11,12 @@ LABELS = {"ru": "Проверяю ваш запрос…", "en": "Checking your 
 def current(db, case_id):
     active = db.execute("""
         SELECT bot, seq, event, phase, failed, attempt_until > now() AS running
-        FROM inbox WHERE case_id=%s AND NOT done
+        FROM inbox WHERE case_id=%s AND bot IN ('public','web') AND NOT done
         ORDER BY created_at, seq::numeric, bot LIMIT 1
     """, (case_id,)).fetchone()
     if not active:
-        return {"phase": "idle", "operation": None, "request": None}
+        from . import tourist_feedback
+        return tourist_feedback.latest(db, case_id) or {"phase": "idle", "operation": None, "request": None}
     bot, seq, event = active["bot"], active["seq"], active["event"]
     operation = event.get("operation") if bot == "web" else None
     phase = "queued"
@@ -30,7 +31,25 @@ def is_command(command):
     return command["bot"] == "public" and MARKER in command["args"]
 
 
+def wait_in_queue(db, case, seq):
+    if db.execute("""
+        SELECT 1 FROM inbox WHERE case_id=%s AND bot='public' AND seq<>%s AND NOT done
+        LIMIT 1
+    """, (case["id"], seq)).fetchone():
+        context = {"bot": "public", "seq": seq, "attempt": None, "phase": "queued", "lang": case["lang"]}
+        label = ("Message received. It’s in the queue." if case["lang"] == "en"
+                 else "Сообщение принято. Оно в очереди на обработку.")
+        routing.queue(db, "public", int(case["origin_identity"]), "sendMessage",
+                      {"text": label, MARKER: context}, case["id"])
+
+
 def claim_phase(db, item, attempt):
+    if item["bot"] == "public" and item["phase"] == "queued":
+        db.execute("""
+            UPDATE outbox SET args=jsonb_set(args,'{catalog_progress,attempt}',to_jsonb(%s::text))
+            WHERE case_id=%s AND bot='public' AND method='sendMessage'
+                AND args->'catalog_progress'->>'seq'=%s AND args->'catalog_progress'->>'phase'='queued'
+        """, (str(attempt), item["case_id"], item["seq"]))
     if not item["attempts"] or item["phase"] not in SEARCH_PHASES:
         return "working"
     if item["bot"] == "public":
@@ -52,8 +71,9 @@ def _active_phase(db, command, context, *, receipt=False):
         JOIN channels h ON h.case_id=c.id AND h.kind='telegram' AND h.identity=%s
         WHERE c.origin_channel='telegram' AND c.origin_identity=h.identity
             AND i.bot=%s AND i.seq=%s AND i.case_id=%s
-            AND NOT i.done AND NOT i.failed AND c.mode!='human'
-            AND ((i.attempt_id=%s AND i.attempt_until>now())
+            AND NOT i.done AND NOT i.failed AND (c.mode!='human' OR i.phase='queued')
+            AND ((i.attempt_id IS NULL AND i.phase='queued')
+                 OR (i.attempt_id=%s AND i.attempt_until>now())
                  OR (%s AND (i.attempt_id IS NULL OR i.attempt_id=%s)))
     """, (str(command["target"]), context["bot"], context["seq"], command["case_id"],
           context["attempt"], receipt, context["attempt"])).fetchone()
@@ -66,8 +86,8 @@ def may_deliver(db, command):
     context = command["args"][MARKER]
     phase = _active_phase(db, command, context)
     if command["method"] == "sendMessage":
-        return phase in SEARCH_PHASES
-    return False
+        return phase in SEARCH_PHASES or phase == "queued"
+    return command["method"] == "editMessageText" and phase in SEARCH_PHASES
 
 
 def _status_commands(db, case_id, attempt):
@@ -80,9 +100,22 @@ def _status_commands(db, case_id, attempt):
 
 def _queue_change(db, command, context, phase):
     message_id = context.get("message_id")
-    if message_id is None or phase == context["phase"]:
+    if phase == context["phase"]:
         return
-    if phase not in SEARCH_PHASES:
+    if context["phase"] == "queued" and phase in SEARCH_PHASES:
+        label = LABELS[context["lang"]]
+        if message_id:
+            routing.queue(db, "public", command["target"], "editMessageText", {
+                "text": label, "message_id": message_id,
+                MARKER: context | {"phase": phase, "origin": command["id"]},
+            }, command["case_id"])
+        elif not command["lease"]:
+            db.execute("UPDATE outbox SET args=args || %s WHERE id=%s", (Jsonb({"text": label}), command["id"]))
+        else:
+            return
+    elif message_id is None:
+        return
+    elif phase not in SEARCH_PHASES:
         db.execute("UPDATE outbox SET status='ready' WHERE id=%s AND status='held'", (context["cleanup"],))
         db.execute("SELECT pg_notify('viapol_delivery','')")
     db.execute(
@@ -142,4 +175,48 @@ def acknowledge(db, command, message_id):
     db.execute("UPDATE outbox SET status='held' WHERE id=%s", (cleanup,))
     context = command["args"][MARKER] | {"message_id": message_id, "cleanup": cleanup}
     db.execute("UPDATE outbox SET args=args || %s WHERE id=%s", (Jsonb({MARKER: context}), command["id"]))
-    _queue_change(db, command, context, _active_phase(db, command, context, receipt=True))
+    phase = _active_phase(db, command, context, receipt=True)
+    if context["phase"] != "queued" or phase != "working":
+        _queue_change(db, command, context, phase)
+
+
+def replace_answer(db, item, answer_id):
+    """Reuse the confirmed status only when this text is next in conversation order."""
+    if item["bot"] != "public":
+        return
+    request = item["event"].get("public_input_id")
+    for status in _status_commands(db, item["case_id"], item["attempt_id"]):
+        context = status["args"][MARKER]
+        if status["status"] != "sent" or not context.get("phase") or not context.get("message_id"):
+            continue
+        target = db.execute("""
+            SELECT o.id FROM outbox o WHERE o.public_message=%s AND o.case_id=%s AND o.target=%s
+                AND o.bot='public' AND o.method='sendMessage' AND o.status='ready' AND o.lease IS NULL
+                AND o.selection_version IS NULL AND NOT (o.args ? 'published_card')
+                AND NOT EXISTS (SELECT FROM messages m WHERE m.case_id=o.case_id AND m.public
+                    AND m.id>%s AND m.id<>o.public_message)
+                AND NOT EXISTS (SELECT FROM outbox newer WHERE newer.bot='public' AND newer.target=o.target
+                    AND newer.id>%s AND newer.id<o.id AND newer.method='sendMessage')
+            FOR UPDATE
+        """, (answer_id, item["case_id"], status["target"], request, status["id"])).fetchone()
+        if not target or not request:
+            continue
+        db.execute("UPDATE outbox SET method='editMessageText',args=args || %s WHERE id=%s", (
+            Jsonb({"message_id": context["message_id"], "replaces_progress": context["cleanup"]}), target["id"]))
+        # Finish must not delete the message that now carries the actual reply.
+        db.execute("UPDATE outbox SET args=args || %s WHERE id=%s",
+                   (Jsonb({MARKER: context | {"phase": None}}), status["id"]))
+        db.execute("UPDATE outbox SET status='superseded' WHERE id=%s AND status='held'", (context["cleanup"],))
+
+
+def fallback_text(db, command, *, gone=False):
+    """An explicit refusal to edit leaves the original reply safe to send."""
+    cleanup = command["args"]["replaces_progress"]
+    if not gone:
+        db.execute("UPDATE outbox SET status='ready' WHERE id=%s AND status='superseded'", (cleanup,))
+    db.execute("""
+        UPDATE outbox SET method='sendMessage', args=args-'message_id'-'replaces_progress',
+            lease=NULL, reported_lease=lease, send_started=false, deadline=NULL, failure_outcome=NULL
+        WHERE id=%s
+    """, (command["id"],))
+    db.execute("SELECT pg_notify('viapol_delivery','')")

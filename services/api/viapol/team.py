@@ -3,13 +3,13 @@ from datetime import datetime
 from zoneinfo import ZoneInfo
 
 from psycopg.types.json import Jsonb
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, validate_call
 
 from .routing import (
+    TRANSLATION_ACTIONS,
     ensure_topic,
     public,
     staff_text,
-    tourist_turn_text,
     visible_message,
 )
 from .staff_access import administrator_chats
@@ -17,8 +17,8 @@ from .store import message
 
 STAFF_COMMANDS = frozenset({
     "/take", "/transfer", "/note", "/book", "/book-confirm", "/phone",
-    "/history", "/ai", "/translate", "/translate-summary", "/translate-reply",
-})
+    "/history", "/ai",
+}) | TRANSLATION_ACTIONS
 RETIRED_COMMANDS = frozenset({
     "/accept", "/decline", "/withdraw", "/invite", "/ask", "/answer", "/internal", "/add",
     "/move", "/cancel", "/cancel-menu", "/cancel-reason", "/refuse", "/number", "/return_staff", "/finish",
@@ -100,12 +100,12 @@ def transfer(db, case, chat, arg, cfg):
     if case["owner"] != chat or case["mode"] != "human":
         staff_text(db, chat, case["id"], f"Диалог ведёт {staff_name(db, case['owner'])}. Передача недоступна.")
         return
-    if not arg:
+    if arg in ("", str(case["assignment_version"])):
         transfer_menu(db, case, chat, cfg)
         return
     fields = arg.split()
     if len(fields) != 2 or not all(token.isascii() and token.isdecimal() and len(token) < 19 for token in fields):
-        staff_text(db, chat, case["id"], "Откройте актуальный список «Передать сотруднику».")
+        staff_text(db, chat, case["id"], "Откройте актуальный список «На сотрудника».")
         return
     recipient, version = map(int, fields)
     if not recipient or version != case["assignment_version"]:
@@ -127,15 +127,13 @@ def transfer(db, case, chat, arg, cfg):
     request = latest["requested"] if latest else "Продолжить диалог"
     body = transfer_summary(db, assigned, request, latest["due_at"] if latest else None, cfg)
     staff_text(db, selection.recipient, assigned["id"], body,
-               [[{"text": "Переписка", "callback_data": "/history"}]], translatable_summary=True)
+               [[{"text": "Переписка", "callback_data": "/history"}]])
     from .staff_navigation import case_card
 
     case_card(db, assigned, selection.recipient, cfg)
 
 
 def history(db, case, chat, cfg, cursor=""):
-    from .staff_translation import message_translation_button
-
     before = int(cursor) if cursor.isdecimal() and len(cursor) < 19 else None
     limit = max(1, cfg["handoff"]["staff_history_page_size"])
     rows = db.execute("""
@@ -157,8 +155,6 @@ def history(db, case, chat, cfg, cursor=""):
         lines.append(f"{label} · {visible_message(row, case['lang'])['body']}")
     text = "\n\n".join(lines)
     buttons = [[{"text": "Показать предыдущие", "callback_data": f"/history {visible[-1]['id']}"}]] if len(rows) > limit else []
-    buttons.extend([message_translation_button(row["id"], tourist_turn_text(row["body"], case["lang"]), case["lang"])]
-                   for row in reversed(visible) if row["author"] == "tourist")
     for row in reversed(visible):
         if row["knowledge_basis"]:
             buttons.append([{"text": f"Основание ответа №{row['id']}",
@@ -166,6 +162,10 @@ def history(db, case, chat, cfg, cursor=""):
         if row["has_editor_facts"]:
             buttons.append([{"text": f"Факты редактора к ответу №{row['id']}",
                              "callback_data": f"/editor-facts {row['id']}"}])
+    send_private_text(db, case, chat, cfg, text, buttons)
+
+
+def send_private_text(db, case, chat, cfg, text, buttons=None):
     # All messages are plain text, split only for the Telegram transport limit.
     maximum = max(1, cfg["transport"]["message_characters"])
     for offset in range(0, max(1, len(text)), maximum):
@@ -197,7 +197,7 @@ def confirm_booking(db, case, chat, name, arg):
         staff_text(db, chat, case["id"], "В обращении нет выбранного выезда.")
         return
     version = f"{case['assignment_version']} {case['selection_version']}"
-    if name == "/book" and not arg:
+    if name == "/book" and arg in ("", version):
         staff_text(db, chat, case["id"], "Подтвердите, что бронь уже оформлена в рабочей системе Виаполя.", [[
             {"text": "Подтвердить оформление", "callback_data": f"/book-confirm {version}"},
         ]])
@@ -232,6 +232,29 @@ def phone(db, case, chat):
     staff_text(db, chat, case["id"], "Переведено в звонок." if result.rowcount else "Обращение уже переведено в звонок или не ожидает ответа.")
 
 
+@validate_call(config=ConfigDict(strict=True), validate_return=True)
+def note_body(text: str) -> str:
+    prefix = "(служ):"
+    while text.startswith(prefix):
+        text = text.removeprefix(prefix).lstrip()
+    return f"{prefix} {text}"
+
+
+def capture_note(db, case, chat, text, cfg, *, explicit=False):
+    """Consume the prompt and store its private answer in the same transaction."""
+    saved = db.execute("""
+        UPDATE topics SET awaiting_note=false
+        WHERE staff_id=%s AND case_id=%s AND thread IS NOT NULL AND (awaiting_note OR %s)
+        RETURNING case_id
+    """, (chat, case["id"], explicit)).fetchone()
+    if not saved:
+        return False
+    body = note_body(text)
+    message(db, case["id"], "staff_note", body, False, chat)
+    send_private_text(db, case, chat, cfg, body + "\n\nСлужебное сообщение сохранено.")
+    return True
+
+
 def command(db, case, chat, text, cfg):
     name, _, arg = text.partition(" ")
     admins = set(administrator_chats(db, cfg))
@@ -261,29 +284,25 @@ def command(db, case, chat, text, cfg):
             notify(f"Взять диалог сейчас нельзя. Диалог ведёт {staff_name(db, case['owner'])}.")
     elif name == "/note":
         if arg.strip():
-            message(db, case["id"], "staff_note", arg.strip(), False, chat)
-            notify("Служебное сообщение сохранено.")
-        else:
-            notify("Чтобы оставить служебное сообщение, введите /note и текст.")
+            capture_note(db, case, chat, arg.strip(), cfg, explicit=True)
+        elif db.execute("""
+            UPDATE topics SET awaiting_note=true
+            WHERE staff_id=%s AND case_id=%s AND thread IS NOT NULL
+        """, (chat, case["id"])).rowcount:
+            notify("Введите служебное сообщение в этой теме. Следующий текст увидит только команда.")
     elif name == "/history":
         history(db, case, chat, cfg, arg)
-    elif name in ("/translate", "/translate-summary"):
-        from .staff_translation import staff_translation
-
-        staff_translation(db, case, chat, name, arg, cfg)
+    elif name in TRANSLATION_ACTIONS:
+        notify("Перевод отключён. Ответьте туристу самостоятельно.")
     elif name == "/transfer":
         transfer(db, case, chat, arg, cfg)
     elif name not in STAFF_COMMANDS:
         return False
     elif case["owner"] != chat or case["mode"] != "human":
         notify("Для операции требуется действующий ведущий.")
-    elif name == "/translate-reply":
-        from .staff_translation import staff_translation
-
-        staff_translation(db, case, chat, name, arg, cfg)
     elif name == "/phone" and arg in ("", str(case["assignment_version"])):
         phone(db, case, chat)
-    elif name == "/ai" and not arg:
+    elif name == "/ai" and arg in ("", str(case["assignment_version"])):
         return_to_ai(db, case, cfg)
         notify("Диалог возвращён помощнику.")
     elif name in ("/book", "/book-confirm"):

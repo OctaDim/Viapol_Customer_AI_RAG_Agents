@@ -2,7 +2,7 @@
 from datetime import date, timedelta
 from typing import Annotated, Literal
 
-from pydantic import BaseModel, Field, PositiveInt, StringConstraints
+from pydantic import BaseModel, ConfigDict, Field, PositiveInt, StringConstraints
 
 from . import clarifications, tool_plan
 from .pricing import CURRENCY, Budget
@@ -16,7 +16,8 @@ class DateOption(BaseModel):
     end: date | None
 
 
-class TourChoice(BaseModel, extra="forbid"):
+class TourChoice(BaseModel):
+    model_config = ConfigDict(extra="forbid")
     action: Literal["clarify", "keep", "replace", "additional"]
     here: TravelPreference | None = None
     other: TravelPreference | None = None
@@ -60,6 +61,11 @@ Return only a JSON object. Specify intent: plan, staff, compare, program, progra
 or clarify. Use staff when asked to contact staff or book, program for questions
 about a particular tour or a link (including <ссылка>), move to change an existing
 booking date.
+For a greeting or an undecided traveller, use clarify. Respond warmly in the visitor's
+language with a natural question of your own. If they cannot choose, help them discover
+what appeals to them by offering contrasting possibilities based on their context.
+Avoid a questionnaire or a repeated question. Do not infer a destination, dates,
+a new booking or a handoff from past turns. Do not claim that any tour is available.
 Discussion and comparison of several tours are allowed. Only one tour can be ordered
 per conversation. If asked to order multiple tours, use intent clarify and include
 tour_choice with action clarify and tours (an array of the exact tour names). In your

@@ -289,6 +289,7 @@ def test_one_leased_topic_does_not_block_other_topic(client):
     from services.api.viapol import routing
 
     with store.connect() as db:
+        db.execute("""UPDATE settings SET value=jsonb_set(value,'{staff,telegram_ids}','[700]')""")
         db.execute("INSERT INTO staff(chat) VALUES (700)")
         for chat in [101, 102]:
             case = store.channel_case(db, "telegram", str(chat), "ru")["id"]
@@ -525,6 +526,7 @@ def test_staff_chat_failure_delays_its_other_topics_without_blocking_another_cha
     from services.api.viapol import routing
 
     with store.connect() as db:
+        db.execute("""UPDATE settings SET value=jsonb_set(value,'{staff,telegram_ids}','[700,701]')""")
         db.execute("INSERT INTO staff(chat) VALUES (700),(701)")
         first, second = [row["id"] for row in db.execute("INSERT INTO cases(lang) VALUES ('ru'),('ru') RETURNING id")]
         db.execute("INSERT INTO topics(staff_id,case_id,thread) VALUES (700,%s,17), (700,%s,18), (701,%s,19)",

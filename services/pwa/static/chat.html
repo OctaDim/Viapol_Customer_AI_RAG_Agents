@@ -26,7 +26,9 @@
       <p class="example" data-copy="example">Например: «Нас четверо, хотим в Несвиж в субботу».</p>
     </div>
     <section id="notices" aria-live="polite" aria-label="Уведомления"></section>
-    <section id="history" role="log" aria-label="Переписка"></section>
+    <section id="history" role="log" aria-label="Переписка">
+      <p id="status" role="status"></p>
+    </section>
     <section id="choices" hidden>
       <div class="section-heading">
         <h2 data-copy="options">Варианты поездки</h2>
@@ -39,8 +41,8 @@
     <section id="pending" aria-live="polite"></section>
   </main>
   <footer>
-    <p id="status" role="status"></p>
     <div class="controls">
+      <small id="mode" aria-live="polite" hidden></small>
       <button id="call" type="button" class="secondary" data-copy="call">Связаться с сотрудником</button>
     </div>
     <form id="compose">

@@ -19,6 +19,7 @@ from . import (
     routing,
     store,
     telegram_receivers,
+    tourist_feedback,
 )
 from .admin import router as admin_router
 from .delivery import CASE_NOT_EXPIRED, SYSTEM_NOTICE, retention_parameters
@@ -226,11 +227,15 @@ def claim_command(bot):
                 db.execute("UPDATE outbox SET status='expired',failure_outcome='unknown' WHERE id=%s", (cmd['id'],))
             else:
                 defer_delivery(db, cmd, cfg['telegram_delivery'], 'unknown', keep_receipt=True)
+                tourist_feedback.reconcile(db, cmd)
         if not cmd:
             return {}
         args=cmd['args'].copy()
         args.pop("catalog_progress", None)
         args.pop("navigation_scope", None)
+        args.pop("forwarded_input", None)
+        args.pop("delivery_feedback", None)
+        args.pop("replaces_progress", None)
         args.pop("topic_recovery", None)
         args.pop("published_card", None)
         card_photo = args.pop("card_photo", None)
@@ -275,6 +280,9 @@ def begin(bot:Bot,command:int,body:Ack):
         """, (cmd['target'], cmd['case_id'], cmd['dispatched_thread'])).fetchone():
             db.execute("UPDATE outbox SET lease=NULL,deadline=NULL WHERE id=%s", (command,))
             return {'send':False}
+        if "delivery_feedback" in cmd["args"] and not tourist_feedback.still_current(db, cmd):
+            db.execute("UPDATE outbox SET status='superseded' WHERE id=%s", (command,))
+            return {"send": False}
         if catalog_progress.is_command(cmd) and not catalog_progress.may_deliver(db, cmd):
             db.execute("UPDATE outbox SET status='superseded' WHERE id=%s", (command,))
             return {'send':False}
@@ -297,6 +305,16 @@ def begin(bot:Bot,command:int,body:Ack):
         """, (cmd["case_id"], *retention_parameters(cfg))).fetchone():
             db.execute("UPDATE outbox SET status='expired' WHERE id=%s", (command,))
             return {'send':False}
+        if bot == "staff" and cmd["in_topic"]:
+            from .team import current_staff
+            assigned = "forwarded_input" not in cmd["args"] or db.execute(
+                "SELECT 1 FROM cases WHERE id=%s AND mode='human' AND owner=%s",
+                (cmd["case_id"], cmd["target"]),
+            ).fetchone()
+            if not assigned or cmd["target"] not in current_staff(db, cfg):
+                db.execute("UPDATE outbox SET status='revoked' WHERE id=%s", (command,))
+                tourist_feedback.reconcile(db, cmd)
+                return {"send": False}
         if bot == 'staff' and (cmd['admin_summary'] or db.execute(
             'SELECT 1 FROM failure_notices WHERE command=%s',(command,)).fetchone()):
             from .staff_access import administrator_chats
@@ -349,6 +367,16 @@ def send_failed(bot:Bot,command:int,body:SendFailure):
             raise HTTPException(409)
         if cmd['status']!='ready' or not cmd['send_started']:
             return {'recorded':False}
+        if "replaces_progress" in cmd["args"] and body.outcome in ("retry", "message_gone"):
+            catalog_progress.fallback_text(db, cmd, gone=body.outcome == "message_gone")
+            return {"recorded": True}
+        if ("delivery_feedback" in cmd["args"] and cmd["method"] == "editMessageText"
+                and body.outcome in ("retry", "message_gone")):
+            if body.outcome != "message_gone":
+                tourist_feedback.clear_pending(db, cmd["case_id"], cmd["args"]["delivery_feedback"]["request"])
+            db.execute("""UPDATE outbox SET method='sendMessage',args=args-'message_id',reported_lease=lease,
+                lease=NULL,send_started=false,deadline=NULL WHERE id=%s""", (command,))
+            return {"recorded": True}
         if body.outcome == "photo_unavailable":
             if bot != "public" or cmd["method"] != "sendPhoto" or cmd["args"].get("card_photo") not in ("full", "preview"):
                 raise HTTPException(422, "This command has no queued photo fallback")
@@ -390,6 +418,7 @@ def send_failed(bot:Bot,command:int,body:SendFailure):
                 return {'recorded':True}
         uncertain = body.outcome == "unknown" and ("published_card" in cmd["args"] or cmd["system_notice"])
         defer_delivery(db, cmd, store.config(db)['telegram_delivery'], body.outcome, keep_receipt=uncertain)
+        tourist_feedback.reconcile(db, cmd)
         if uncertain:
             db.execute("SELECT pg_notify('viapol_delivery','')")
         return {'recorded':True}
@@ -399,7 +428,7 @@ def send_failed(bot:Bot,command:int,body:SendFailure):
 def ack(bot:Bot,command:int,body:Ack):
     with store.connect() as db:
         progress_case = db.execute("""
-            SELECT case_id FROM outbox WHERE id=%s AND bot=%s AND (bot='staff' OR args ? 'catalog_progress')
+            SELECT case_id FROM outbox WHERE id=%s AND bot=%s AND (bot='staff' OR args ? 'catalog_progress' OR args ? 'delivery_feedback')
         """, (command, bot)).fetchone()
         if progress_case:
             db.execute("SELECT id FROM cases WHERE id=%s FOR NO KEY UPDATE", (progress_case["case_id"],))
@@ -425,7 +454,7 @@ def ack(bot:Bot,command:int,body:Ack):
                 acknowledge_incident(db, command, body.message_id)
                 from .staff_navigation import acknowledge_card
                 acknowledge_card(db,cmd,body.message_id)
-        if card or uncertain_notice:
+        if card or uncertain_notice or 'delivery_feedback' in cmd['args']:
             db.execute("UPDATE outbox SET telegram_message_id=%s WHERE id=%s", (body.message_id, command))
             if cmd["args"].get("card_photo") == "full":
                 db.execute("""
@@ -452,6 +481,7 @@ def ack(bot:Bot,command:int,body:Ack):
         keep_admin_history(db, cmd)
         sent = db.execute("UPDATE outbox SET status='sent',sent_at=now() WHERE id=%s RETURNING sent_at",
                           (command,)).fetchone()
+        tourist_feedback.reconcile(db, cmd)
         if catalog_progress.is_command(cmd):
             catalog_progress.acknowledge(db, cmd, body.message_id)
         if cmd["public_message"]:

@@ -103,6 +103,24 @@ def test_previous_case_combine_button_never_changes_the_new_current_case(client)
         assert db.execute("SELECT case_id FROM channels WHERE identity='120'").fetchone()["case_id"] == current
 
 
+@pytest.mark.parametrize(("chat", "middle"), [(700, "👤 Мои"), (800, "👥 В работе")])
+def test_staff_menu_keeps_current_card_next_to_role_navigation(client, chat, middle):
+    with store.connect() as db:
+        cfg = store.config(db)
+        cfg["staff"]["telegram_ids"] = [700]
+        cfg["team"]["administrator_telegram_ids"] = [800]
+        db.execute("UPDATE settings SET value=%s", (Jsonb(cfg),))
+        store.sync_staff(db, cfg)
+    for seq, start in enumerate(("/start", "▶️ Старт"), 1):
+        incoming(client, "staff", seq, chat, start)
+        menu, welcome = outgoing(client, "staff")
+        assert welcome["text"].startswith("Добро пожаловать")
+        assert menu["reply_markup"]["is_persistent"]
+        assert [button["text"] for row in menu["reply_markup"]["keyboard"] for button in row] == [
+            "▶️ Старт", "📥 Ожидающие", middle, "🔥 Горячие", "📋 Карточка обращения",
+        ]
+
+
 def test_obsolete_staff_button_gets_visible_feedback_in_its_original_topic(client):
     with store.connect() as db:
         cfg = store.config(db)

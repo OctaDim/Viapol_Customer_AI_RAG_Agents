@@ -3,6 +3,7 @@ import re
 from uuid import UUID, uuid4
 
 from psycopg.types.json import Jsonb
+from pydantic import BaseModel, ConfigDict, Field
 
 from .delivery import CASE_NOT_EXPIRED, retention_parameters
 from .routing import (
@@ -44,17 +45,25 @@ def status(db, case, viewer):
     return f"Ведёт {staff_name(db, case['owner'])}"
 
 
-def case_card(db, case, chat, cfg, *, existing_only=False):
-    from .staff_translation import message_translation_button
+class CardButton(BaseModel):
+    model_config = ConfigDict(strict=True, extra="forbid")
+    text: str = Field(min_length=1, max_length=64)
+    callback_data: str = Field(max_length=64, pattern=r"^/[a-z-]+(?: [0-9]+)*$")
 
-    if not existing_only:
-        ensure_topic(db, case, chat)
-    topic = db.execute("""
-        SELECT card_message,card_outbox,card_payload FROM topics
-        WHERE staff_id=%s AND case_id=%s FOR UPDATE
-    """, (chat, case["id"])).fetchone()
-    if not topic or (existing_only and not (topic["card_message"] or topic["card_outbox"])):
-        return
+
+class CardKeyboard(BaseModel):
+    model_config = ConfigDict(strict=True, extra="forbid")
+    inline_keyboard: list[list[CardButton]] = Field(min_length=1)
+
+
+class CaseCard(BaseModel):
+    model_config = ConfigDict(strict=True, extra="forbid")
+    text: str = Field(min_length=1, max_length=4096)
+    reply_markup: CardKeyboard
+
+
+def card_payload(db, case, chat, cfg):
+    """Render the same current data for the pinned card and a private, unpinned copy."""
     title = route(case)
     lines = [f"№{case['id']} · {title}", status(db, case, chat),
              f"Ведущий: {staff_name(db, case['owner'])}"]
@@ -66,7 +75,7 @@ def case_card(db, case, chat, cfg, *, existing_only=False):
     if latest:
         lines.append("Последнее подтверждённое условие: " + latest["text"])
     message = db.execute("""
-        SELECT id,body FROM messages WHERE case_id=%s AND author='tourist' ORDER BY id DESC LIMIT 1
+        SELECT body FROM messages WHERE case_id=%s AND author='tourist' ORDER BY id DESC LIMIT 1
     """, (case["id"],)).fetchone()
     latest_text = tourist_turn_text(message["body"], case["lang"]) if message else None
     if latest_text:
@@ -86,25 +95,36 @@ def case_card(db, case, chat, cfg, *, existing_only=False):
         lines.append("Результат · Бронь оформлена")
     if transfer and transfer["outcome"] == "phone":
         lines.append("Способ обработки · Переведено в звонок")
-    buttons = [[{"text": "Переписка", "callback_data": "/history"},
-                {"text": "Служебное сообщение", "callback_data": "/note"}],
-               [{"text": "Перевести резюме", "callback_data": "/translate-summary"}]]
-    if latest_text:
-        buttons.append([message_translation_button(message["id"], latest_text, case["lang"])])
+    buttons = [
+        [{"text": "Посмотреть всю переписку", "callback_data": "/history"}],
+        [{"text": "Создать служебное сообщение", "callback_data": "/note"}],
+    ]
     admin = chat in administrator_chats(db, cfg)
+    version = case["assignment_version"]
     if case["mode"] == "waiting" or (admin and case["mode"] == "human" and case["owner"] != chat):
-        buttons.append([{"text": "Взять диалог", "callback_data": f"/take {case['assignment_version']}"}])
+        buttons.append([{"text": "Взять диалог", "callback_data": f"/take {version}"}])
     elif case["mode"] == "human" and case["owner"] == chat:
         buttons.extend([
-            [{"text": "Передать сотруднику", "callback_data": "/transfer"}],
-            [{"text": "Переведено в звонок", "callback_data": f"/phone {case['assignment_version']}"}],
-            [{"text": "Вернуть помощнику", "callback_data": "/ai"},
-             {"text": "Перевести ответ", "callback_data": "/translate-reply"}],
+            [{"text": "На сотрудника", "callback_data": f"/transfer {version}"},
+             {"text": "В звонок", "callback_data": f"/phone {version}"}],
+            [{"text": "На помощника", "callback_data": f"/ai {version}"}],
         ])
         if selected and not booked:
-            buttons.append([{"text": "Бронь оформлена", "callback_data": "/book"}])
-    payload = {"text": "\n\n".join(lines)[:cfg["transport"]["message_characters"]],
-               "reply_markup": {"inline_keyboard": buttons}}
+            buttons.append([{"text": "Бронь оформлена", "callback_data": f"/book {version} {case['selection_version']}"}])
+    return CaseCard(text="\n\n".join(lines)[:cfg["transport"]["message_characters"]],
+                    reply_markup={"inline_keyboard": buttons}).model_dump()
+
+
+def case_card(db, case, chat, cfg, *, existing_only=False):
+    if not existing_only:
+        ensure_topic(db, case, chat)
+    topic = db.execute("""
+        SELECT card_message,card_outbox,card_payload FROM topics
+        WHERE staff_id=%s AND case_id=%s FOR UPDATE
+    """, (chat, case["id"])).fetchone()
+    if not topic or (existing_only and not (topic["card_message"] or topic["card_outbox"])):
+        return
+    payload = card_payload(db, case, chat, cfg)
     if topic["card_payload"] == payload:
         return
     pending = topic["card_outbox"]
@@ -168,8 +188,7 @@ def recover_topic(db, command):
         ident = command["id"]
         db.execute("UPDATE outbox SET args=jsonb_set(args,'{text}',to_jsonb(%s::text)) WHERE id=%s", (text, ident))
     else:
-        ident = staff_text(db, chat, case["id"], text, [[{"text": "Переписка", "callback_data": "/history"}]],
-                           translatable_summary=True)
+        ident = staff_text(db, chat, case["id"], text, [[{"text": "Переписка", "callback_data": "/history"}]])
     db.execute("UPDATE outbox SET args=args || '{\"topic_recovery\":true}' WHERE id=%s", (ident,))
 
 
@@ -256,8 +275,14 @@ def draft_action(db, chat, name, arg, cfg, *, thread=None):
     if chat not in current_staff(db, cfg):
         reply("У вас нет доступа к черновикам служебного бота.")
         return
-    draft = db.execute("SELECT * FROM staff_drafts WHERE id=%s AND chat=%s",
-                       (ident, chat)).fetchone()
+    # Only the retired translator created a preview directly inside a topic.
+    # Ordinary drafts use a private message even when their menu was reopened.
+    draft = db.execute("""
+        SELECT * FROM staff_drafts d WHERE d.id=%s AND d.chat=%s AND NOT EXISTS (
+            SELECT FROM outbox o WHERE o.bot='staff' AND o.target=d.chat AND o.in_topic
+              AND o.args #>> '{reply_markup,inline_keyboard,0,0,callback_data}' = '/send-draft ' || d.id::text
+        )
+    """, (ident, chat)).fetchone()
     if not draft:
         reply("Черновик недоступен.")
         return

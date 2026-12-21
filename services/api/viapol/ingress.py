@@ -117,6 +117,8 @@ def bind_turn(db, case, bot, seq, text, *, posted_at=None):
         UPDATE inbox SET case_id=%s,work_text=%s,turn_parts=%s,phase='queued',created_at=clock_timestamp(),event=event || jsonb_build_object('public_input_id',%s::bigint)
         WHERE bot=%s AND seq=%s
     """, (case["id"], text, Jsonb([part]), message_id, bot, seq))
+    if bot == "public":
+        catalog_progress.wait_in_queue(db, case, seq)
     if source_mcp.enabled() or bot == "public" or case["mode"] != "ai" or text.startswith(("/", "pick:")):
         return
     # Only fold explicit trip constraints. Independent questions retain their own turn.
@@ -435,6 +437,17 @@ def calculate(case, cfg, item, *, published_profile=None, on_interpretation=None
             })
 
 
+def route_to_owner(db, case, deferred, item):
+    forward_deferred(db, case, deferred)
+    for text, _, message_id in turn_parts(item):
+        if text.startswith(("staff-question:", "keep:", "/fare ", "pick:", "/move", "/cancel", "/number", "/staff", "/ru", "/en")):
+            body = ("A staff member is handling this conversation. Send them a message here." if case["lang"] == "en"
+                    else "Диалог уже ведёт сотрудник. Напишите ему здесь.")
+            routing.public(db, case, "system", body)
+        else:
+            routing.forward_to_owner(db, case, text, message_id=message_id)
+
+
 def execute(item):
     case_id=item["case_id"]
     # Bind unfinished tourist inputs created with the previous schema.
@@ -457,7 +470,7 @@ def execute(item):
                 db.execute("SELECT id FROM cases WHERE id=%s FOR UPDATE", (case_id,))
             if not held(db,item):
                 return False
-            restarted=routing.handle(db,item["bot"],item["event"])
+            restarted=routing.handle(db,item["bot"],item["event"], accepted_case=case_id)
             complete(db,item)
         if isinstance(restarted, dict):
             if check := restarted.get("kb_check"):
@@ -481,17 +494,16 @@ def execute(item):
             db.execute("UPDATE cases SET lang=%s WHERE id=%s", (requested_lang,case_id))
         deferred = deferred_search(db, case)
         if case["mode"]=="human":
-            forward_deferred(db, case, deferred)
-            for text, _, message_id in turn_parts(item):
-                if not text.startswith(("staff-question:", "keep:", "/fare ", "pick:", "/move", "/cancel", "/number")):
-                    routing.forward_to_owner(db,case,text,message_id=message_id)
+            route_to_owner(db, case, deferred, item)
             complete(db,item)
             return True
         cfg=store.config(db)
         if source_mcp.enabled():
             turn_limits.begin_attempt(db, saved, cfg)
         retry = case_context.resume(db, case, saved) if source_mcp.enabled() else None
-        if assistant_free_form(case, item) or (item["bot"] == "web" and not item["work_text"].startswith("/")):
+        if (assistant_free_form(case, item) or item["event"].get("callback_query")
+                or item["work_text"].startswith(("/staff", "pick:", "/fare ", "staff-question:"))
+                or item["bot"] == "web" and not item["work_text"].startswith("/")):
             catalog_progress.report(db, case, item, "searching")
     with measure("dialogue_turn") as timing, turn_limits.scope(cfg, saved if source_mcp.enabled() else None):
         result = execute_dialogue(item, case, cfg, deferred, retry)
@@ -556,10 +568,7 @@ def execute_dialogue(item, case, cfg, deferred, retry):
         if not saved:
             return False
         if current["mode"]=="human":
-            forward_deferred(db, current, deferred)
-            for text, _, message_id in turn_parts(item):
-                if not text.startswith(("staff-question:", "keep:", "/fare ", "pick:", "/move", "/cancel", "/number")):
-                    routing.forward_to_owner(db,current,text,message_id=message_id)
+            route_to_owner(db, current, deferred, item)
         elif (current["assignment_version"],current["selection_version"],current["mode"],current["state"]) != (
               case["assignment_version"],case["selection_version"],case["mode"],case["state"]):
             db.execute("UPDATE inbox SET attempt_id=NULL,attempt_until=NULL WHERE bot=%s AND seq=%s",
@@ -611,6 +620,7 @@ def execute_dialogue(item, case, cfg, deferred, retry):
                     increase_selection_version(db, current)
                 answer = routing.publish_turn(db, current, item["work_text"], cfg, turn,
                                               message_id=item["event"].get("public_input_id"))
+                catalog_progress.replace_answer(db, item, answer)
                 after_publish = knowledge.persist(db,current,cfg,pending,fragment,delayed,answer,
                                                   item["event"].get("public_input_id"))
         if handoff_key is None and context_key is None:

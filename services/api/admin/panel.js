@@ -426,10 +426,12 @@ async function showCase(ident, position) {
   const history = element('details');
   history.append(element('summary', 'Переписка'));
   const authors = {tourist: 'Турист', ai: 'Помощник', staff: 'Сотрудник Виаполя',
-    admin: 'Администратор Виаполя', system: 'Служебное сообщение', note: 'Заметка'};
+    admin: 'Администратор Виаполя', system: 'Служебное сообщение', note: 'Заметка',
+    staff_note: 'Служебное сообщение'};
   for (const entry of data.messages) {
     const message = element('div', undefined, {class: 'dialog-message'});
-    message.append(element('small', (authors[entry.author] || entry.author) + ' · ' + dateTime(entry.created_at) +
+    const actor = entry.author === 'staff_note' && entry.actor ? ' · ' + entry.actor : '';
+    message.append(element('small', (authors[entry.author] || entry.author) + actor + ' · ' + dateTime(entry.created_at) +
       (entry.public ? '' : ' · Только команда')), document.createTextNode(entry.body));
     history.append(message);
   }

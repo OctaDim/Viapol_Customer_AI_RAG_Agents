@@ -148,7 +148,8 @@ def change_availability(db, cfg, chat, text, is_button, *, thread=None):
         from .staff_navigation import filters
 
         reply("Служебное меню",
-              {"keyboard": [[{"text": "▶️ Старт"}, *({"text": label} for label, _ in filters(db, chat, cfg))]],
+              {"keyboard": [[{"text": "▶️ Старт"}, *({"text": label} for label, _ in filters(db, chat, cfg))],
+                            [{"text": "Карточка обращения"}]],
                "resize_keyboard": True, "is_persistent": True})
         reply("Добро пожаловать в служебный бот",
               readiness_markup(daily_check(db, chat, today) if authorized and opening else None))

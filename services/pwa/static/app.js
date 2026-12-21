@@ -32,7 +32,11 @@ let comparing = false;
 let context = null;
 let currentStream;
 let flash = '';
+let mode;
 let progress = null;
+let latestRequest = 0;
+let streamRevision = 0;
+let switchRevision = 0;
 let responseDraft;
 let creatingSession;
 let flushing = false;
@@ -48,20 +52,42 @@ function status(key) {
 }
 
 function renderStatus() {
-  const notice = !store.persistent ? 'storageUnavailable' : '';
+  const modeText = mode ? t(mode + 'Mode') : '';
+  if ($('mode').textContent !== modeText) {
+    $('mode').hidden = !mode;
+    $('mode').textContent = modeText;
+  }
   const phase = progress?.phase;
-  const searching = phase === 'searching' || phase === 'saved_schedule';
-  const label = searching ? 'searching' : flash || (phase === 'delayed' ? phase : notice);
-  $('status').textContent = label ? t(label) : '';
+  const label = ['working', 'searching', 'saved_schedule', 'responding'].includes(phase)
+    ? 'searching' : phase;
+  const notice = !store.persistent ? 'storageUnavailable' : '';
+  const text = t(flash || (responseDraft ? '' : label) || notice);
+  const element = $('status');
+  if (element.textContent !== text) {
+    const content = $('content');
+    const follow = content.scrollHeight - content.scrollTop - content.clientHeight < 100;
+    element.textContent = text;
+    if (follow) content.scrollTop = content.scrollHeight;
+  }
 }
 
 function applyProgress(data) {
   const phase = data.phase === 'idle' ? '' : data.phase;
+  // An old receipt must not restore a finished operation or replace a newer one.
+  if (data.request != null) {
+    if (data.request < latestRequest || (data.request === latestRequest && !progress?.phase)) return;
+    if (progress?.phase === 'forwarded' && data.request === latestRequest && phase !== 'forwarded') return;
+    latestRequest = data.request;
+  }
   progress = {...data, phase};
-  if (flash === 'offline' || (flash === 'sent' && phase && phase !== 'queued')) flash = '';
-  renderStatus();
+  if (flash === 'offline') flash = '';
+  if (data.operation && store.read('pending', {})[data.operation]?.case === activeCase) {
+    store.patch('pending', data.operation);
+    renderPending();
+  }
+  if (responseDraft && ['searching', 'saved_schedule'].includes(phase)) applyResponseDraft(null);
+  else renderStatus();
   renderOptions();
-  if (phase === 'searching' || phase === 'saved_schedule') applyResponseDraft(null);
 }
 
 function postToParent(message) {
@@ -73,7 +99,10 @@ function language() {
   document.documentElement.lang = lang;
   $('lang').value = lang;
   translatePage(t);
-  for (const entry of $('history').children) entry.firstElementChild.textContent = t(entry.className);
+  for (const entry of $('history').querySelectorAll('article')) {
+    entry.firstElementChild.textContent = t(entry.className);
+    if (entry.className === 'tourist') entry.firstElementChild.append(' · ', t('sent'));
+  }
   renderStatus();
   renderOptions();
   renderActions();
@@ -87,8 +116,10 @@ function append(message) {
   if (!Number.isSafeInteger(message.id) || message.id <= cursor) return;
   const content = $('content');
   const follow = content.scrollHeight - content.scrollTop - content.clientHeight < 100;
+  if (message.case != null && message.case !== activeCase) return;
   const element = messageElement(message, t);
-  $('history').insertBefore(element, responseDraft || null);
+  if (message.author === 'tourist') element.firstElementChild.append(' · ', t('sent'));
+  $('history').insertBefore(element, $('status'));
   $('intro').hidden = true;
   cursor = message.id;
   if (follow) content.scrollTop = content.scrollHeight;
@@ -98,6 +129,7 @@ function applyResponseDraft(draft) {
   if (!draft || ['searching', 'saved_schedule'].includes(progress?.phase)) {
     responseDraft?.remove();
     responseDraft = null;
+    renderStatus();
     return;
   }
   const content = $('content');
@@ -113,6 +145,7 @@ function applyResponseDraft(draft) {
     $('intro').hidden = true;
   }
   responseDraft.lastChild.textContent = draft.text;
+  renderStatus();
   if (follow) content.scrollTop = content.scrollHeight;
 }
 
@@ -130,7 +163,7 @@ function renderNotices() {
 
 function renderOptions() {
   const searching = ['searching', 'saved_schedule'].includes(progress?.phase);
-  showOptions(searching ? [] : options, comparing, settings, lang, t, option => submit(`pick:${option.key}`));
+  showOptions(searching ? [] : options, comparing, settings, lang, t, option => submit(`pick:${option.key}`, t('pick')));
 }
 
 function renderActions() {
@@ -177,6 +210,7 @@ function applyHistory(history) {
 function stopStream() {
   clearTimeout(reconnectTimer);
   clearTimeout(refreshTimer);
+  refreshTimer = null;
   currentStream?.abort();
   currentStream = null;
   applyResponseDraft(null);
@@ -195,7 +229,10 @@ function setActive(history) {
     renderActions();
     comparing = false;
     progress = null;
-    $('history').replaceChildren();
+    mode = null;
+    latestRequest = 0;
+    flash = '';
+    $('history').replaceChildren($('status'));
     $('intro').hidden = false;
     notices.delete(activeCase);
     store.patch('notices', activeCase);
@@ -204,6 +241,7 @@ function setActive(history) {
   }
   applyHistory(history);
   if (!currentStream) {
+    mode = history.mode;
     if (history.progress) applyProgress(history.progress);
     applyResponseDraft(history.draft);
   }
@@ -224,13 +262,21 @@ async function reloadCases() {
 }
 
 async function switchCase(id) {
+  const revision = ++switchRevision;
+  status('switching');
   try {
     await api.json(`/v1/cases/${id}`, {});
-    setActive(await api.json(historyUrl(id)));
+    const history = await api.json(historyUrl(id));
+    if (revision !== switchRevision) return;
+    setActive(history);
     status('');
     await reloadCases();
     await flushPending();
-  } catch { status('offline'); }
+  } catch (error) {
+    if (revision !== switchRevision) return;
+    showCases(cases, activeCase, t);
+    status([403, 404, 410].includes(error.status) ? 'unavailable' : 'offline');
+  }
 }
 
 function deadline(item) {
@@ -281,6 +327,7 @@ async function flushPending() {
   if (!Object.keys(store.read('pending', {})).length) return;
   flushing = true;
   let id = activeCase;
+  let sending;
   try {
     await ensureSession();
     id = activeCase;
@@ -288,6 +335,7 @@ async function flushPending() {
       .filter(([, item]) => item.case === id)
       .sort(([, a], [, b]) => a.createdAt - b.createdAt);
     for (const [operation] of records) {
+      sending = operation;
       let accepted = (await api.json(`/v1/messages/${operation}?${caseQuery(id)}`)).accepted;
       expireLocalText();
       const live = store.read('pending', {})[operation];
@@ -301,15 +349,12 @@ async function flushPending() {
       if (accepted || !sendable) {
         store.patch('pending', operation);
         if (!accepted && activeCase === id) status('expired');
-        if (accepted && activeCase === id && !['searching', 'saved_schedule'].includes(progress?.phase)) {
-          status('sent');
-          setTimeout(() => { if (flash === 'sent') status(''); }, reconnectDelay);
-        }
+        if (accepted && activeCase === id) scheduleRefresh();
       }
     }
   } catch (error) {
     if (error.status === 401) resetSession();
-    else if (activeCase === id) status('waiting');
+    else if (activeCase === id && (!sending || store.read('pending', {})[sending])) status('offline');
   } finally {
     flushing = false;
     renderPending();
@@ -343,7 +388,7 @@ function submit(value, label, fromComposer = false) {
   const createdAt = Date.now();
   store.patch('pending', operationId(), {text, label, lang, case: id, context, createdAt, expiresAt: deadline({createdAt})});
   if (fromComposer) $('text').value = '';
-  status('waiting');
+  status('');
   expireLocalText();
   $('content').scrollTop = $('content').scrollHeight;
   flushPending();
@@ -360,23 +405,29 @@ function scheduleRefresh() {
 async function refresh() {
   if (refreshing || !navigator.onLine || activeCase == null) return;
   const id = activeCase;
-  const previousProgress = progress;
+  const revision = streamRevision;
   refreshing = true;
   try {
     const history = await api.json(historyUrl(id, cursor));
-    if (activeCase === id) {
-      applyHistory(history);
-      if (!currentStream && progress === previousProgress) {
-        if (history.progress) applyProgress(history.progress);
-        applyResponseDraft(history.draft);
-      }
+    if (activeCase !== id || history.case !== id) return;
+    if (revision !== streamRevision) {
+      scheduleRefresh();
+      return;
     }
+    applyHistory(history);
+    mode = history.mode;
+    if (history.progress) applyProgress(history.progress);
+    applyResponseDraft(history.draft);
   } catch {}
   finally { refreshing = false; }
 }
 
 function handleEvent(event, data) {
-  if (event === 'progress') {
+  streamRevision++;
+  if (event === 'mode') {
+    mode = data.mode;
+    renderStatus();
+  } else if (event === 'progress') {
     applyProgress(data);
   } else if (event === 'draft') {
     applyResponseDraft(data);
@@ -428,6 +479,7 @@ async function listen() {
 }
 
 function resetSession() {
+  switchRevision++;
   stopStream();
   $('text').value = '';
   store.write('token', null);
@@ -449,7 +501,7 @@ async function resume() {
   try {
     if (token && activeCase == null) await ensureSession();
     else if (activeCase != null) await refresh();
-    if (flash === 'offline' || flash === 'waiting') status('');
+    if (flash === 'offline') status('');
     await flushPending();
     if (token) reloadCases().catch(() => {});
     listen();
@@ -501,7 +553,7 @@ document.addEventListener('visibilitychange', () => {
 window.addEventListener('online', resume);
 window.addEventListener('offline', () => {
   stopStream();
-  if (flash !== 'waiting') status('offline');
+  status('offline');
 });
 
 applySettings(settings);

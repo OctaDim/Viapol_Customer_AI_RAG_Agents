@@ -11,8 +11,8 @@ from pydantic import BaseModel, NonNegativeInt
 
 from . import catalog, routing, source_mcp
 from .delivery import CASE_NOT_EXPIRED, retention_parameters
-from .store import config
 from .staff_access import administrator_chats
+from .store import config
 
 
 def claim_scheduled_run(db, name, cfg):
@@ -165,8 +165,7 @@ def alert_cases(db, cfg):
         for chat in administrator_chats(db, cfg):
             routing.ensure_topic(db, case, chat)
             body = routing.transfer_summary(db, case, case["requested"], case["due_at"], cfg)
-            routing.staff_text(db, chat, case["id"], "Требует внимания · доставка\n" + body, admin_summary=True,
-                               translatable_summary=True)
+            routing.staff_text(db, chat, case["id"], "Требует внимания · доставка\n" + body, admin_summary=True)
     return len(pending)
 
 

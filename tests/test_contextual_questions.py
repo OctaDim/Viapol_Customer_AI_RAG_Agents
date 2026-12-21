@@ -208,3 +208,36 @@ def test_rejected_standalone_question_uses_backup_with_the_same_safe_context(mon
     assert calls[0][1] == calls[1][1]
     assert result["profile"]["pending_clarification"]["missing"] == ["arrival"]
     assert "приедете" in result["reply"]
+
+
+@pytest.mark.parametrize("channel", ["telegram", "widget", "pwa"])
+def test_greeting_then_undecided_traveller_gets_contextual_choices(client, tools, monkeypatch, channel):
+    ident, send = channel_session(client, channel, "ru")
+    proposals = [
+        ("интерес к поездке", "Добрый день! Что вам интересно посмотреть?"),
+        ("предпочтения", "Что предпочтёте — погулять по старинному городу или выбраться на природу?"),
+    ]
+    seen = []
+
+    def respond(role, data):
+        topic, question = proposals[len(seen)]
+        seen.append(data)
+        return {"intent": "clarify", "clarification": {"missing": [topic], "question": question}}
+
+    install(monkeypatch, respond)
+    send(1, "Добрый день")
+    send(2, "Я бы что-то хотел, но не знаю что")
+    _, replies = state(ident)
+    assert all(proposal[1] in reply for proposal, reply in zip(proposals, replies, strict=True))
+    assert "интерес к поездке" in str(seen[-1])
+
+
+@pytest.mark.parametrize("question", [
+    "Добрый день! Укажите вашу почту?", "Куда отправить, назовите электронную почту?",
+    "Назовите e-mail?", "Бронь подтверждена! Когда вы приедете?",
+])
+def test_greeting_does_not_allow_claims_or_private_fields(question):
+    from services.api.viapol import clarifications
+
+    assert not clarifications.acceptable({"lang": "ru", "profile": {}},
+                                         clarifications.Proposal(missing=["интерес"], question=question))

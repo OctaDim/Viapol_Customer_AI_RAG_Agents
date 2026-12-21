@@ -85,8 +85,13 @@ class Notice(CurrentCase):
     id: int = Field(gt=0)
 
 
+class ConversationMode(BaseModel):
+    mode: Literal["ai", "waiting", "human", "closed"]
+
+
 class Progress(BaseModel):
-    phase: Literal["idle", "queued", "delayed", "working", "searching", "saved_schedule", "responding"]
+    phase: Literal["idle", "queued", "delayed", "working", "searching", "saved_schedule", "responding",
+                   "forwarding", "forwarded", "forward_delay", "forward_unknown"]
     operation: str | None
     request: int | None
 
@@ -276,7 +281,7 @@ def get_history(key: BrowserKey, after: Cursor = 0, case: int | None = None):
                 "actions": actions}
 
 
-def stream_batch(key, case, after, notice_after):
+def stream_batch(key, case, after, notice_after, *, include_mode=False):
     with store.connect() as db:
         db.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
         row = case_for(db, key, case)
@@ -294,7 +299,8 @@ def stream_batch(key, case, after, notice_after):
         progress = Progress.model_validate(catalog_progress.current(db, case), strict=True).model_dump()
         raw_draft = reply_stream.current(db, case)
         draft = None if raw_draft is None else ReplyDraft.model_validate(raw_draft, strict=True).model_dump()
-    return rows, [Notice.model_validate(notice, strict=True).model_dump() for notice in notices], progress, draft
+    batch = rows, [Notice.model_validate(notice, strict=True).model_dump() for notice in notices], progress, draft
+    return (*batch, ConversationMode(mode=row["mode"]).model_dump()) if include_mode else batch
 
 
 def event(data, event_name=None, identifier=None):
@@ -319,15 +325,19 @@ async def events(request: Request, key: BrowserKey, after: Cursor = 0, notice_af
     async def generate():
         nonlocal cursor, notice_after
         previous = None
+        previous_mode = None
         previous_draft = None
         initial = True
         while not await request.is_disconnected():
             try:
-                rows, notices, progress, draft = await asyncio.to_thread(
-                    stream_batch, key, case_id, cursor, notice_after)
+                rows, notices, progress, draft, mode = await asyncio.to_thread(
+                    stream_batch, key, case_id, cursor, notice_after, include_mode=True)
             except HTTPException:
                 yield event({"case": case_id}, "expired")
                 return
+            if mode != previous_mode:
+                yield event(mode, "mode")
+                previous_mode = mode
             if previous_draft and (draft is None or draft["id"] != previous_draft["id"]):
                 yield event(None, "draft")
                 previous_draft = None
@@ -346,7 +356,7 @@ async def events(request: Request, key: BrowserKey, after: Cursor = 0, notice_af
                 initial = False
             if not rows and not notices:
                 yield ": keepalive\n\n"
-            await asyncio.sleep(min(poll_seconds, 0.25) if progress["phase"] != "idle" else poll_seconds)
+            await asyncio.sleep(min(poll_seconds, 0.25) if progress["phase"] not in ("idle", "forwarded", "forward_unknown", "forward_delay") else poll_seconds)
 
     return StreamingResponse(generate(), media_type="text/event-stream",
                              headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})

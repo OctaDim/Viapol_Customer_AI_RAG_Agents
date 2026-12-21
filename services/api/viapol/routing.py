@@ -6,6 +6,7 @@ from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 
 from psycopg.types.json import Jsonb
+from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from . import company_facts, dialogue, programs, questions
 from .delivery import CASE_NOT_EXPIRED, retention_parameters
@@ -20,13 +21,22 @@ STAFF_ICONS = {
     "/ready": "🟢", "/resume": "🟢", "/break": "⏸️", "/take": "👤",
     "/history": "💬", "/history-case": "💬", "/queue": "📥", "/all": "📋", "/urgent": "⚠️", "/open": "↗️",
     "/note": "📝", "/internal": "📝", "/add": "✉️", "/ask": "❓", "/answer": "💬",
-    "/translate": "🌐", "/translate-summary": "🌐", "/translate-reply": "🌐",
     "/transfer": "🔁", "/phone": "☎️", "/ai": "🤖", "/book": "📅", "/book-confirm": "✅", "/retry": "🔄",
     "/waiting": "📥", "/mine": "👤", "/working": "👥", "/hot": "🔥",
     "/kbcheck": "🔎", "/kbedit": "📝", "/kbpublish": "📤", "/kbsource": "📄",
     "/draft": "📝", "/send-draft": "✉️", "/reply": "✉️", "/confirm": "✅",
 }
-STAFF_MENU_ICONS = {"Старт": "▶️", "▶️ Старт": "▶️", "Ожидающие": "📥", "Мои": "👤", "В работе": "👥", "Горячие": "🔥"}
+STAFF_MENU_ICONS = {"Старт": "▶️", "▶️ Старт": "▶️", "Ожидающие": "📥", "Мои": "👤", "В работе": "👥",
+                    "Горячие": "🔥", "Карточка обращения": "📋"}
+TRANSLATION_ACTIONS = frozenset({"/translate", "/translate-summary", "/translate-reply"})
+
+
+class StaffInput(BaseModel):
+    model_config = ConfigDict(strict=True, extra="forbid")
+    chat: int = Field(gt=0, lt=2**63)
+    sender: int = Field(gt=0, lt=2**63)
+    thread: int | None = Field(gt=0, lt=2**63)
+    text: str = Field(max_length=4096)
 
 
 @dataclass
@@ -53,11 +63,15 @@ def staff_button_icons(args):
         buttons = []
         for button in row:
             command = button.get("callback_data", "").partition(" ")[0]
+            if command in TRANSLATION_ACTIONS:
+                # Earlier deliveries may still be queued when translations are retired.
+                continue
             icon = (STAFF_MENU_ICONS.get(button["text"], "▪️") if keyboard == "keyboard" else "↗️" if button.get("url")
                     else STAFF_ICONS.get(command, "▪️"))
             buttons.append(button if button["text"].startswith(icon + " ")
                            else button | {"text": icon + " " + button["text"]})
-        rows.append(buttons)
+        if buttons:
+            rows.append(buttons)
     return args | {"reply_markup": markup | {keyboard: rows}}
 
 
@@ -78,6 +92,9 @@ def tourist_turn_text(text, lang):
 
 
 def visible_message(row, lang):
+    if row["author"] == "staff_note":
+        from .team import note_body
+        return row | {"body": note_body(row["body"])}
     if row["author"] == "tourist":
         return row | {"body": tourist_turn_text(row["body"], lang)}
     return row
@@ -99,6 +116,9 @@ def public(db,c,author,body,buttons=None,selection_version=None,actor=None,*,pri
     actor = actor if actor is not None else c.get("owner") if author == "staff" else None
     ident = message(db,c['id'],author,body,actor=actor,primary_answer=primary_answer)
     origin = db.execute("SELECT origin_channel FROM cases WHERE id=%s", (c["id"],)).fetchone()
+    if author in {"staff", "admin"} and origin["origin_channel"] == "telegram":
+        from . import tourist_feedback
+        tourist_feedback.clear_pending(db, c["id"])
     if author in {"staff", "admin"} and origin["origin_channel"] in {"pwa", "widget"}:
         from .delivery import record_public_delivery
 
@@ -145,16 +165,12 @@ def telegram_public_message_allowed(db, message_id, chat):
     return combined_itinerary.can_read_scope(db, scope["itinerary_id"], authorize=authorize)
 
 
-def staff_text(db,chat,case,text,buttons=None,transfer=None,admin_summary=False,*,translatable_summary=False):
+def staff_text(db,chat,case,text,buttons=None,transfer=None,admin_summary=False,*,forwarded_input=None):
     args={'text':text}
     if buttons:args['reply_markup']={'inline_keyboard':buttons}
-    command = queue(db,'staff',chat,'sendMessage',args,case,True,transfer,admin_summary=admin_summary)
-    if translatable_summary:
-        args["reply_markup"] = {"inline_keyboard": [*(buttons or []), [{
-            "text": "Перевести резюме", "callback_data": f"/translate-summary {command}",
-        }]]}
-        db.execute("UPDATE outbox SET args=%s WHERE id=%s", (Jsonb(args), command))
-    return command
+    if forwarded_input is not None:
+        args["forwarded_input"] = forwarded_input
+    return queue(db,'staff',chat,'sendMessage',args,case,True,transfer,admin_summary=admin_summary)
 
 
 def departure_datetime(card):
@@ -310,7 +326,7 @@ def deliver_summary(db,c,transfer,chat,*,admin_summary=False):
     cfg = config(db)
     due = transfer['due_at']
     text = transfer_summary(db, c, transfer["requested"], due, cfg)
-    staff_text(db,chat,c['id'],text,buttons,transfer=transfer['id'],admin_summary=admin_summary,translatable_summary=True)
+    staff_text(db,chat,c['id'],text,buttons,transfer=transfer['id'],admin_summary=admin_summary)
     db.execute("INSERT INTO tasks(case_id,staff_id,kind) VALUES(%s,%s,'reply') ON CONFLICT DO NOTHING",
                (c['id'],chat))
 
@@ -426,18 +442,14 @@ def forward_to_owner(db,c,text,*,message_id=None):
             SELECT id FROM transfers WHERE case_id=%s ORDER BY opened DESC,id DESC LIMIT 1)
             AND outcome IN ('booked','text','administrator')
     """, (c['id'],))
-    buttons = tourist_translation_buttons(c, text, message_id)
-    staff_text(db,c['owner'],c['id'],text,buttons)
+    staff_text(db, c['owner'], c['id'], text, forwarded_input=message_id)
+    if message_id is not None:
+        from . import tourist_feedback
+
+        tourist_feedback.forwarding(db, c, message_id)
     db.execute("INSERT INTO tasks(case_id,staff_id,kind) VALUES(%s,%s,'reply') ON CONFLICT DO NOTHING",(c['id'],c['owner']))
     from .staff_navigation import refresh_cards
     refresh_cards(db,c['id'],[c['owner']],config(db))
-
-
-def tourist_translation_buttons(case, text, message_id):
-    if message_id is None:
-        return None
-    from .staff_translation import message_translation_button
-    return [[message_translation_button(message_id, text, case["lang"])]]
 
 
 def publish_turn(db,c,text,cfg,turn,*,message_id=None):
@@ -532,9 +544,7 @@ def publish_turn(db,c,text,cfg,turn,*,message_id=None):
                                         (transfer['id'],)):
                 chat = recipient['chat']
                 if chat in permitted:
-                    buttons = tourist_translation_buttons(c, tourist_turn_text(text, lang), message_id)
-                    staff_text(db, chat, c['id'], revised, buttons, admin_summary=chat not in staff_ids,
-                               translatable_summary=True)
+                    staff_text(db, chat, c['id'], revised, admin_summary=chat not in staff_ids)
     elif turn.get('handoff'):
         from .knowledge import reopened_question
         reopening = reopened_question(db,c,p,text)
@@ -559,6 +569,26 @@ def public_navigation(text):
     text = public_menu_text(text)
     return (text == "/start" or text.partition(" ")[0] in {"/cases", "/continue", "/confirm", "/switch", "/history", "/combine"}
             or text.startswith("/start link_"))
+
+
+def conversation_status(db, case):
+    en = case["lang"] == "en"
+    if case["mode"] == "human":
+        return ("A staff member is handling this conversation. Your messages go to them." if en
+                else "Диалог ведёт сотрудник Виаполя. Ваши сообщения поступают ему.")
+    if case["mode"] == "waiting":
+        confirmed = db.execute("""
+            SELECT 1 FROM deliveries WHERE transfer=(
+                SELECT id FROM transfers WHERE case_id=%s ORDER BY opened DESC, id DESC LIMIT 1)
+        """, (case["id"],)).fetchone()
+        if confirmed:
+            return ("Your request has been sent to the Viapol team. They’ll reply here." if en
+                    else "Обращение передано команде Виаполя. Ответ придёт сюда.")
+        return ("Your request is being passed to the Viapol team." if en
+                else "Передаём обращение команде Виаполя.")
+    if case["mode"] == "closed":
+        return "This conversation has ended." if en else "Диалог завершён."
+    return "The assistant is here to help." if en else "Сейчас вам отвечает помощник."
 
 
 def public_welcome(lang):
@@ -658,15 +688,23 @@ def tourist_history(db, case, arg, cfg, identity):
     return args
 
 
-def handle(db,bot,update):
+def handle(db,bot,update,*,accepted_case=None):
     cfg=config(db)
     callback=update.get('callback_query',{})
     m=callback.get('message') or update.get('message',{})
     who=callback.get('from') or m.get('from',{})
     chat=m.get('chat',{})
     if chat.get('type')!='private' or who.get('id')!=chat.get('id'):return
-    chat_id=chat['id']
-    text=(callback.get('data') or m.get('text') or '').strip()
+    if bot == "staff":
+        try:
+            incoming = StaffInput(chat=chat.get("id"), sender=who.get("id"), thread=m.get("message_thread_id"),
+                                  text=callback.get("data", "") if callback else m.get("text", ""))
+        except ValidationError:
+            return
+        chat_id, thread, text = incoming.chat, incoming.thread, incoming.text.strip()
+    else:
+        chat_id=chat['id']
+        text=(callback.get('data') or m.get('text') or '').strip()
     if bot == "staff" and callback and text.startswith("/retry "):
         from .failure_cycles import retry_callback
 
@@ -683,13 +721,15 @@ def handle(db,bot,update):
         action, _, argument = text.partition(" ")
         if text == "/start" or action in {"/cases", "/combine"}:
             locale = db.execute(f"""
-                SELECT c.id,c.lang FROM channels h JOIN cases c ON c.id=h.case_id
+                SELECT c.id,c.lang,c.mode FROM channels h JOIN cases c ON c.id=h.case_id
                 WHERE h.kind='telegram' AND h.identity=%s AND c.origin_channel='telegram' AND c.origin_identity=h.identity
                     AND ({CASE_NOT_EXPIRED})
             """, (str(chat_id), *retention_parameters(cfg))).fetchone()
             lang = locale["lang"] if locale else lang
             if text == "/start":
                 args = public_welcome(lang)
+                if locale:
+                    args["text"] += "\n" + conversation_status(db, locale)
             elif action == "/cases":
                 args = telegram_cases(db, lang, str(chat_id), argument, cfg)
             else:
@@ -713,7 +753,9 @@ def handle(db,bot,update):
                         INSERT INTO channels VALUES('telegram',%s,%s)
                         ON CONFLICT(kind,identity) DO UPDATE SET case_id=excluded.case_id
                     """, (str(chat_id), num))
-                    queue(db, bot, chat_id, "sendMessage", tourist_history(db, active, "", cfg, str(chat_id)), num)
+                    history = tourist_history(db, active, "", cfg, str(chat_id))
+                    history["text"] = (conversation_status(db, active) + "\n\n" + history["text"])[:cfg["transport"]["message_characters"]]
+                    queue(db, bot, chat_id, "sendMessage", history, num)
                     return
             reply = "Conversation unavailable." if lang == "en" else "Диалог недоступен."
             queue(db, bot, chat_id, "sendMessage", {"text": reply})
@@ -727,17 +769,16 @@ def handle(db,bot,update):
             return
         tourist(db,c,text,cfg);return
 
-    thread = m.get("message_thread_id")
     if not callback and text in {"Старт", "▶️ Старт"}:
         text = "/start"
     if not callback:
-        return handle_staff(db, chat_id, thread, text, cfg, False)
+        return handle_staff(db, chat_id, thread, text, cfg, False, accepted_case)
     topic = db.execute("SELECT case_id FROM topics WHERE staff_id=%s AND thread=%s",
                        (chat_id, thread)).fetchone() if thread is not None else None
     feedback = StaffFeedback(chat_id, thread, topic["case_id"] if topic else None)
     current = staff_feedback.set(feedback)
     try:
-        result = handle_staff(db, chat_id, thread, text, cfg, True)
+        result = handle_staff(db, chat_id, thread, text, cfg, True, accepted_case)
         if not feedback.sent:
             args = {"text": feedback.fallback}
             if feedback.thread is not None:
@@ -748,31 +789,43 @@ def handle(db,bot,update):
         staff_feedback.reset(current)
 
 
-def handle_staff(db,chat_id,thread,text,cfg,callback):
+def handle_staff(db,chat_id,thread,text,cfg,callback,accepted_case):
     if not text:
         return
-    authorized = chat_id in cfg['staff']['telegram_ids'] + administrator_chats(db,cfg)
+    from .staff_navigation import card_payload, navigate, private_message, refresh_cards
+    from .team import command, current_staff
+
+    show_card = text == "📋 Карточка обращения"
     feedback = staff_feedback.get()
-    if not authorized:
+    if chat_id not in current_staff(db, cfg):
         if text == "/start":
             from .availability import change_availability
             change_availability(db, cfg, chat_id, text, callback, thread=thread)
             return
+        denied = "Действие требует доступа к служебному боту. Обратитесь к администратору."
         if feedback:
-            feedback.fallback = "Действие требует доступа к служебному боту. Обратитесь к администратору."
+            feedback.fallback = denied
+        elif show_card or text.partition(" ")[0] == "/note":
+            private_message(db, chat_id, denied)
         return
     from .availability import change_availability
     if change_availability(db,cfg,chat_id,text,callback,thread=thread):
         return
-    from .staff_navigation import navigate, refresh_cards
-    if navigate(db,chat_id,text,thread,cfg):
+    if not show_card and navigate(db,chat_id,text,thread,cfg):
         return
     c=db.execute(f"""
         SELECT c.*, ({CASE_NOT_EXPIRED}) AS history_available FROM topics t JOIN cases c ON c.id=t.case_id
-        WHERE t.staff_id=%s AND t.thread=%s FOR UPDATE OF c
+        WHERE t.staff_id=%s AND t.thread=%s FOR UPDATE OF c,t
     """, (*retention_parameters(cfg), chat_id, thread)).fetchone()
+    if accepted_case is not None and (not c or c["id"] != accepted_case):
+        c = None
+    if (show_card or text.partition(" ")[0] == "/note") and (not c or not c["history_available"]):
+        if feedback:
+            feedback.thread = None
+        private_message(db, chat_id, "Откройте нужную тему обращения через служебный список.")
+        return
     if not c:
-        if thread is not None and not callback:
+        if thread is not None and not callback and accepted_case is None:
             # Recovery may resolve the association after a delayed creation receipt.
             raise ValueError('Unmapped staff message thread')
         if feedback and thread is not None:
@@ -781,7 +834,14 @@ def handle_staff(db,chat_id,thread,text,cfg,callback):
         return
     if not c["history_available"]:
         return
-    from .team import command
+    if show_card:
+        queue(db, "staff", chat_id, "sendMessage", card_payload(db, c, chat_id, cfg), c["id"], True)
+        return
+    if callback and text == "/ai":
+        staff_text(db, chat_id, c["id"], "Откройте актуальную карточку обращения.")
+        return
+    if callback and not text.startswith("/"):
+        return
     if command(db,c,chat_id,text,cfg):
         refresh_cards(db,c['id'],[chat_id,c['owner']],cfg)
         return
@@ -805,6 +865,8 @@ def handle_staff(db,chat_id,thread,text,cfg,callback):
         company_facts.show(db, c, chat_id, text.removeprefix("/editor-facts "))
         return
     if not text.startswith('/'):
-        from .team import public_reply
+        from .team import capture_note, public_reply
+        if capture_note(db, c, chat_id, text, cfg):
+            return
         public_reply(db,c,chat_id,text,cfg)
         refresh_cards(db,c['id'],[chat_id],cfg)

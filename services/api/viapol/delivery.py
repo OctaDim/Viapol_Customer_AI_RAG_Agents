@@ -2,14 +2,14 @@
 from . import store
 from .staff_access import administrator_chats
 
-
 CASE_NOT_EXPIRED = """
     c.last_tourist > now() - (CASE WHEN c.admin_delivered_at IS NULL
         THEN %s ELSE %s END) * interval '24 hours'
 """
 
 # Use the original author even for notifications queued before an upgrade.
-SYSTEM_NOTICE = "EXISTS (SELECT FROM messages m WHERE m.id=public_message AND m.author='system')"
+SYSTEM_NOTICE = """(args ? 'forwarded_input' OR args ? 'delivery_feedback' OR
+    EXISTS (SELECT FROM messages m WHERE m.id=public_message AND m.author='system'))"""
 
 
 def retention_parameters(cfg):

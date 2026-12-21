@@ -5,8 +5,21 @@ import httpx
 from aiogram import Bot
 from aiogram.client.session.aiohttp import AiohttpSession
 from aiogram.client.telegram import TelegramAPIServer
-from aiogram.exceptions import ClientDecodeError, TelegramAPIError, TelegramBadRequest, TelegramNetworkError, TelegramServerError
-from aiogram.methods import AnswerCallbackQuery, DeleteMessage, EditMessageText, SendMessage, SendMessageDraft, SendPhoto
+from aiogram.exceptions import (
+    ClientDecodeError,
+    TelegramAPIError,
+    TelegramBadRequest,
+    TelegramNetworkError,
+    TelegramServerError,
+)
+from aiogram.methods import (
+    AnswerCallbackQuery,
+    DeleteMessage,
+    EditMessageText,
+    SendMessage,
+    SendMessageDraft,
+    SendPhoto,
+)
 from aiogram.types import BotCommand, BotCommandScopeAllPrivateChats
 
 from .settings import load
@@ -146,10 +159,12 @@ async def deliver_one(cmd, bot, api, *, retry_seconds, request_timeout):
             result = await bot(method, request_timeout=request_timeout)
         except TelegramBadRequest as error:
             detail = error.message.casefold()
-            if name == "deleteMessage" and "message to delete not found" in detail:
+            if ((name == "deleteMessage" and "message to delete not found" in detail)
+                    or (name == "editMessageText" and "message is not modified" in detail)):
                 result = True
-            elif name == "editMessageText" and "message is not modified" in detail:
-                result = True
+            elif name == "editMessageText" and "message to edit not found" in detail:
+                receipt["outcome"] = "message_gone"
+                result = None
             elif name == "sendPhoto" and cmd.get("card_photo") in ("full", "preview"):
                 if not any(reason in detail for reason in PHOTO_LOAD_ERRORS):
                     raise
