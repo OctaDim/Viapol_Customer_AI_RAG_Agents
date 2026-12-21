@@ -54,7 +54,6 @@ class Budget:
         return self.remaining_seconds(self.write_reserve + reserve)
 
     def data_seconds(self) -> float:
-        # All reads in this stage share one deadline, even across event loops.
         with self.lock:
             if self.data_deadline is None:
                 self.data_deadline = monotonic() + self.data_duration

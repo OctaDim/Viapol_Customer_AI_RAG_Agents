@@ -15,10 +15,14 @@ from .admin_settings import Generation
 TEXT = TypeAdapter(str)
 
 
-def configured(settings, role):
+def connection_for(role):
     connection = "primary" if role == "controller" else role
-    return bool(settings["models"][role]["name"] and settings["models"][connection]["url"]
-                and os.environ.get(f"VIAPOL_LLM_{connection.upper()}_KEY"))
+    return connection, f"VIAPOL_LLM_{connection.upper()}_KEY"
+
+
+def configured(settings, role):
+    connection, key = connection_for(role)
+    return bool(settings["models"][role]["name"] and settings["models"][connection]["url"] and os.environ.get(key))
 
 
 def deadline(settings, role, started):
@@ -45,7 +49,7 @@ def generation_options(settings, task):
 
 
 async def generate(factory, settings, role, task, instruction, content, end, report=None):
-    connection = "primary" if role == "controller" else role
+    connection, key = connection_for(role)
     messages = [("system", TEXT.validate_python(instruction, strict=True)),
                 ("user", TEXT.validate_python(content, strict=True))]
     duration = end - monotonic()
@@ -55,7 +59,7 @@ async def generate(factory, settings, role, task, instruction, content, end, rep
         async with asyncio.timeout(duration), AsyncClient(timeout=duration) as http:
             client = factory(
                 model=settings["models"][role]["name"], base_url=settings["models"][connection]["url"],
-                api_key=os.environ[f"VIAPOL_LLM_{connection.upper()}_KEY"], http_async_client=http,
+                api_key=os.environ[key], http_async_client=http,
                 timeout=duration, max_retries=0, extra_body=generation_options(settings, task),
             )
             if monotonic() >= end:

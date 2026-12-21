@@ -33,7 +33,6 @@ def is_command(command):
 def claim_phase(db, item, attempt):
     if not item["attempts"] or item["phase"] not in SEARCH_PHASES:
         return "working"
-    # Keep the original send and its cleanup tied to the new lease of this same input.
     if item["bot"] == "public":
         rebound = db.execute("""
             UPDATE outbox SET args=jsonb_set(args,'{catalog_progress,attempt}',to_jsonb(%s::text))
