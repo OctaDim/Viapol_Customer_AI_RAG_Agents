@@ -487,6 +487,8 @@ def execute(item):
             complete(db,item)
             return True
         cfg=store.config(db)
+        if source_mcp.enabled():
+            turn_limits.begin_attempt(db, saved, cfg)
         retry = case_context.resume(db, case, saved) if source_mcp.enabled() else None
         if assistant_free_form(case, item) or (item["bot"] == "web" and not item["work_text"].startswith("/")):
             catalog_progress.report(db, case, item, "searching")

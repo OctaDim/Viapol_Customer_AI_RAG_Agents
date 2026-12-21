@@ -64,15 +64,24 @@ class Agenda:
         if self.executor is None:
             self.executor = ThreadPoolExecutor(max_workers=self.workers)
         for task in self.ready()[:self.workers - len(self.pending)]:
-            self.pending[task.id] = self.executor.submit(copy_context().run, execute, task)
+            self.pending[task.id] = self.executor.submit(copy_context().run, self._execute, execute, task)
         if not self.pending and len(self.completed) != len(self.tasks):
             raise turn_limits.Reached()
 
+    def _execute(self, execute, task):
+        result = execute(task)
+        self.budget.data_seconds()
+        return result
+
     def receive(self):
-        ready, _ = wait(self.pending.values(), return_when=FIRST_COMPLETED, timeout=self.budget.data_seconds())
+        # Semantic assessment can outlast a sibling that finished on time.
+        ready = {future for future in self.pending.values() if future.done()}
         if not ready:
+            ready, _ = wait(self.pending.values(), return_when=FIRST_COMPLETED, timeout=self.budget.data_seconds())
+        if not ready or not self.budget.work_seconds():
             raise turn_limits.Reached()
-        key = next(key for key, future in self.pending.items() if future in ready)
+        key = min((key for key, future in self.pending.items() if future in ready),
+                  key=lambda task: self.pending[task].exception() is not None)
         self.completed[key] = self.pending.pop(key).result()
         self.budget.progress(self.completed[key])
         return key

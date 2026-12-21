@@ -282,3 +282,58 @@ def test_selection_exposes_only_visible_telegram_cards(tools):
     snapshot = tools("read_case_context", args)
     assert [card["title"] for card in snapshot.current_selection] == ["Мир"]
     assert snapshot.current_selection[0]["_telegram_version"] == receipt.selection_version
+
+
+@pytest.mark.parametrize("name", ["update_case_context", "handoff_case"])
+def test_server_discards_a_write_finishing_after_the_turn_deadline(tools, monkeypatch, name):
+    from services.api.viapol import handoff_mcp
+
+    item = incoming()
+    if name == "update_case_context":
+        args = prepare(item)
+    else:
+        with store.connect() as db:
+            case = db.execute("SELECT * FROM cases WHERE id=%s", (item["case_id"],)).fetchone()
+            turn = {"profile": {}, "handoff": True, "intent": "staff", "reply": "Передаю"}
+            args = handoff_mcp.stage(db, case, item, turn, False, None, None, False).model_dump()
+    publish = handoff_mcp.publish
+    finished = []
+
+    def expire(db, *rest):
+        result = publish(db, *rest)
+        db.execute("""UPDATE inbox SET event=event || '{"dialogue_deadline":1}'::jsonb""")
+        finished.append(True)
+        return result
+
+    monkeypatch.setattr(handoff_mcp, "publish", expire)
+    with pytest.raises(domain_mcp.ToolResultUnavailable):
+        tools(name, args)
+    assert finished
+    with store.connect() as db:
+        assert not db.execute("SELECT 1 FROM messages WHERE author='ai'").fetchone()
+        assert not db.execute("SELECT 1 FROM transfers").fetchone()
+        assert not db.execute("SELECT 1 FROM outbox WHERE public_message IS NOT NULL").fetchone()
+        assert not db.execute("SELECT done FROM inbox").fetchone()["done"]
+
+
+def test_retry_shares_the_deadline_and_never_resumes_an_expired_result(tools):
+    from services.api.viapol import case_context, turn_limits
+
+    original = incoming()
+    prepare(original)
+    with store.connect() as db:
+        cfg = store.config(db)
+        saved = ingress.held(db, original)
+        turn_limits.begin_attempt(db, saved, cfg)
+        db.execute("""UPDATE inbox SET event=event || jsonb_build_object(
+                   'dialogue_deadline',extract(epoch FROM clock_timestamp()) + 12)""")
+        held = ingress.held(db, original)
+        turn_limits.begin_attempt(db, held, cfg)
+        assert 0 < turn_limits.Budget(cfg, held).remaining_seconds() <= 12
+        assert "context_stage" in held["event"]
+        db.execute("""UPDATE inbox SET event=event || '{"dialogue_deadline":1}'::jsonb""")
+        expired = ingress.held(db, original)
+        turn_limits.begin_attempt(db, expired, cfg)
+        case = db.execute("SELECT * FROM cases WHERE id=%s", (original["case_id"],)).fetchone()
+        assert case_context.resume(db, case, expired) is None
+        assert "context_stage" not in ingress.held(db, original)["event"]

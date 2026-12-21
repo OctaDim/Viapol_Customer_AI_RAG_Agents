@@ -29,6 +29,8 @@ class Budget:
         timeouts = cfg.get("timeouts", {})
         duration = timeouts.get("dialogue_turn_seconds", 90)
         self.deadline = self.started + duration
+        if item and "turn_remaining" in item:
+            self.deadline = min(self.deadline, item["turn_remaining"] + item["started_at"])
         self.write_reserve = min(5.0, duration / 10)
         self.data_duration = timeouts.get("dialogue_data_seconds", 40)
         self.data_deadline: float | None = None
@@ -74,7 +76,7 @@ class Budget:
         self.used[field] += 1
         if self.item is None:
             return
-        # Only counters survive a retry. A renewed lease must still authorize
+        # A renewed lease must still authorize
         # its own context read, departure verification and idempotent write.
         with store.connect() as db:
             updated = db.execute("""
@@ -124,6 +126,41 @@ class Budget:
         if fingerprint not in self.observed:
             self.observed.add(fingerprint)
             self.proposed.clear()
+
+
+def begin_attempt(db, saved, cfg):
+    # Use database time across services. The monotonic clock remains local.
+    saved["started_at"] = monotonic()
+    seconds = cfg["timeouts"]["dialogue_turn_seconds"]
+    current = db.execute("""
+        SELECT (event->>'dialogue_deadline')::double precision - extract(epoch FROM clock_timestamp()) AS left
+        FROM inbox WHERE bot=%s AND seq=%s
+    """, (saved["bot"], saved["seq"])).fetchone()["left"]
+    if current is not None and current > 0:
+        saved["turn_remaining"] = current
+        return
+    # Recovery after an outage must repeat the read and recheck, never
+    # resurrect a staged answer with a fresh deadline.
+    if current is not None:
+        for name in ("context_stage", "context_command", "staff_handoff", "departure_proof"):
+            saved["event"].pop(name, None)
+    db.execute("""
+        UPDATE inbox SET event=(event - CASE WHEN %s THEN
+            ARRAY['context_stage','context_command','staff_handoff','departure_proof']
+            ELSE ARRAY[]::text[] END)
+            || jsonb_build_object('dialogue_deadline',extract(epoch FROM clock_timestamp()) + %s)
+        WHERE bot=%s AND seq=%s AND attempt_id=%s
+    """, (current is not None, seconds, saved["bot"], saved["seq"], saved["attempt_id"]))
+    saved["turn_remaining"] = seconds
+
+
+def require_current_write(db, item):
+    if db.execute("""
+        SELECT FROM inbox WHERE bot=%s AND seq=%s AND (
+            NOT event ? 'dialogue_deadline'
+            OR (event->>'dialogue_deadline')::double precision > extract(epoch FROM clock_timestamp()))
+    """, (item["bot"], item["seq"])).fetchone() is None:
+        raise Reached()
 
 
 active: ContextVar[Budget | None] = ContextVar("dialogue_budget", default=None)

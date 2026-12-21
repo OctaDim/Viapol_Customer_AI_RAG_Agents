@@ -107,7 +107,7 @@ def publish(db, cfg, case, item, prepared):
 
 
 def execute(key):
-    from . import ingress, verification
+    from . import ingress, turn_limits, verification
 
     with store.connect() as db:
         store.require_operational(db)
@@ -143,6 +143,7 @@ def execute(key):
         db.execute("UPDATE inbox SET event=(event-'staff_handoff'-'departure_proof') || %s WHERE bot=%s AND seq=%s",
                    (Jsonb({"staff_handoff_receipt": receipt}), key.bot, key.sequence))
         ingress.complete(db, item)
+        turn_limits.require_current_write(db, item)
         return handoff_receipt(db, receipt)
 
 

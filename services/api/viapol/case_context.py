@@ -322,7 +322,7 @@ def stage(db, case, item, turn, bump, pending, fragment, delayed):
 
 
 def update(command):
-    from . import ingress
+    from . import ingress, turn_limits
 
     with store.connect() as db:
         store.require_operational(db)
@@ -388,6 +388,7 @@ def update(command):
             (Jsonb({"context_receipt": receipt.model_dump()}), command.bot, command.sequence),
         )
         ingress.complete(db, item)
+        turn_limits.require_current_write(db, item)
         return receipt
 
 
