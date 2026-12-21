@@ -624,6 +624,15 @@ def test_admin_import_browser_round_trip(panel, width):
             control = page.get_by_role("spinbutton", name=label)
             expect(control).to_be_visible()
             expect(control).to_have_value(str(current["timeouts"][key]))
+        page.get_by_text("Модели", exact=True).click()
+        for role, key, label in (
+            ("primary", "name", "Имя основной модели"),
+            ("primary", "url", "URL основного провайдера"),
+            ("fallback", "name", "Имя резервной модели"),
+            ("fallback", "url", "URL резервного провайдера"),
+            ("controller", "name", "Имя контроллера приватности"),
+        ):
+            expect(page.get_by_role("textbox", name=label)).to_have_value(current["models"][role][key])
         page.get_by_text("Генерация ответов моделей", exact=True).click()
         for label, key in (
             ("Лимит токенов контроллера", "controller_max_tokens"),
@@ -634,6 +643,10 @@ def test_admin_import_browser_round_trip(panel, width):
             expect(page.get_by_role("spinbutton", name=label)).to_have_value(str(current["generation"][key]))
         effort = page.get_by_role("textbox", name="Уровень рассуждений при смысловой проверке")
         expect(effort).to_have_value(current["generation"]["semantic_effort"])
+        for role, label in (("primary", "основная модель"), ("fallback", "резервная модель"),
+                            ("controller", "контроллер приватности")):
+            setting = page.get_by_role("textbox", name=f"OpenAI · {label}")
+            expect(setting).to_have_value(current["generation"][f"openai_{role}_effort"])
         page.get_by_text("Доставка и соединения", exact=True).click()
         caption = page.get_by_role("spinbutton", name="Максимальная длина подписи к фото в Telegram")
         expect(caption).to_be_visible()

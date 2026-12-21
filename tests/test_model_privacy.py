@@ -50,7 +50,7 @@ def provider(monkeypatch, verdict="SAFE", primary_ok=True, fallback_ok=True,
         body = json.loads(request.content)
         model = body["model"]
         calls.append((str(request.url), request.headers["Authorization"], body))
-        if model == "dialogue" and primary_timeout:
+        if model in {"dialogue", "gpt-6.3-astra"} and primary_timeout:
             raise httpx.ReadTimeout("Synthetic timeout", request=request)
         if model == "dialogue" and not primary_ok or model == "reserve" and not fallback_ok:
             return httpx.Response(primary_status, json={"error": {"message": "SYNTHETIC_SECRET_IN_ERROR"}})
@@ -60,7 +60,7 @@ def provider(monkeypatch, verdict="SAFE", primary_ok=True, fallback_ok=True,
                      "choices": [{"index": 0, "delta": {"role": "assistant", "content": approved}}]}
             return httpx.Response(200, headers={"Content-Type": "text/event-stream"},
                                   content=f"data: {json.dumps(chunk)}\n\ndata: [DONE]\n\n".encode())
-        selected = verdict if model == "privacy" else answer
+        selected = verdict if model in {"privacy", "gpt-6-luna"} else answer
         response = selected(body) if callable(selected) else selected
         return httpx.Response(200, json={"id":"chatcmpl-0", "object":"chat.completion", "created":0,
             "model":model,"choices":[{"index":0,"finish_reason":"stop","message":{"role":"assistant","content":response}}]})
@@ -70,6 +70,70 @@ def provider(monkeypatch, verdict="SAFE", primary_ok=True, fallback_ok=True,
     with monkeypatch.context() as local:
         local.setattr(model_transport, "AsyncClient", partial(httpx.AsyncClient, transport=httpx.MockTransport(receive)))
         yield calls
+
+
+def openai_turn():
+    t = turn()
+    t["cfg"]["models"] = {
+        "primary": {"url": "https://api.openai.com/v1", "name": "gpt-6.3-astra"},
+        "fallback": {"url": "https://api.openai.com/v1/", "name": "gpt-6.2-sol"},
+        "controller": {"name": "gpt-6-luna"},
+    }
+    t["cfg"]["generation"].update(semantic_effort="model", openai_primary_effort="medium",
+                                   openai_fallback_effort="medium", openai_controller_effort="high")
+    t.update(profile={}, model_messages=[(t["text"], datetime.now(UTC))])
+    return t
+
+
+@pytest.mark.parametrize("fail_primary", [False, True])
+def test_openai_intent_and_failover_use_chat_completion_parameters(monkeypatch, caplog, fail_primary):
+    t = openai_turn()
+    monkeypatch.setattr(privacy, "entity_spans", lambda *args: [])
+    with provider(monkeypatch, primary_timeout=fail_primary, answer='{"intent":"plan","people":4}') as calls:
+        result = dialogue.interpret_telegram(t)
+    assert result["intent"] == "plan" and result["profile"]["people"] == 4
+    expected = [("gpt-6-luna", "high", 16), ("gpt-6.3-astra", "medium", 720)]
+    if fail_primary:
+        expected.append(("gpt-6.2-sol", "medium", 720))
+    assert len(calls) == len(expected)
+    for (url, auth, body), (model, effort, limit) in zip(calls, expected, strict=True):
+        assert url == "https://api.openai.com/v1/chat/completions"
+        assert auth == ("Bearer synthetic-fallback" if model == "gpt-6.2-sol" else "Bearer synthetic-primary")
+        assert body["model"] == model and body["reasoning_effort"] == effort
+        assert body["max_completion_tokens"] == limit
+        assert not {"reasoning", "max_tokens"} & body.keys()
+        assert model in caplog.text
+    assert "synthetic-" not in caplog.text and t["text"] not in caplog.text
+    assert audit_results(caplog) == (["approved", "timeout", "fallback", "success"]
+                                     if fail_primary else ["approved", "success"])
+
+
+def test_openai_effort_can_be_changed_per_role(monkeypatch):
+    t = openai_turn()
+    t["cfg"]["generation"].update(openai_controller_effort="xhigh", openai_fallback_effort="high")
+    monkeypatch.setattr(privacy, "entity_spans", lambda *args: [])
+    with provider(monkeypatch, primary_timeout=True) as calls:
+        assert dialogue.consult_model(t, ["group size"])
+    assert [request["reasoning_effort"] for _, _, request in calls] == ["xhigh", "medium", "high"]
+
+
+def test_openai_controller_denial_stops_both_models(monkeypatch):
+    monkeypatch.setattr(privacy, "entity_spans", lambda *args: [])
+    with provider(monkeypatch, verdict="BLOCK") as calls:
+        assert dialogue.interpret_telegram(openai_turn())["intent"] == "model_unavailable"
+    assert [body["model"] for _, _, body in calls] == ["gpt-6-luna"]
+
+
+@pytest.mark.parametrize(("role", "setting", "expected"), [
+    ("primary", "model", "medium"), ("fallback", "model", "medium"), ("primary", "low", "low"),
+])
+def test_openai_semantic_profile_and_override(monkeypatch, role, setting, expected):
+    cfg = openai_turn()["cfg"]
+    cfg["generation"]["semantic_effort"] = setting
+    with provider(monkeypatch, answer='{"missing":null}') as calls:
+        assert dialogue._call_model(cfg, role, catalog_workflow.TICKET_INSTRUCTION, "Published visit")
+    assert calls[0][2]["reasoning_effort"] == expected
+    assert calls[0][2]["max_completion_tokens"] == 230
 
 
 def test_controller_uses_primary_connection_and_approved_text(monkeypatch):

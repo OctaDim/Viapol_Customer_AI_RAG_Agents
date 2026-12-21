@@ -11,6 +11,29 @@ from tests.test_admin_lifecycle import CHIEF
 from tests.test_admin_lifecycle import panel as panel  # noqa: PLC0414 - pytest fixture
 
 
+def test_openai_profile_is_importable_without_credentials(panel):
+    cfg = panel.get("/admin/config", auth=CHIEF).raise_for_status().json()
+    path = store.ROOT / "config/examples/openai.toml"
+    assert path.is_file()
+    profile = tomllib.loads(path.read_text())
+    assert set(profile) == {"models", "generation"}
+    assert profile["models"] == {
+        "primary": {"name": "gpt-6.3-astra", "url": "https://api.openai.com/v1"},
+        "fallback": {"name": "gpt-6.2-sol", "url": "https://api.openai.com/v1"},
+        "controller": {"name": "gpt-6-luna"},
+    }
+    assert set(profile["generation"]) == set(cfg["values"]["generation"])
+    body = {"revision": cfg["revision"], "text": path.read_text(), "replace": False}
+    preview = panel.post("/admin/preview", auth=CHIEF, json=body).raise_for_status().json()
+    assert preview["can_apply"]
+    panel.post("/admin/apply", auth=CHIEF, json=body | {
+        "password": CHIEF[1], "preview": preview["preview"],
+    }).raise_for_status()
+    with TestClient(app) as restarted:
+        saved = tomllib.loads(restarted.get("/admin/export", auth=CHIEF).raise_for_status().text)
+    assert saved == cfg["values"] | profile
+
+
 def test_deadline_defaults_and_upgrade_preserve_existing_limits(panel):
     defaults = store.local_defaults(include_local=False)
     assert defaults["timeouts"].items() >= {
@@ -40,6 +63,8 @@ def test_model_limits_reject_bad_values_and_round_trip(panel):
         ("timeouts", "dialogue_turn_seconds", 0), ("generation", "intent_max_tokens", "1"),
         ("generation", "controller_max_tokens", 0), ("generation", "semantic_max_tokens", 0),
         ("generation", "semantic_effort", "unknown"), ("generation", "reply_max_tokens", False),
+        ("generation", "openai_primary_effort", "none"), ("generation", "openai_fallback_effort", "wrong"),
+        ("generation", "openai_controller_effort", 1),
     ):
         request = {"revision": config["revision"], "patch": {section: {key: value}}}
         preview = panel.post("/admin/preview", auth=CHIEF, json=request).raise_for_status().json()
@@ -48,8 +73,10 @@ def test_model_limits_reject_bad_values_and_round_trip(panel):
     patch = {
         "timeouts": {"llm_primary_seconds": 11, "llm_fallback_seconds": 13, "llm_privacy_controller_seconds": 8,
                      "dialogue_turn_seconds": 70, "dialogue_data_seconds": 35},
-        "generation": {"semantic_effort": "medium", "intent_max_tokens": 902, "semantic_max_tokens": 315,
-                       "controller_max_tokens": 20, "reply_max_tokens": 1024},
+        "generation": {"semantic_effort": "model", "intent_max_tokens": 902, "semantic_max_tokens": 315,
+                       "controller_max_tokens": 20, "reply_max_tokens": 1024,
+                       "openai_primary_effort": "low", "openai_fallback_effort": "high",
+                       "openai_controller_effort": "xhigh"},
     }
     change = {"revision": config["revision"], "text": tomli_w.dumps(patch), "replace": False}
     preview = panel.post("/admin/preview", auth=CHIEF, json=change).raise_for_status().json()

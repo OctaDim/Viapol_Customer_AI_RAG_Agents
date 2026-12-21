@@ -170,7 +170,8 @@ def limited_answer(state, flow):
 
 
 # Administrative input is not safe to log, even when it looks like a model identifier.
-PUBLIC_MODEL_IDS = {"nvidia/nemotron-3.5-super-vl:free", "nvidia/nemotron-3.5-lightning:free"}
+PUBLIC_MODEL_IDS = {"nvidia/nemotron-3.5-super-vl:free", "nvidia/nemotron-3.5-lightning:free",
+                    "gpt-6.3-astra", "gpt-6.2-sol", "gpt-6-luna"}
 
 
 def _record(stage, model, started, result):

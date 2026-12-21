@@ -38,12 +38,18 @@ def deadline(settings, role, started):
     return end
 
 
-def generation_options(settings, task):
+def generation_options(settings, task, role):
     options = Generation.model_validate(settings["generation"])
-    body = {"max_tokens": getattr(options, f"{task}_max_tokens")}
+    limit = getattr(options, f"{task}_max_tokens")
+    connection, _ = connection_for(role)
+    override = task == "semantic" and options.semantic_effort != "model"
+    if settings["models"][connection]["url"].rstrip("/") == "https://api.openai.com/v1":
+        effort = options.semantic_effort if override else getattr(options, f"openai_{role}_effort")
+        return {"max_completion_tokens": limit, "reasoning_effort": effort}
+    body = {"max_tokens": limit}
     if task in {"intent", "controller"}:
         body["reasoning"] = {"effort": "none"}
-    elif task == "semantic":
+    elif override:
         body["reasoning"] = {"effort": options.semantic_effort}
     return body
 
@@ -60,7 +66,7 @@ async def generate(factory, settings, role, task, instruction, content, end, rep
             client = factory(
                 model=settings["models"][role]["name"], base_url=settings["models"][connection]["url"],
                 api_key=os.environ[key], http_async_client=http,
-                timeout=duration, max_retries=0, extra_body=generation_options(settings, task),
+                timeout=duration, max_retries=0, extra_body=generation_options(settings, task, role),
             )
             if monotonic() >= end:
                 raise TimeoutError

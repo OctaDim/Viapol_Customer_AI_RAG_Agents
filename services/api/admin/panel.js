@@ -130,6 +130,11 @@ const sectionNames = {
   generation: 'Генерация ответов моделей',
 };
 const fieldNames = {
+  'models.primary.name': 'Имя основной модели',
+  'models.primary.url': 'URL основного провайдера',
+  'models.fallback.name': 'Имя резервной модели',
+  'models.fallback.url': 'URL резервного провайдера',
+  'models.controller.name': 'Имя контроллера приватности',
   after_hours_extra_wait_minutes: 'Прибавка к сроку после открытия',
   quoted_wait_minutes: 'Срок ответа туристу',
   telegram_ids: 'Telegram ID сотрудников',
@@ -154,10 +159,17 @@ const fieldNames = {
   semantic_max_tokens: 'Лимит токенов смысловой проверки',
   reply_max_tokens: 'Лимит токенов ответа или перевода',
   semantic_effort: 'Уровень рассуждений при смысловой проверке',
+  openai_primary_effort: 'OpenAI · основная модель',
+  openai_fallback_effort: 'OpenAI · резервная модель',
+  openai_controller_effort: 'OpenAI · контроллер приватности',
   photo_caption_characters: 'Максимальная длина подписи к фото в Telegram',
 };
 const fieldHelp = {
-  semantic_effort: 'Допустимы none, low, medium и high. Для контроллера и разбора намерений рассуждения отключены.',
+  'models.controller.name': 'Использует URL и ключ основного провайдера.',
+  semantic_effort: 'Укажите model для уровня выбранной модели или задайте поддерживаемый уровень отдельно (none, low, medium, high).',
+  openai_primary_effort: 'Уровень рассуждений (low, medium, high, xhigh).',
+  openai_fallback_effort: 'Уровень рассуждений (low, medium, high, xhigh).',
+  openai_controller_effort: 'Уровень рассуждений (none, low, medium, high, xhigh).',
   llm_fallback_seconds: 'Этот интервал резервируется до вызова основной модели.',
   photo_caption_characters: 'При превышении лимита бот отправляет фото с краткой подписью, затем полный текст. · символы',
 };
@@ -182,9 +194,10 @@ function settingInput(path, value) {
   if (numeric) field.step = 'any';
   const unit = key.endsWith('_seconds') ? 'секунды' : key.endsWith('_minutes') ? 'минуты' :
     key.endsWith('_hours') ? 'часы' : key.endsWith('_days') ? 'дни' : '';
-  const name = path.length === 2 ? (fieldNames[key] || key) :
-    path.slice(1, -1).join(' · ') + ' · ' + (fieldNames[key] || key);
-  const info = [fieldHelp[key], unit, Array.isArray(value) ? 'список JSON' : '', path.join('.')].filter(Boolean).join(' · ');
+  const fullKey = path.join('.');
+  const name = fieldNames[fullKey] || [...path.slice(1, -1), fieldNames[key] || key].join(' · ');
+  const info = [fieldHelp[fullKey] || fieldHelp[key], unit, Array.isArray(value) ? 'список JSON' : '', fullKey]
+    .filter(Boolean).join(' · ');
   const read = () => {
     if (boolean) return field.checked;
     if (Array.isArray(value)) {

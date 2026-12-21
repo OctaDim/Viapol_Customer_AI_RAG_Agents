@@ -26,13 +26,19 @@ SECRET_TERMS = {"password", "secret", "token", "api_key", "access_key", "encrypt
 MASK = "••••••"
 
 
+OpenAIEffort = Literal["low", "medium", "high", "xhigh"]
+
+
 class Generation(BaseModel):
     model_config = ConfigDict(strict=True, extra="forbid")
     controller_max_tokens: PositiveInt
     intent_max_tokens: PositiveInt
     semantic_max_tokens: PositiveInt
     reply_max_tokens: PositiveInt
-    semantic_effort: Literal["none", "low", "medium", "high"]
+    semantic_effort: Literal["model", "none", "low", "medium", "high"]
+    openai_primary_effort: OpenAIEffort = "medium"
+    openai_fallback_effort: OpenAIEffort = "medium"
+    openai_controller_effort: Literal["none", "low", "medium", "high", "xhigh"] = "high"
 
 
 class DialogueTimeouts(BaseModel):
@@ -52,8 +58,14 @@ def model_conflicts(cfg):
         except ValidationError as error:
             for item in error.errors(include_input=False):
                 path = (section, *item["loc"])
-                yield path, ("Выберите none, low, medium или high" if path[-1] == "semantic_effort"
-                             else "Нужно положительное целое число")
+                if path[-1] == "semantic_effort":
+                    yield path, "Выберите model, none, low, medium или high"
+                elif path[-1] == "openai_controller_effort":
+                    yield path, "Выберите none, low, medium, high или xhigh"
+                elif path[-1] in {"openai_primary_effort", "openai_fallback_effort"}:
+                    yield path, "Выберите low, medium, high или xhigh"
+                else:
+                    yield path, "Нужно положительное целое число"
             continue
         if isinstance(values, DialogueTimeouts) and values.dialogue_data_seconds > values.dialogue_turn_seconds:
             yield ("timeouts", "dialogue_data_seconds"), "Время на данные превышает общий срок обработки реплики"
