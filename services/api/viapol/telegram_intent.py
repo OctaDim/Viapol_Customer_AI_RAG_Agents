@@ -2,13 +2,22 @@
 from datetime import date, timedelta
 from typing import Annotated, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, PositiveInt, StringConstraints
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    PositiveInt,
+    StringConstraints,
+    TypeAdapter,
+    field_validator,
+)
 
 from . import clarifications, tool_plan
 from .pricing import CURRENCY, Budget
 
 TravelPreference = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=180,
                                                     pattern=r"^[^<>]+$")]
+Conditions = TypeAdapter(Annotated[list[TravelPreference], Field(min_length=1, max_length=5)])
 
 
 class DateOption(BaseModel):
@@ -49,6 +58,13 @@ class Interpretation(BaseModel):
     callback_contact: bool = False
     clarification: clarifications.Proposal | None = None
     earliest_departure: Annotated[str, Field(pattern=r"^(?:[01]\d|2[0-3]):[0-5]\d$")] | None = None
+
+    @field_validator("special_conditions", mode="before")
+    @classmethod
+    def normalize_conditions(cls, value):
+        if isinstance(value, list):
+            return ", ".join(Conditions.validate_python(value, strict=True))
+        return value
 
 
 INSTRUCTION = """
@@ -101,8 +117,10 @@ Include only supported information explicitly supplied by the tourist in these m
 route (the place or program name, or an empty string for any route), people (total),
 adults, children, party_sizes (alternative headcounts), party_decision_date, date_options,
 budget, budget_basis, duration_days (when it is the required tour duration, not the traveller's
-stay), interests (places or activities), accommodation, departure_city, and special_conditions
-(for example, private transport or a slower pace). Set priority to budget or program only when
+stay), interests (an array of places or activities), accommodation, departure_city, and
+special_conditions (one concise string describing all constraints such as a slower pace
+or step-free access). Do not promise that these conditions are met.
+Set priority to budget or program only when
 the tourist explicitly names it as more important. For a private tour, collect the relevant
 preferences in the same conversation. Use staff when the tourist explicitly requests contact.
 Each date option is { "start": "YYYY-MM-DD", "end": "YYYY-MM-DD" } inclusive.

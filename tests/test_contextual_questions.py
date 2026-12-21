@@ -230,6 +230,7 @@ def test_greeting_then_undecided_traveller_gets_contextual_choices(client, tools
     _, replies = state(ident)
     assert all(proposal[1] in reply for proposal, reply in zip(proposals, replies, strict=True))
     assert "интерес к поездке" in str(seen[-1])
+    assert all("номер для звонка" not in reply for reply in replies)
 
 
 @pytest.mark.parametrize("question", [
@@ -241,3 +242,36 @@ def test_greeting_does_not_allow_claims_or_private_fields(question):
 
     assert not clarifications.acceptable({"lang": "ru", "profile": {}},
                                          clarifications.Proposal(missing=["интерес"], question=question))
+
+
+@pytest.mark.parametrize("channel", ["telegram", "pwa", "widget"])
+@pytest.mark.parametrize("lang", ["ru", "en"])
+def test_multiple_needs_and_contact_only_after_a_substantive_reply(client, tools, monkeypatch, channel, lang):
+    ident, send = channel_session(client, channel, lang)
+    needs = ["без ступенек", "с перерывами"] if lang == "ru" else ["step-free", "rest breaks"]
+    question = "Какой день удобен?" if lang == "ru" else "What day works for you?"
+    contact = "номер для звонка" if lang == "ru" else "phone number"
+    responses = iter([
+        {"intent": "clarify", "special_conditions": needs, "people": 2,
+         "clarification": {"missing": ["dates"], "question": question}},
+        {"intent": "plan", "date_options": [{"start": DAY, "end": DAY}]},
+    ])
+    install(monkeypatch, lambda *_: next(responses, None))
+    monkeypatch.setattr(domain_mcp, "catalog_for_period", lambda query: observation())
+    send(1, ", ".join(needs))
+    profile, answers = state(ident)
+    assert all(item in profile["special_conditions"] for item in needs)
+    assert question in answers[-1] and contact not in answers[-1] and not profile.get("contact_offered")
+    send(2, DAY)
+    profile, answers = state(ident)
+    assert profile["options"] and profile["contact_offered"]
+    assert sum(contact in answer for answer in answers) == 1
+    assert contact in answers[1] and ("уточнить" if lang == "ru" else "check") in answers[1].lower()
+
+
+@pytest.mark.parametrize("bad", [[], [42], ["<паспорт>"], ["a" * 120, "b" * 120], [" "], ["a"] * 6])
+def test_reject_invalid_lists_of_special_conditions(bad):
+    from services.api.viapol import telegram_intent
+
+    with pytest.raises(ValueError):
+        telegram_intent.Interpretation.model_validate({"intent": "plan", "special_conditions": bad}, strict=True)

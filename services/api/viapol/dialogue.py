@@ -811,6 +811,9 @@ def build_graph(db, *, on_interpretation=None, on_reply=None):
         if cards:
             reply = tr(t, "Вот подходящие выезды. Какой хотите обсудить?",
                        "Here are matching departures. Which one would you like to discuss?")
+            if p.get("special_conditions") or interests:
+                reply = tr(t, "Вот выезды на ваши даты. Детали программы по вашим пожеланиям ещё нужно уточнить. Какой выезд обсудим?",
+                           "Here are departures for your dates. We still need to check your preferences against the program. Which departure shall we discuss?")
             if p.get("accommodation"):
                 label = p["accommodation"]
                 reply += tr(t, f" Размещение «{label}» нужно уточнить по выбранной программе.",
