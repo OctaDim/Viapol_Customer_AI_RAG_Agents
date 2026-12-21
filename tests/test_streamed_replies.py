@@ -31,7 +31,7 @@ def model(client, monkeypatch):
         def __init__(self, model, **_):
             self.model = model
 
-        def invoke(self, messages):
+        async def ainvoke(self, messages):
             state["calls"].append(self.model)
             if self.model == "controller":
                 return SimpleNamespace(content="SAFE")
@@ -40,7 +40,7 @@ def model(client, monkeypatch):
             return SimpleNamespace(content=json.dumps({"intent": "clarify", "clarification": {
                 "missing": ["group size"], "question": wording}}))
 
-        def stream(self, messages):
+        async def astream(self, messages):
             state["calls"].append("public_stream")
             text = messages[-1][1]
             yield SimpleNamespace(content=text[:8])

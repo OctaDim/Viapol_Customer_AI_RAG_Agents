@@ -1,8 +1,11 @@
 # Предлагаемые значения для испытаний MVP. Уточнить по результатам замеров.
 # Значения в секундах.
 [timeouts]
-llm_primary_seconds = 30
-llm_fallback_seconds = 30
+# Абсолютные сроки с учётом получения последнего фрагмента.
+dialogue_turn_seconds = 90
+dialogue_data_seconds = 40
+llm_primary_seconds = 15
+llm_fallback_seconds = 15
 llm_privacy_controller_seconds = 10
 viapol_website_seconds = 10
 telegram_api_seconds = 10

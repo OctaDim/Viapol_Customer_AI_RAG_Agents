@@ -126,7 +126,8 @@ const sectionNames = {
   backup: 'Резервные копии', knowledge_base: 'База знаний', itinerary: 'Подбор поездок',
   telegram_delivery: 'Повторы доставки Telegram', telegram_ingress: 'Обработка Telegram',
   conversation: 'Переписка', catalog: 'Обновление каталога', handoff: 'Передача сотруднику',
-  timeouts: 'Время ожидания внешних сервисов',
+  timeouts: 'Время обработки реплики и ожидания внешних сервисов',
+  generation: 'Генерация ответов моделей',
 };
 const fieldNames = {
   after_hours_extra_wait_minutes: 'Прибавка к сроку после открытия',
@@ -142,9 +143,21 @@ const fieldNames = {
   dialogue_model_calls: 'Лимит обращений к диалоговой модели',
   dialogue_parallel_reads: 'Одновременные чтения для одной реплики',
   dialogue_repeats: 'Повторы предложения без новых данных',
+  dialogue_turn_seconds: 'Общий срок обработки реплики',
+  dialogue_data_seconds: 'Срок получения данных в пределах реплики',
+  llm_primary_seconds: 'Основная модель',
+  llm_fallback_seconds: 'Резервная модель',
+  llm_privacy_controller_seconds: 'Проверка одного фрагмента контроллером',
+  controller_max_tokens: 'Лимит токенов контроллера',
+  intent_max_tokens: 'Лимит токенов разбора намерений',
+  semantic_max_tokens: 'Лимит токенов смысловой проверки',
+  reply_max_tokens: 'Лимит токенов ответа или перевода',
+  semantic_effort: 'Уровень рассуждений при смысловой проверке',
   photo_caption_characters: 'Максимальная длина подписи к фото в Telegram',
 };
 const fieldHelp = {
+  semantic_effort: 'Допустимы none, low, medium и high. Для контроллера и разбора намерений рассуждения отключены.',
+  llm_fallback_seconds: 'Этот интервал резервируется до вызова основной модели.',
   photo_caption_characters: 'При превышении лимита бот отправляет фото с краткой подписью, затем полный текст. · символы',
 };
 

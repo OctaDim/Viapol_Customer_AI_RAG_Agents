@@ -1,0 +1,8 @@
+# Начальные значения API. Последующие изменения сохраняются в БД через панель.
+[generation]
+controller_max_tokens = 32
+intent_max_tokens = 1536
+semantic_max_tokens = 512
+reply_max_tokens = 4096
+# Для контроллера и разбора намерений рассуждения отключены.
+semantic_effort = "low"

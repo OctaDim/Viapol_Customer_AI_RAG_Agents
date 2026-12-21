@@ -3,12 +3,14 @@ import math
 import re
 import tomllib
 from datetime import date, time
+from typing import Literal
 from urllib.parse import parse_qsl, urlsplit
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
+from pydantic import BaseModel, ConfigDict, PositiveInt, ValidationError
+
 from . import store, telegram_receivers
 from .calendar import DAYS
-
 
 DYNAMIC = {
     ("company_facts",): {
@@ -17,11 +19,44 @@ DYNAMIC = {
     ("work_calendar", "exceptions"): {"kind": "", "label": "", "hours": []},
 }
 REVISABLE = {"work_calendar", "handoff", "conversation", "telegram_delivery", "telegram_ingress",
-             "timeouts", "catalog", "scheduler", "backup"}
+             "timeouts", "generation", "catalog", "scheduler", "backup"}
 URL_LEAVES = {"url", "api_url", "webhook_url", "telegram_url", "endpoint", "widget_url", "pwa_url",
               "excursions", "tours", "seasonal", "source"}
 SECRET_TERMS = {"password", "secret", "token", "api_key", "access_key", "encryption_key", "authorization"}
 MASK = "••••••"
+
+
+class Generation(BaseModel):
+    model_config = ConfigDict(strict=True, extra="forbid")
+    controller_max_tokens: PositiveInt
+    intent_max_tokens: PositiveInt
+    semantic_max_tokens: PositiveInt
+    reply_max_tokens: PositiveInt
+    semantic_effort: Literal["none", "low", "medium", "high"]
+
+
+class DialogueTimeouts(BaseModel):
+    model_config = ConfigDict(strict=True)
+    viapol_website_seconds: PositiveInt
+    llm_primary_seconds: PositiveInt
+    llm_fallback_seconds: PositiveInt
+    llm_privacy_controller_seconds: PositiveInt
+    dialogue_turn_seconds: PositiveInt
+    dialogue_data_seconds: PositiveInt
+
+
+def model_conflicts(cfg):
+    for section, schema in (("generation", Generation), ("timeouts", DialogueTimeouts)):
+        try:
+            values = schema.model_validate(cfg.get(section))
+        except ValidationError as error:
+            for item in error.errors(include_input=False):
+                path = (section, *item["loc"])
+                yield path, ("Выберите none, low, medium или high" if path[-1] == "semantic_effort"
+                             else "Нужно положительное целое число")
+            continue
+        if isinstance(values, DialogueTimeouts) and values.dialogue_data_seconds > values.dialogue_turn_seconds:
+            yield ("timeouts", "dialogue_data_seconds"), "Время на данные превышает общий срок обработки реплики"
 
 
 def secret_key(name):
@@ -207,6 +242,8 @@ def validate(incoming, old, *, replace):
                 for k in ("text_ru", "text_en", "source", "scope")):
             conflict(("company_facts", fact_id), "Нужны формулировки RU и EN, источник и область применения")
     limits = full["timeouts"]
+    for path, reason in model_conflicts(full):
+        conflict(path, reason)
     if limits["knowledge_base_deadline_seconds"] <= limits["knowledge_base_initial_seconds"]:
         conflict(("timeouts", "knowledge_base_deadline_seconds"), "Дедлайн должен быть больше времени быстрого ответа")
     if limits["knowledge_base_request_timeout_seconds"] < limits["knowledge_base_deadline_seconds"]:

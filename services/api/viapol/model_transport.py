@@ -1,0 +1,93 @@
+"""OpenAI-compatible calls with a single deadline across the whole response."""
+import asyncio
+import json
+import os
+from contextlib import aclosing
+from time import monotonic
+
+from httpx import AsyncClient, TimeoutException
+from langsmith import tracing_context
+from pydantic import TypeAdapter, ValidationError
+
+from . import turn_limits
+from .admin_settings import Generation
+
+TEXT = TypeAdapter(str)
+
+
+def configured(settings, role):
+    connection = "primary" if role == "controller" else role
+    return bool(settings["models"][role]["name"] and settings["models"][connection]["url"]
+                and os.environ.get(f"VIAPOL_LLM_{connection.upper()}_KEY"))
+
+
+def deadline(settings, role, started):
+    limits = settings["timeouts"]
+    name = "privacy_controller" if role == "controller" else role
+    end = started + limits[f"llm_{name}_seconds"]
+    budget = turn_limits.active.get()
+    if budget:
+        reserve = 0
+        if role != "fallback" and budget.remaining_models and configured(settings, "fallback"):
+            reserve = min(limits["llm_fallback_seconds"], budget.work_seconds() / 2)
+        end = min(end, monotonic() + budget.work_seconds(reserve=reserve))
+    return end
+
+
+def generation_options(settings, task):
+    options = Generation.model_validate(settings["generation"])
+    body = {"max_tokens": getattr(options, f"{task}_max_tokens")}
+    if task in {"intent", "controller"}:
+        body["reasoning"] = {"effort": "none"}
+    elif task == "semantic":
+        body["reasoning"] = {"effort": options.semantic_effort}
+    return body
+
+
+async def generate(factory, settings, role, task, instruction, content, end, report=None):
+    connection = "primary" if role == "controller" else role
+    messages = [("system", TEXT.validate_python(instruction, strict=True)),
+                ("user", TEXT.validate_python(content, strict=True))]
+    duration = end - monotonic()
+    if duration <= 0:
+        raise TimeoutError
+    with tracing_context(enabled=False):
+        async with asyncio.timeout(duration), AsyncClient(timeout=duration) as http:
+            client = factory(
+                model=settings["models"][role]["name"], base_url=settings["models"][connection]["url"],
+                api_key=os.environ[f"VIAPOL_LLM_{connection.upper()}_KEY"], http_async_client=http,
+                timeout=duration, max_retries=0, extra_body=generation_options(settings, task),
+            )
+            if monotonic() >= end:
+                raise TimeoutError
+            if report is None:
+                result = await client.ainvoke(messages)
+                return TEXT.validate_python(result.content, strict=True).strip()
+            text = ""
+            async with aclosing(client.astream(messages)) as chunks:
+                async for chunk in chunks:
+                    part = TEXT.validate_python(chunk.content, strict=True)
+                    text = (text + part).lstrip()
+                    if monotonic() >= end:
+                        raise TimeoutError
+                    if not content.startswith(text):
+                        return ""
+                    if part and text and not report(text):
+                        return ""
+            return text
+
+
+def failure(error):
+    # Only return fixed labels. Provider errors can embed both request and reply.
+    # LangChain wraps the SDK error, which in turn wraps the HTTP timeout.
+    while error is not None:
+        if isinstance(error, TimeoutError | TimeoutException):
+            return "timeout"
+        if getattr(error, "status_code", None) == 429:
+            return "rate_limit"
+        if isinstance(error, json.JSONDecodeError):
+            return "invalid_json"
+        if isinstance(error, ValidationError):
+            return "schema_rejected"
+        error = error.__cause__
+    return "provider_unavailable"

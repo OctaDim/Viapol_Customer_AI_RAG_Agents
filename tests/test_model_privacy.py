@@ -1,17 +1,24 @@
 """Synthetic messages exercise the real OpenAI-compatible HTTP request builder."""
+import asyncio
 import json
 import logging
 from contextlib import contextmanager
 from datetime import UTC, datetime, timezone
-from unittest.mock import patch
+from functools import partial
+from types import SimpleNamespace
 
 import httpx
 import pytest
-from langchain_openai import ChatOpenAI
-
 from psycopg.types.json import Jsonb
 
-from services.api.viapol import dialogue, privacy, store
+from services.api.viapol import (
+    catalog_workflow,
+    dialogue,
+    model_transport,
+    privacy,
+    store,
+    turn_limits,
+)
 from tests.test_telegram_isolation import client as client  # noqa: PLC0414 - pytest fixture
 from tests.test_telegram_isolation import update
 
@@ -21,6 +28,8 @@ def turn(lang="ru"):
         "case_id": 1042, "text": "Нас четверо, хотим в Несвиж в субботу.", "lang": lang,
         "profile": {"route": "Несвиж", "phone": "+375291111112"},
         "cfg": {
+            "generation": {"controller_max_tokens": 16, "intent_max_tokens": 720,
+                           "semantic_max_tokens": 230, "semantic_effort": "medium", "reply_max_tokens": 512},
             "privacy": {"ru_model": "ru_core_news_sm", "en_model": "en_core_web_sm"},
             "models": {
                 "primary": {"url": "http://primary.invalid/v1", "name": "dialogue"},
@@ -34,7 +43,7 @@ def turn(lang="ru"):
 
 @contextmanager
 def provider(monkeypatch, verdict="SAFE", primary_ok=True, fallback_ok=True,
-             answer="Which dates work for you?", primary_timeout=False):
+             answer="Which dates work for you?", primary_timeout=False, primary_status=500):
     calls = []
 
     def receive(request):
@@ -44,7 +53,7 @@ def provider(monkeypatch, verdict="SAFE", primary_ok=True, fallback_ok=True,
         if model == "dialogue" and primary_timeout:
             raise httpx.ReadTimeout("Synthetic timeout", request=request)
         if model == "dialogue" and not primary_ok or model == "reserve" and not fallback_ok:
-            return httpx.Response(500, json={"error": {"message": "SYNTHETIC_SECRET_IN_ERROR"}})
+            return httpx.Response(primary_status, json={"error": {"message": "SYNTHETIC_SECRET_IN_ERROR"}})
         if body.get("stream"):
             approved = body["messages"][-1]["content"]
             chunk = {"id": "chatcmpl-0", "object": "chat.completion.chunk", "created": 0, "model": model,
@@ -58,11 +67,9 @@ def provider(monkeypatch, verdict="SAFE", primary_ok=True, fallback_ok=True,
 
     for role in ("primary", "fallback", "controller"):
         monkeypatch.setenv("VIAPOL_LLM_" + role.upper() + "_KEY", "synthetic-" + role)
-    with httpx.Client(transport=httpx.MockTransport(receive)) as client:
-        def build(**kwargs):
-            return ChatOpenAI(http_client=client, **kwargs)
-        with patch.object(dialogue, "ChatOpenAI", side_effect=build):
-            yield calls
+    with monkeypatch.context() as local:
+        local.setattr(model_transport, "AsyncClient", partial(httpx.AsyncClient, transport=httpx.MockTransport(receive)))
+        yield calls
 
 
 def test_controller_uses_primary_connection_and_approved_text(monkeypatch):
@@ -73,6 +80,9 @@ def test_controller_uses_primary_connection_and_approved_text(monkeypatch):
         assert dialogue.consult_model(t, ["dates or flexible dates"])
     assert calls[0][:2] == ("http://primary.invalid/v1/chat/completions", "Bearer synthetic-primary")
     assert calls[0][2]["model"] == "privacy"
+    assert calls[0][2]["reasoning"] == {"effort": "none"}
+    assert calls[0][2]["max_tokens"] == 16
+    assert calls[-1][2]["max_tokens"] == 512
     assert calls[0][2]["messages"][1]["content"] == t["text"]
     assert "Несвиж" in calls[-1][2]["messages"][-1]["content"]
     assert t["profile"]["phone"] not in str(calls)
@@ -141,12 +151,120 @@ def test_checked_fragments_only_at_both_providers(monkeypatch, language, name, t
 
 
 @pytest.mark.parametrize("verdict", ["BLOCK", "SAFE?", "", "SAFE\nBLOCK"])
-def test_control_rejection_never_falls_back(monkeypatch, verdict):
+def test_control_rejection_never_falls_back(monkeypatch, verdict, caplog):
     from services.api.viapol import privacy
     monkeypatch.setattr(privacy,"entity_spans",lambda *args:[])
     with provider(monkeypatch,verdict=verdict) as calls:
         assert dialogue.consult_model(turn(),["group size"]) is None
     assert [c[2]["model"] for c in calls]==["privacy"]
+    assert calls[0][2]["reasoning"] == {"effort": "none"}
+    assert audit_results(caplog) == ["controller_refused"]
+
+
+def audit_results(caplog):
+    events = [json.loads(record.message) for record in caplog.records if record.name == "viapol.models"]
+    for event in events:
+        assert set(event) == {"time", "stage", "model", "duration_seconds", "result"}
+        assert event["duration_seconds"] >= 0
+    return [event["result"] for event in events]
+
+
+@pytest.mark.parametrize("model", ["synthetic-primary", "unsafe\napi_key=synthetic-credential"])
+def test_tainted_model_name_does_not_reach_log(monkeypatch, caplog, model):
+    monkeypatch.setattr(privacy, "entity_spans", lambda *args: [])
+    t = turn()
+    t["cfg"]["models"]["primary"]["name"] = model
+    with provider(monkeypatch):
+        assert dialogue.consult_model(t, ["group size"])
+    assert audit_results(caplog)[-1] == "success"
+    assert "synthetic" not in caplog.text
+
+
+@pytest.mark.parametrize(("failure", "options"), [
+    ("timeout", {"primary_timeout": True}),
+    ("provider_unavailable", {"primary_ok": False}),
+    ("rate_limit", {"primary_ok": False, "primary_status": 429}),
+    ("invalid_json", {"answer": "SYNTHETIC_SECRET_IN_ERROR"}),
+    ("schema_rejected", {"answer": '{"intent":"plan","people":true}'}),
+])
+def test_intent_audit_after_validation_and_switch(monkeypatch, caplog, failure, options):
+    monkeypatch.setattr(privacy, "entity_spans", lambda *args: [])
+    t = turn()
+    t.update(profile={}, model_messages=[(t["text"], datetime.now(UTC))])
+    with provider(monkeypatch, fallback_ok=False, **options) as calls:
+        assert dialogue.interpret_telegram(t)["intent"] == "model_unavailable"
+    assert audit_results(caplog) == ["approved", failure, "fallback",
+                                     "rate_limit" if failure == "rate_limit" else "provider_unavailable",
+                                     "both_failed"]
+    assert "SYNTHETIC_SECRET_IN_ERROR" not in caplog.text
+    assert all(value not in caplog.text for value in (t["text"], "synthetic-primary", "synthetic-fallback"))
+    for _, _, body in calls[1:]:
+        assert body["reasoning"] == {"effort": "none"}
+        assert body["max_tokens"] == 720
+
+
+def test_semantic_check_has_separate_generation_settings(monkeypatch, caplog):
+    monkeypatch.setattr(privacy, "entity_spans", lambda *args: [])
+    program = SimpleNamespace(data=SimpleNamespace(included=["Входной билет включён"], description=[]))
+    with provider(monkeypatch, answer='{"missing":null}') as calls:
+        assert catalog_workflow.semantic_ticket_check(
+            turn(), program, dialogue.approved_fragments, dialogue._call_model,
+        ) == "included"
+    assert calls[-1][2]["reasoning"] == {"effort": "medium"}
+    assert calls[-1][2]["max_tokens"] == 230
+    assert audit_results(caplog) == ["approved", "success"]
+
+
+@pytest.mark.parametrize("operation", ["controller", "primary", "fallback", "stream"])
+def test_continuous_output_cannot_extend_model_deadlines(monkeypatch, caplog, operation):
+    monkeypatch.setattr(privacy, "entity_spans", lambda *args: [])
+    for role in ("PRIMARY", "FALLBACK"):
+        monkeypatch.setenv(f"VIAPOL_LLM_{role}_KEY", "synthetic")
+    t = turn()
+    t.update(profile={}, model_messages=[(t["text"], datetime.now(UTC))], intent="clarify", reply="abcdefghijklmnop")
+    t["cfg"]["timeouts"].update(dialogue_turn_seconds=1.6, llm_fallback_seconds=1,
+                                llm_privacy_controller_seconds=0.1 if operation == "controller" else 2)
+    closed, reported = [], []
+
+    class SlowProvider:
+        def __init__(self, model, **kwargs):
+            self.model = model
+
+        async def ainvoke(self, messages):
+            if self.model == "privacy" and operation != "controller":
+                return SimpleNamespace(content="SAFE")
+            if self.model == "dialogue" and operation == "fallback":
+                raise TimeoutError
+            if self.model == "reserve" and operation == "primary":
+                return SimpleNamespace(content='{"intent":"plan","people":2}')
+            try:
+                for _ in range(100):
+                    await asyncio.sleep(0.02)
+            finally:
+                closed.append(self.model)
+            return SimpleNamespace(content="SAFE" if self.model == "privacy" else '{"intent":"staff"}')
+
+        async def astream(self, messages):
+            try:
+                for char in t["reply"]:
+                    await asyncio.sleep(0.09)
+                    yield SimpleNamespace(content=char)
+            finally:
+                closed.append(self.model)
+
+    monkeypatch.setattr(dialogue, "ChatOpenAI", SlowProvider)
+    with turn_limits.scope(t["cfg"]):
+        if operation == "stream":
+            assert dialogue.stream_public_reply(t, lambda part: reported.append(part) or True) == {}
+            assert reported and reported[-1] != t["reply"]
+        else:
+            result = dialogue.interpret_telegram(t)
+            if operation == "primary":
+                assert result["profile"]["people"] == 2
+            else:
+                assert result["intent"] == "model_unavailable"
+    assert closed == [{"controller": "privacy", "fallback": "reserve"}.get(operation, "dialogue")]
+    assert "timeout" in audit_results(caplog)
 
 
 def test_failed_local_processing_blocks_all_external_calls(monkeypatch):
@@ -163,8 +281,8 @@ def test_failed_local_processing_blocks_all_external_calls(monkeypatch):
 
 
 def test_graph_disables_tracing_around_original_state(monkeypatch):
-    from langsmith import tracing_context, get_tracing_context
     from langgraph.graph import StateGraph
+    from langsmith import get_tracing_context, tracing_context
 
     states=[]
     class Recorder:
@@ -458,3 +576,15 @@ def test_partial_telegram_interpretation_asks_in_ai_mode_without_manual_buttons(
     assert response["clarification"]["question"] in result["reply"]
     assert not result["profile"].get("manual")
     assert not result.get("actions")
+
+
+def test_limit_is_not_reported_as_a_provider_failure(monkeypatch, caplog):
+    from services.api.viapol import turn_limits
+
+    monkeypatch.setattr(privacy, "entity_spans", lambda *args: [])
+    t = turn()
+    t.update(profile={}, model_messages=[(t["text"], datetime.now(UTC))])
+    t["cfg"]["itinerary"] = {"dialogue_model_calls": 1}
+    with provider(monkeypatch, primary_ok=False), turn_limits.scope(t["cfg"]):
+        assert dialogue.interpret_telegram(t)["intent"] == "model_unavailable"
+    assert audit_results(caplog) == ["approved", "provider_unavailable", "limit_reached"]

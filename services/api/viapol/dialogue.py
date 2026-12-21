@@ -1,9 +1,10 @@
+import asyncio
 import hashlib
 import json
 import logging
 import os
 import re
-from datetime import date, datetime, timedelta, timezone
+from datetime import UTC, date, datetime, timedelta
 from time import monotonic
 from typing import TypedDict
 from zoneinfo import ZoneInfo
@@ -18,6 +19,7 @@ from . import (
     catalog_workflow,
     clarifications,
     company_facts,
+    model_transport,
     pricing,
     privacy,
     questions,
@@ -106,6 +108,9 @@ def tr(t, ru, en):
 
 
 _audit = logging.getLogger("viapol.models")
+_audit.setLevel(logging.INFO)
+if not _audit.hasHandlers():
+    _audit.addHandler(logging.StreamHandler())
 
 # Third-party debug logs can contain entire HTTP bodies. The service owns
 # diagnostics for these clients and emits the allowlisted audit fields below.
@@ -160,85 +165,92 @@ def limited_answer(state, flow):
 
 
 def _record(stage, model, started, result):
-    _audit.info(json.dumps({"time": datetime.now(timezone.utc).isoformat(),
+    if model and (not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9._:/-]{0,199}", model)
+                  or model.lower().startswith(("sk-", "key-", "bearer-"))
+                  or any(key in model for role in ("PRIMARY", "FALLBACK", "CONTROLLER")
+                         if (key := os.environ.get(f"VIAPOL_LLM_{role}_KEY")))):
+        model = ""
+    _audit.info(json.dumps({"time": datetime.now(UTC).isoformat(),
                             "stage": stage, "model": model,
                             "duration_seconds": monotonic() - started, "result": result}))
 
 
-def _model_client(settings, role):
-    connection = "primary" if role == "controller" else role
-    target = settings["models"][connection]
-    model = settings["models"][role]["name"]
-    key = os.environ.get("VIAPOL_LLM_" + connection.upper() + "_KEY")
-    timeout = "llm_privacy_controller_seconds" if role == "controller" else "llm_" + role + "_seconds"
-    if model and target["url"] and key:
-        return ChatOpenAI(model=model, base_url=target["url"], api_key=key,
-                          timeout=settings["timeouts"][timeout], max_retries=0)
+def invalid_proposal(answer):
+    try:
+        json.loads(answer)
+    except json.JSONDecodeError:
+        return "invalid_json"
+    return "schema_rejected"
 
 
 def reply_stream_configured(cfg):
-    return any(cfg["models"][role]["name"] and cfg["models"][role]["url"]
-               and os.environ.get(f"VIAPOL_LLM_{role.upper()}_KEY") for role in ("primary", "fallback"))
+    return any(model_transport.configured(cfg, role) for role in ("primary", "fallback"))
 
 
-def _call_model(settings, role, instruction, content):
+def _task(role, instruction):
+    if role == "controller":
+        return "controller"
+    if instruction in (telegram_intent.INSTRUCTION, clarifications.INSTRUCTION):
+        return "intent"
+    if instruction == catalog_workflow.TICKET_INSTRUCTION:
+        return "semantic"
+    return "reply"
+
+
+def _call_model(settings, role, instruction, content, *, report=None):
     model = settings["models"][role]["name"]
     started = monotonic()
+    task = _task(role, instruction)
+    stage = "public_reply" if report else role
+    if role == "fallback":
+        _record(stage, model, started, "fallback")
+    if not model_transport.configured(settings, role):
+        _record(stage, model, started, "unconfigured")
+        return None
+    end = model_transport.deadline(settings, role, started)
     try:
-        with tracing_context(enabled=False):
-            client = _model_client(settings, role)
-            if client is None:
-                _record(role, model, started, "unconfigured")
-                return None
-            result = client.invoke([("system", instruction), ("user", content)]).content
-        if not isinstance(result, str) or not result.strip():
-            _record(role, model, started, "invalid_output")
-            return None
-    except Exception:
-        # Provider exception text can contain the response/request body.
-        _record(role, model, started, "error")
+        result = asyncio.run(model_transport.generate(
+            ChatOpenAI, settings, role, task, instruction, content, end, report,
+        ))
+        if monotonic() >= end:
+            raise TimeoutError
+    except Exception as error:  # noqa: BLE001 - provider exceptions can contain private data
+        _record(stage, model, started, model_transport.failure(error))
         return None
     if role == "controller":
-        approved = result.strip() == "SAFE"
-        _record(role, model, started, "approved" if approved else "rejected")
-    else:
-        _record(role, model, started, "success")
-    return result.strip()
+        _record(stage, model, started, "approved" if result == "SAFE" else "controller_refused")
+    elif not result or (report and result != content):
+        _record(stage, model, started, "invalid_output")
+        return None
+    elif instruction != telegram_intent.INSTRUCTION:
+        if task in {"intent", "semantic"}:
+            schema = catalog_workflow.TicketAssessment if task == "semantic" else clarifications.Proposal
+            try:
+                schema.model_validate_json(result, strict=True)
+            except ValueError:
+                _record(stage, model, started, invalid_proposal(result))
+                return None
+        _record(stage, model, started, "success")
+    return result
 
 
 def stream_public_reply(t, report):
-    # This node receives only independently verified public copy. A provider
-    # cannot add a claim or disclose another prompt in any published prefix.
+    # A provider cannot add a claim or disclose another prompt in any published prefix.
     approved = t.get("reply", "")
     if (t["profile"].get("manual") or t.get("handoff") or not approved or (t["intent"] == "plan" and "cards" in t)
             or t["intent"] not in {"plan", "clarify", "compare"}):
         return {}
-    cfg = t["cfg"]
     instruction = "Output the approved public reply exactly, with no preface or additional facts."
+    published = False
+
+    def publish(text):
+        nonlocal published
+        published = True
+        return report(text)
+
     for role in ("primary", "fallback"):
-        model = cfg["models"][role]["name"]
-        started, published = monotonic(), False
-        try:
-            client = _model_client(cfg, role)
-            if client is None:
-                continue
-            text = ""
-            for chunk in client.stream([("system", instruction), ("user", approved)]):
-                part = chunk.content
-                if not isinstance(part, str):
-                    break
-                text = (text + part).lstrip()
-                if not approved.startswith(text):
-                    break
-                if part and text:
-                    if not report(text):
-                        return {}
-                    published = True
-            _record("public_reply", model, started, "success" if text == approved else "invalid_output")
-            if text == approved:
-                return {"reply": text}
-        except Exception:
-            _record("public_reply", model, started, "error")
+        if _call_model(t["cfg"], role, instruction, approved, report=publish) == approved:
+            return {"reply": approved}
         if published:
             # Finish with the independently verified answer after a partial attempt.
             break
@@ -334,11 +346,15 @@ def interpret_telegram(t):
         if source_mcp.enabled():
             request["available_tools"] = catalog_workflow.definitions(t)
         content = json.dumps(request, ensure_ascii=False)
+        intent_started = monotonic()
         for role in ("primary", "fallback"):
+            started = monotonic()
+            model = t["cfg"]["models"][role]["name"]
             answer = turn_limits.invoke(_call_model, t["cfg"], role, telegram_intent.INSTRUCTION, content)
             if answer and (result := telegram_intent.apply(
                     answer, profile, dates[-1], ROUTES, independent_profile=t.get("published_profile"),
                     contact=callback_contact, definitions=request.get("available_tools", []))):
+                _record(role, model, started, "success")
                 result["available_tools"] = request.get("available_tools", [])
                 if result["intent"] == "compare" and not (
                     t.get("context_read") and (questions.URL.search(t["text"])
@@ -351,6 +367,13 @@ def interpret_telegram(t):
                     result["intent"] = "plan"
                 result["profile"].pop("fallback_question", None)
                 return tour_choice.resolve(t, result, ROUTES)
+            if answer:
+                _record(role, model, started, invalid_proposal(answer))
+        budget = turn_limits.active.get()
+        if budget and budget.model_refused:
+            _record("graph", "", budget.started, "limit_reached")
+        else:
+            _record("intent", "", intent_started, "both_failed")
     return {"profile": profile, "intent": "model_unavailable"}
 
 

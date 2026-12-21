@@ -6,6 +6,7 @@ from collections import Counter
 from contextlib import asynccontextmanager, contextmanager
 from contextvars import ContextVar
 from threading import BoundedSemaphore, Lock
+from time import monotonic
 
 from psycopg.types.json import Jsonb
 from pydantic import BaseModel
@@ -24,10 +25,18 @@ MANDATORY = WRITES | {"read_case_context", "recheck_departure"}
 class Budget:
     def __init__(self, cfg, item=None):
         limits = cfg.get("itinerary", {})
+        self.started = monotonic()
+        timeouts = cfg.get("timeouts", {})
+        duration = timeouts.get("dialogue_turn_seconds", 90)
+        self.deadline = self.started + duration
+        self.write_reserve = min(5.0, duration / 10)
+        self.data_duration = timeouts.get("dialogue_data_seconds", 40)
+        self.data_deadline: float | None = None
         self.item = item
         previous = item["event"].get("dialogue_usage", {}) if item else {}
         self.used = {"reads": previous.get("reads", 0), "models": previous.get("models", 0)}
         self.maximum = limits.get("dialogue_mcp_calls", 12)
+        self.model_refused = False
         self.models = limits.get("dialogue_model_calls", 4)
         self.parallel = limits.get("dialogue_parallel_reads", 4)
         self.repeats = limits.get("dialogue_repeats", 1)
@@ -37,6 +46,22 @@ class Budget:
         self.proposed: Counter = Counter()
         self.observed: set[str] = set()
         self.booking = bool(item and item["work_text"].startswith(("pick:", "/fare accept ")))
+
+    def remaining_seconds(self, reserve=0.0) -> float:
+        return max(0.0, self.deadline - monotonic() - reserve)
+
+    def work_seconds(self, reserve=0.0) -> float:
+        return self.remaining_seconds(self.write_reserve + reserve)
+
+    def data_seconds(self) -> float:
+        # All reads in this stage share one deadline, even across event loops.
+        with self.lock:
+            if self.data_deadline is None:
+                self.data_deadline = monotonic() + self.data_duration
+            seconds = min(self.work_seconds(), self.data_deadline - monotonic())
+        if seconds <= 0:
+            raise Reached()
+        return seconds
 
     @property
     def remaining_calls(self):
@@ -61,6 +86,8 @@ class Budget:
                 raise ValueError("Inactive turn")
 
     def tool(self, name):
+        if self.remaining_seconds() <= 0:
+            raise Reached()
         with self.lock:
             if name in MANDATORY:
                 if name in self.mandatory or (name in WRITES and self.mandatory & WRITES):
@@ -75,6 +102,7 @@ class Budget:
     def model(self):
         with self.lock:
             if not self.remaining_models:
+                self.model_refused = True
                 return False
             self.debit("models")
             return True
@@ -113,6 +141,23 @@ def scope(cfg, item=None):
 
 
 @asynccontextmanager
+async def bounded(seconds):
+    if seconds <= 0:
+        raise Reached()
+    end = monotonic() + seconds
+    timer = asyncio.timeout(seconds)
+    try:
+        async with timer:
+            yield
+    except TimeoutError:
+        if not timer.expired():
+            raise
+        raise Reached() from None
+    if timer.expired() or monotonic() >= end:
+        raise Reached()
+
+
+@asynccontextmanager
 async def operation(name):
     budget = active.get()
     if not budget:
@@ -120,13 +165,24 @@ async def operation(name):
         return
     budget.tool(name)
     if name in WRITES:
-        yield
+        async with bounded(budget.remaining_seconds()):
+            yield
         return
-    await asyncio.to_thread(budget.slots.acquire)
-    try:
-        yield
-    finally:
-        budget.slots.release()
+    # R80 keeps its own background request beyond the interactive wait.
+    if name == "search_knowledge":
+        seconds = budget.remaining_seconds()
+    elif name == "read_case_context":
+        seconds = budget.work_seconds()
+    else:
+        seconds = budget.data_seconds()
+    async with bounded(seconds):
+        # A cancelled to_thread(acquire) can take a slot after its caller has gone.
+        while not budget.slots.acquire(blocking=False):
+            await asyncio.sleep(0.01)
+        try:
+            yield
+        finally:
+            budget.slots.release()
 
 
 def invoke(call, settings, role, instruction, content):

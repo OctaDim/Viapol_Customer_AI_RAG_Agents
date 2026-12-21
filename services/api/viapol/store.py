@@ -153,6 +153,10 @@ def setup(*, adopting=False, recovering=False):
                 # already saved by an administrator.
                 defaults = local_defaults(include_local=False)
                 cfg = fill_missing(row["value"], defaults)
+                from .admin_settings import model_conflicts
+
+                for path, reason in model_conflicts(cfg):
+                    raise InitialSettingsError(f"{'.'.join(path)} — {reason}")
                 if cfg != row["value"]:
                     db.execute("UPDATE settings SET value=%s,revision=revision+1", (Jsonb(cfg),))
             register_bound_staff(db)
