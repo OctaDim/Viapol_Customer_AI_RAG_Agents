@@ -444,14 +444,22 @@ def test_expired_outgoing_lease_distinguishes_unstarted_and_uncertain_delivery(c
 def test_old_unknown_system_notice_is_not_reissued_when_retry_becomes_due(client):
     from services.api.viapol import routing
 
+    lease = uuid4()
     with store.connect() as db:
         case = store.channel_case(db, "telegram", "101", "en")
         notice = routing.public(db, case, "system", "Viapol staff received your request.")
         db.execute("""
             UPDATE outbox SET failure_outcome='unknown',reported_lease=%s,deadline=now()-interval '1 second'
             WHERE public_message=%s
-        """, (uuid4(), notice))
+        """, (lease, notice))
+        cmd = db.execute("SELECT id FROM outbox WHERE public_message=%s", (notice,)).fetchone()
     assert client.post("/internal/telegram/public/next").json() == {}
+    path = f"/internal/telegram/public/{cmd['id']}/ack"
+    assert client.post(path, json={"lease": str(uuid4()), "message_id": 451}).status_code == 409
+    for invalid in (True, 0, -1, "451"):
+        assert client.post(path, json={"lease": str(lease), "message_id": invalid}).status_code == 422
+    for _ in range(2):
+        assert client.post(path, json={"lease": str(lease), "message_id": 451}).json() == {"sent": True}
 
 
 @pytest.mark.parametrize("lost", ["unknown", "worker_exit"])

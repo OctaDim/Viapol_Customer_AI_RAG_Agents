@@ -38,7 +38,8 @@ def claim_phase(db, item, attempt):
             UPDATE outbox SET args=jsonb_set(args,'{catalog_progress,attempt}',to_jsonb(%s::text))
             WHERE case_id=%s AND bot='public' AND method='sendMessage'
                 AND args->'catalog_progress'->>'bot'=%s AND args->'catalog_progress'->>'seq'=%s
-                AND args->'catalog_progress'->>'phase' IS NOT NULL AND status IN ('ready','sent')
+                AND args->'catalog_progress'->>'phase' IS NOT NULL
+                AND (status IN ('ready','sent') OR (status='expired' AND failure_outcome='unknown'))
         """, (str(attempt), item["case_id"], item["bot"], item["seq"]))
         if not rebound.rowcount:
             return "working"

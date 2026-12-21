@@ -242,7 +242,7 @@ def claim_command(bot):
 class Ack(BaseModel):
     lease:uuid.UUID
     thread:int|None=None
-    message_id:int|None=None
+    message_id: int | None = Field(default=None, strict=True, gt=0, lt=2**63)
 
 
 @app.post('/internal/telegram/{bot}/{command}/begin',dependencies=[Depends(service)])
@@ -388,7 +388,10 @@ def ack(bot:Bot,command:int,body:Ack):
         if progress_case:
             db.execute("SELECT id FROM cases WHERE id=%s FOR NO KEY UPDATE", (progress_case["case_id"],))
         cmd=db.execute(f"""SELECT *,{SYSTEM_NOTICE} AS system_notice FROM outbox
-                           WHERE id=%s AND bot=%s AND lease=%s FOR UPDATE""",(command,bot,body.lease)).fetchone()
+                           WHERE id=%s AND bot=%s AND (lease=%s OR (
+                               lease IS NULL AND reported_lease=%s AND failure_outcome='unknown'
+                               AND status IN ('ready','sent') AND {SYSTEM_NOTICE}
+                           )) FOR UPDATE""", (command, bot, body.lease, body.lease)).fetchone()
         if not cmd:raise HTTPException(409)
         if cmd['status']=='sent':return {'sent':True}
         card = bot == "public" and "published_card" in cmd["args"]

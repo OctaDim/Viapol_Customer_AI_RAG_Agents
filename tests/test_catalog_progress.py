@@ -497,3 +497,27 @@ def test_web_status_restores_history_and_follows_sse(browser, web_servers, chann
         publish(idle, f"id: 2\ndata: {json.dumps(reply)}\n\n")
         view.locator('article[data-id="2"]').filter(has_text=reply["body"]).wait_for()
         expect(view.locator("#status")).to_have_text("")
+
+
+def test_unknown_status_is_not_duplicated_by_recovery_and_accepts_late_receipt(client):
+    item = incoming()
+    with store.connect() as db:
+        case = db.execute("SELECT * FROM cases WHERE id=%s", (item["case_id"],)).fetchone()
+        catalog_progress.report(db, case, item, "searching")
+    cmd = telegram_command(client)
+    path = f"/internal/telegram/public/{cmd['id']}"
+    receipt = {"lease": cmd["lease"]}
+    assert client.post(path + "/begin", json=receipt).json()["send"]
+    assert client.post(path + "/fail", json=receipt | {"outcome": "unknown"}).json()["recorded"]
+    ingress.fail(item)
+    with store.connect() as db:
+        db.execute("UPDATE inbox SET next_attempt=NULL")
+    retry = ingress.claim("public")
+    with store.connect() as db:
+        catalog_progress.report(db, case, retry, "searching")
+    assert not telegram_command(client)
+    assert client.post(path + "/ack", json=receipt | {"message_id": 125}).json()["sent"]
+    with store.connect() as db:
+        ingress.complete(db, retry)
+    cleanup = telegram_command(client)
+    assert cleanup["method"] == "deleteMessage" and cleanup["args"]["message_id"] == 125
