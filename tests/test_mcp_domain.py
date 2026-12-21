@@ -45,7 +45,7 @@ def test_handoff_mcp_recovers_saved_input_and_replays_only_the_receipt(client, m
     with store.connect() as db:
         assert not db.execute("SELECT 1 FROM transfers").fetchone()
         assert not db.execute("SELECT 1 FROM messages WHERE author='ai'").fetchone()
-        event = db.execute("SELECT seq,event,done FROM inbox").fetchone()
+        event = db.execute("SELECT seq,event,done FROM inbox WHERE bot='web' AND case_id=%s", (case,)).fetchone()
         assert "staff_handoff" in event["event"] and not event["done"]
         db.execute("UPDATE inbox SET next_attempt=NULL")
 
@@ -64,7 +64,8 @@ def test_handoff_mcp_recovers_saved_input_and_replays_only_the_receipt(client, m
             patch.setattr(domain_mcp, "call_tool", lose_reply)
             assert client.post("/internal/jobs/recover-events", headers=headers).is_success
         with store.connect() as db:
-            row = db.execute("SELECT event,done FROM inbox").fetchone()
+            # The recovery job also stores its own receipt in the inbox.
+            row = db.execute("SELECT event,done FROM inbox WHERE bot='web' AND seq=%s", (event["seq"],)).fetchone()
             assert row["done"]
             arguments = {"case":case, "bot":"web", "sequence":event["seq"],
                          "ticket":row["event"]["staff_handoff_receipt"]["ticket"]}
