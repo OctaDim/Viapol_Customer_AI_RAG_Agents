@@ -123,7 +123,9 @@ def test_knowledge_mcp_start_and_result_only_publish_supported_content(client, m
     monkeypatch.setattr(server, "search", delay_start)
     monkeypatch.setattr(domain_mcp, "knowledge_observation", delay_result)
     monkeypatch.setattr(knowledge.KnowledgeFuture, "confirmed_start", capture)
-    monkeypatch.setattr(questions.programs, "read", lambda *_: {"description": [], "included": ["Lunch is included."]})
+    monkeypatch.setattr(domain_mcp, "published_program", lambda query: domain_mcp.ProgramObservation.model_validate({
+        "source": query.url, "checked_at": datetime.now(UTC).isoformat(), "cached": False,
+        "data": {"title": "Несвиж", "description": [], "included": ["Lunch is included."]}}))
     with serve(Starlette(routes=[Route("/search", provider, methods=["POST"])])) as provider_url:
         monkeypatch.setenv("VIAPOL_KB_TOKEN", "fixture-knowledge")
         monkeypatch.setenv("VIAPOL_KB_TOKEN_ORIGIN", provider_url)

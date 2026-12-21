@@ -102,6 +102,8 @@ addition, use action additional and other (second tour). Never infer an addition
 from a comparison, a party size, or a single tour visiting several towns. Never supply IDs.
 For trip queries specify requested_results independently of any tools needed:
 - Finding, recommending or showing departures is intent plan, requested_results ["departures"].
+  Combine departures with program when asked to explain or assess activities for
+  the matches. Add availability if requested. Do not invent any URLs or identifiers.
   A destination, date, group size or seat check does not imply a question about contents.
   "Подберите экскурсию в Несвиж" is plan even when a date and two adults are specified.
 - Questions about itinerary or inclusions alone use program, requested_results ["program"].
@@ -172,9 +174,14 @@ def apply(reply, profile, today, routes, *, independent_profile=None, contact=No
         return None
     try:
         tool_plan.validate(data.tasks, definitions)
-    except ValueError:
+    except ValueError as error:
         if rejection is not None:
-            rejection.append("tool_rejected")
+            if isinstance(error, tool_plan.InvalidDependency):
+                rejection.append("dependency_rejected")
+            elif isinstance(error, tool_plan.UnavailableTool):
+                rejection.append("tool_rejected")
+            else:
+                rejection.append("argument_rejected")
         return None
     p = dict(independent_profile if data.same_search is False and independent_profile is not None else profile)
     if data.callback_contact and contact:
@@ -225,13 +232,21 @@ def apply(reply, profile, today, routes, *, independent_profile=None, contact=No
             p["end"] = p["date_options"][0]["end"]
     intent = "staff" if data.intent == "move" else data.intent
     goals = set(data.requested_results)
-    if len(goals) != len(data.requested_results) or (len(goals) > 1 and goals != {"program", "availability"}):
+    if len(goals) != len(data.requested_results):
         return None
     if goals and intent in {"plan", "program", "program_availability"}:
-        if "program" in goals:
+        if "program" in goals and "departures" not in goals:
             intent = "program_availability" if len(goals) > 1 else "program"
         else:
             intent = "plan"
+    if intent in {"plan", "program_availability"} and p.get("start"):
+        for task in data.tasks:
+            if task.tool == "read_catalog" and any(
+                p.get(k) and v and p[k] != v for k, v in task.arguments.items()
+            ):
+                if rejection is not None:
+                    rejection.append("business_rejected")
+                return None
     if data.intent == "move":
         p = dict(profile)
     pending = p.get("pending_clarification", {})

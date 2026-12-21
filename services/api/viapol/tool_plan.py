@@ -1,7 +1,7 @@
 """Least-privilege projection of discovered domain tools for the dialogue model."""
 
 import re
-from graphlib import TopologicalSorter
+from graphlib import CycleError, TopologicalSorter
 from typing import Annotated
 
 from pydantic import Field, JsonValue, TypeAdapter
@@ -69,25 +69,36 @@ def expose(inventory, allowed):
     return definitions
 
 
+class UnavailableTool(ValueError):
+    pass
+
+
+class InvalidDependency(ValueError):
+    pass
+
+
 def validate(tasks, definitions):
     schemas = {d["name"]: d["inputSchema"] for d in definitions}
     ids = {task.id for task in tasks}
     if len(ids) != len(tasks):
-        raise ValueError("Duplicate task")
+        raise InvalidDependency("Duplicate task")
     for task in tasks:
         args = task.arguments
         if task.tool not in schemas or task.tool not in DIALOGUE:
-            raise ValueError("Unavailable tool")
+            raise UnavailableTool("Unavailable tool")
         schema = schemas[task.tool]
         if (not args.keys() <= FIELDS[task.tool] & schema["properties"].keys()
                 or not set(schema.get("required", [])) <= args.keys()):
             raise ValueError("Invalid tool fields")
         if not set(task.depends_on) <= ids or len(set(task.depends_on)) != len(task.depends_on):
-            raise ValueError("Invalid dependency")
+            raise InvalidDependency("Invalid dependency")
         if task.tool in {"read_case_context", "update_case_context"}:
             model = domain_mcp.TOOLS[task.tool][0]
             for field in FIELDS[task.tool]:
                 TypeAdapter(model.model_fields[field].rebuild_annotation()).validate_python(args.get(field), strict=True)
         elif task.tool not in {"recheck_departure", "handoff_case"}:
             domain_mcp.TOOLS[task.tool][0].model_validate(args)
-    tuple(TopologicalSorter({task.id: task.depends_on for task in tasks}).static_order())
+    try:
+        tuple(TopologicalSorter({task.id: task.depends_on for task in tasks}).static_order())
+    except CycleError:
+        raise InvalidDependency("Dependency cycle") from None

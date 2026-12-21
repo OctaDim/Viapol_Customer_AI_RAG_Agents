@@ -114,6 +114,75 @@ def semantic_ticket_check(t, program, approve, call_model):
     return ticket_evidence(program) or "unconfirmed"
 
 
+def resolve_question(t, db):
+    flow = t["agenda"]
+    state = flow.evidence
+    if not state.get("question"):
+        flow.tasks.clear()
+        state.update(question=True, programs={}, facts=[], offers={})
+        links = questions.references(t["text"])
+        known = [t["profile"].get("chosen") or {}, *t["profile"].get("options", [])]
+        official = [url for url in links if programs.program_url(url)]
+        if (any(not any(c.get("url") == url and c.get("date") for c in known) for url in official)
+                or t.get("program_context") or t["profile"].get("program_question", {}).get("unknown")):
+            related_tasks.bind(t, "read_catalog", {})
+        for url in links:
+            if url not in official:
+                related_tasks.bind(t, "read_comparison", {"url": url})
+        if t.get("linked_comparison"):
+            related_tasks.request_details(t, [{"url": url} for url in official])
+            related_tasks.bind(t, "read_facts", {})
+        if flow.ready():
+            flow.next_step = "dispatch"
+            return {"agenda": flow}
+    flow.next_step = "finalize"
+    return questions.question(db, t)
+
+
+def selection(t):
+    flow = t["agenda"]
+    profile = t["profile"]
+    flow.evidence.update(selecting=True, programs={}, facts=[])
+    if not flow.evidence.pop("question", None):
+        flow.tasks.clear()
+    catalog.phase("searching")
+    args = {k: profile[k] for k in ("start", "end") if profile.get(k)}
+    related_tasks.bind(t, "read_catalog", args)
+    if any(task.tool == "read_facts" for task in t.get("tasks", [])):
+        related_tasks.bind(t, "read_facts", {})
+    return {"agenda": flow}
+
+
+def schedule_programs(t, key, value):
+    from .dialogue import _matching
+
+    flow = t["agenda"]
+    rows = [r.model_dump() for r in value.rows]
+    flow.evidence["rows"] = rows
+    flow.sources[key] = list(dict.fromkeys((row.source, row.checked) for row in value.rows))
+    profile = t["profile"]
+    preliminary = {k: v for k, v in profile.items()
+                   if k not in ("duration_days", "departure_city", "earliest_departure")}
+    candidates = _matching(rows, preliminary, len(rows))
+    if not candidates:
+        return
+    if ("company_facts" in t["cfg"] and t.get("read_card_facts")
+            and not any(task.tool == "read_facts" for task in flow.tasks.values())):
+        related_tasks.bind(t, "read_facts", {}, [key])
+    room = max(0, flow.remaining_calls - 1 - len(flow.ready()))
+    unique = {}
+    for card in candidates:
+        if url := programs.program_url(card["url"]):
+            unique.setdefault(url, card)
+    limit = t["cfg"]["itinerary"]["recommended_options"]
+    if not any(programs.needs_details(card, profile) for card in candidates) and not (
+        "program" in t.get("requested_results", []) or profile.get("budget") or profile.get("interests")
+        or profile.get("special_conditions") or profile.get("conditions") or profile.get("reference_price")
+    ):
+        room = min(room, limit) if t.get("read_card_facts") else 0
+    related_tasks.request_details(t, list(unique.values())[:room], [key])
+
+
 def prepare(t):
     flow = t["agenda"]
     p = t["profile"]
@@ -178,7 +247,10 @@ def execute(t, task):
             saved = domain_mcp.ProgramObservation.model_validate(prior)
             if t.get("same_search") is not False and saved.source == task.arguments["url"]:
                 return saved
-        return read(t, task.tool, task.arguments)
+        value = read(t, task.tool, task.arguments)
+        if task.tool == "read_program" and value.source != task.arguments["url"]:
+            return None
+        return value
     except domain_mcp.ToolResultUnavailable:
         if task.tool != "read_program":
             raise
@@ -205,6 +277,26 @@ def evaluate(t):
     key = state["arrived"]
     value = flow.completed[key]
     case_context.check_active()
+    if state.get("selecting") or state.get("question"):
+        tool = flow.tasks[key].tool
+        if tool == "read_catalog":
+            if state.get("question"):
+                state["catalogue"] = value.rows
+                flow.sources[key] = list(dict.fromkeys((row.source, row.checked) for row in value.rows))
+            else:
+                schedule_programs(t, key, value)
+        elif tool == "read_comparison":
+            state["offers"][flow.tasks[key].arguments["url"]] = value
+            if value:
+                flow.sources[key] = [(value["source"], value["checked_at"])]
+        elif tool == "read_program" and value:
+            flow.sources[key] = [(value.source, value.checked_at)]
+        elif tool == "read_facts":
+            state["facts"] = value
+        flow.decide()
+        if flow.next_step == "answer":
+            flow.next_step = "program" if state.get("question") else "search"
+        return {"agenda": flow}
     if state.get("related"):
         return related_tasks.evaluate(t, key, value)
     if key == state.get("lookup"):
@@ -245,6 +337,8 @@ def semantic(t):
 
 
 def install(graph):
+    graph.add_node("selection", selection)
+    graph.add_edge("selection", "dispatch")
     graph.add_node("program_availability", prepare)
     graph.add_node("related", related_tasks.prepare)
     graph.add_edge("related", "dispatch")

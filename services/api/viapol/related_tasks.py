@@ -24,6 +24,8 @@ def bind(turn, tool, args, after=()):
     for proposal in turn.get("tasks", ()):
         if proposal.id in flow.tasks or proposal.tool != tool or not proposal.arguments.items() <= args.items():
             continue
+        if not set(proposal.depends_on) <= flow.tasks.keys():
+            continue
         task = proposal.model_copy(update={"arguments": args, "depends_on": list(dict.fromkeys([
             *after, *proposal.depends_on,
         ]))})
@@ -132,6 +134,15 @@ def evaluate(turn, key, value):
     return {"agenda": flow}
 
 
+def program_details(flow):
+    return {
+        url: program.data.model_dump() | {
+            "cached": program.cached, "checked_at": program.checked_at, "source": program.source}
+        for url, key in flow.evidence["programs"].items()
+        if (program := flow.completed.get(key)) and program.source == url
+    }
+
+
 def combine(turn):
     from .dialogue import tr
 
@@ -147,12 +158,7 @@ def combine(turn):
         return result | {"company_reply": True, "reply": tr(turn,
             "Могу сравнить опубликованные программы и даты поездок.",
             "I can compare published programs and departure dates.")}
-    details = {}
-    for url, key in state["programs"].items():
-        program = flow.completed[key]
-        if program:
-            details[url] = program.data.model_dump() | {
-                "cached": program.cached, "checked_at": program.checked_at, "source": program.source}
+    details = program_details(flow)
     offer = state["offer"]
     reply = questions.render_comparison(turn, cards, offer, details)
     if external_link(turn) and not offer:

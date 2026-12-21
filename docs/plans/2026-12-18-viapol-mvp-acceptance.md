@@ -504,3 +504,13 @@ Ruff и mypy с `--follow-imports=skip` прошли на 15 изменённы�
 AE2, AE4, AE31, AE75–AE78 и AE91 проверены изолированно на HTTP-границе моделей, в графе, PostgreSQL и через MCP. В сравнении сохраняются один взрослый, интервал, направление и прежний выбор. Отказ контроллера исключает продолжение по ссылке, истории, ответу на карточку или контексту страницы. Команды интерфейса остаются отдельными. Прогоны без включённого MCP с устаревшим режимом ввода не подтверждают штатную работу с LLM.
 
 На версии этого раздела `uv run --locked --no-sync python -m pytest -q tests/test_free_text_entry.py tests/test_dialogue_graph.py tests/test_tour_choice.py tests/test_u8_publication.py tests/test_confirm_departure.py tests/test_model_privacy.py tests/test_selection_privacy.py` дал 143 из 143 за 100,05 с. Ruff, mypy по семи изменённым файлам и `git diff --check` прошли. Живой повтор №16 предстоит.
+
+### A5 · совместное выполнение задач
+
+База `95afa73`. В [test_selection_agenda.py](../../tests/test_selection_agenda.py) до правки не прошли обе комбинации с подбором и три проверки диагностики. API принимал только одну пару целей. Граф теперь связывает чтения с параметрами обращения, дожидается каталога перед раскрытием кандидатов и возвращается к оценке после каждого результата. Две известные программы по ссылкам читаются одновременно. Для проверки зависимостей и аргументов предусмотрены разные коды. Отдельно проверяется конфликт дат.
+
+AE21, AE31–AE32 и AE165–AE168 проверены в графе и на изолированных сервисах. Проверки включают отозванное право, истечение сроков, повтор без новых данных, отказ и резерв, сохранение подтверждённой части результата, свежую проверку выезда, запись и защиту от повторов. Содержание ответа о глине проверяется отдельно на A6–A7.
+
+- `uv run --locked --no-sync python -m pytest -q tests/test_selection_agenda.py tests/test_turn_deadlines.py tests/test_dialogue_graph.py tests/test_dialogue_limits.py tests/test_tool_plan.py tests/test_related_tasks.py tests/test_contextual_questions.py` дал 111 из 111 за 105,23 с.
+- После подключения вопросов по карточкам `uv run --locked --no-sync python -m pytest -q tests/test_selection_agenda.py tests/test_free_text_entry.py tests/test_catalog_workflow.py tests/test_u8_publication.py tests/test_departure_verification.py tests/test_confirm_departure.py` дал 87 из 89 за 71,84 с. Два теста подменяли прежний вызов чтения программы. После переноса фикстуры на предметный MCP повтор `tests/test_u8_publication.py -k knowledge` дал 8 из 8 за 24,01 с. Проверка видимого ответа сохранена.
+- Ruff и mypy по девяти файлам, проверка пробельных ошибок прошли. Полный прогон предусмотрен на A9.

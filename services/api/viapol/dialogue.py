@@ -27,6 +27,7 @@ from . import (
     privacy,
     programs,
     questions,
+    related_tasks,
     source_mcp,
     telegram_intent,
     tour_choice,
@@ -74,6 +75,7 @@ class Turn(TypedDict, total=False):
     program_card: dict | None
     program_detail: str
     linked_comparison: bool
+    read_card_facts: bool
     card_evidence: dict
     fact_candidates: list
     company_reply: bool
@@ -190,7 +192,7 @@ class ModelEvent(BaseModel):
     result: Literal["success", "fallback", "unconfigured", "cancelled", "approved", "controller_refused",
                     "invalid_output", "timeout", "rate_limit", "provider_unavailable", "invalid_json",
                     "schema_rejected", "business_rejected", "tool_rejected", "question_rejected",
-                    "limit_reached", "both_failed"]
+                    "limit_reached", "both_failed", "dependency_rejected", "argument_rejected"]
 
 
 def _record(stage, model, started, result):
@@ -801,11 +803,13 @@ def build_graph(db, *, on_interpretation=None, on_reply=None):
     def search(t):
         p = dict(t["profile"])
         p.pop("fare_change", None)
-        rows = current_departures(t)
+        state = t["agenda"].evidence
+        planned = state.get("selecting")
+        rows = state["rows"] if planned else current_departures(t)
         limit = t["cfg"]["itinerary"]["recommended_options"]
         interests = [item.casefold() for item in p.get("interests", [])]
         exhaustive = interests or p.get("budget") or p.get("reference_price")
-        details = {}
+        details = related_tasks.program_details(t["agenda"]) if planned else {}
         incomplete = False
         constraints = ("duration_days", "departure_city", "earliest_departure")
         if any(p.get(field) for field in constraints):
@@ -815,7 +819,8 @@ def build_graph(db, *, on_interpretation=None, on_reply=None):
                 budget = turn_limits.active.get()
                 room = max(0, budget.remaining_calls - 2) if budget else 8
                 unique = {programs.program_url(r["url"]): r for r in missing}
-                details = questions.published_details(db, t, list(unique.values())[:room], scheduled_cards=True)
+                if not planned:
+                    details = questions.published_details(db, t, list(unique.values())[:room], scheduled_cards=True)
                 rows = [programs.with_program(r, details.get(programs.program_url(r["url"]))) for r in rows]
                 for r in missing:
                     evidence = details.get(programs.program_url(r["url"]))
@@ -894,7 +899,9 @@ def build_graph(db, *, on_interpretation=None, on_reply=None):
                          "Duration or departure details could not be verified for some departures.")
             reply = reply + " " + warning if cards else warning
         result = {"profile": p, "cards": cards, "reply": reply}
-        if cards and db is not None and "company_facts" in t["cfg"]:
+        if planned:
+            result.update(card_evidence=details, fact_candidates=state["facts"])
+        elif cards and db is not None and "company_facts" in t["cfg"]:
             try:
                 unread = [r for r in cards if programs.program_url(r["url"]) not in details]
                 result["card_evidence"] = details | questions.published_details(db, t, unread, scheduled_cards=True)
@@ -1011,8 +1018,9 @@ def build_graph(db, *, on_interpretation=None, on_reply=None):
     graph=StateGraph(Turn)
     graph.add_node('understand',interpret)
     graph.add_edge(START,'understand')
-    graph.add_node('program',lambda t:questions.question(db,t))
-    graph.add_node("make_plan", agenda.plan)
+    graph.add_node("program", lambda t: catalog_workflow.resolve_question(t, db)
+                   if source_mcp.enabled() else questions.question(db, t))
+    graph.add_node("make_plan", lambda t: agenda.plan(t) | {"read_card_facts": db is not None})
     graph.add_edge("understand", "make_plan")
     graph.add_node("finalize", agenda.ready_for_publication)
     catalog_workflow.install(graph)
@@ -1042,9 +1050,10 @@ def build_graph(db, *, on_interpretation=None, on_reply=None):
         graph.add_edge("public_reply", END)
     else:
         graph.add_edge(final, END)
-    graph.add_conditional_edges('clarify',lambda t:'done' if t.get('reply') else 'search',{'done':final,'search':'search'})
-    graph.add_conditional_edges('program',lambda t:'search' if t.get('continue_search') else 'done',
-                                {'search':'clarify','done':final})
+    graph.add_conditional_edges("clarify", lambda t: final if t.get("reply") else (
+        "selection" if source_mcp.enabled() else "search"))
+    graph.add_conditional_edges("program", lambda t: "dispatch" if t["agenda"].next_step == "dispatch"
+                                else "clarify" if t.get("continue_search") else final)
     for node in ('search','choose','retired_selection','tour_choice','fare_decision','staff','compare','company','model_clarification','resume_assistant','staff_question',
                  'model_unavailable'):
         graph.add_edge(node, final)

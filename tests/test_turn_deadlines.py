@@ -129,7 +129,7 @@ def test_result_arrived_in_time_while_graph_was_assessing_a_sibling(monkeypatch)
         flow.close()
 
 
-@pytest.mark.parametrize("goals", [["program", "departures"], ["program", "program"], ["availability", "departures"]])
+@pytest.mark.parametrize("goals", [["program", "unknown"], ["program", "program"], ["departures", "departures"]])
 def test_invalid_goal_combinations_cannot_create_extra_actions(goals):
     payload = {"intent": "plan", "requested_results": goals}
     assert telegram_intent.apply(json.dumps(payload), {}, date.today(), {}) is None

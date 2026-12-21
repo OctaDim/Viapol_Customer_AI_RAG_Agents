@@ -115,8 +115,42 @@ def comparison_cards(turn, offer):
     return ([selected] if selected else options[:1]) if offer else (named if len(named) > 1 else options)[:2]
 
 
+def question_state(turn):
+    flow = turn.get("agenda")
+    return flow.evidence if flow and flow.evidence.get("question") else None
+
+
+def question_program(db, turn, url):
+    if state := question_state(turn):
+        from . import related_tasks
+
+        canonical = programs.program_url(url)
+        if canonical and canonical not in state["programs"]:
+            flow = turn["agenda"]
+            related_tasks.request_details(turn, [{"url": canonical}], list(flow.completed))
+            flow.next_step = "dispatch"
+            return None
+        return related_tasks.program_details(turn["agenda"]).get(canonical)
+    return programs.read(db, url, turn["cfg"])
+
+
+def question_offer(turn, url):
+    if state := question_state(turn):
+        return state["offers"].get(url)
+    return competitors.read(url, turn["cfg"])
+
+
 def compare(db, turn, offer=None):
     cards = comparison_cards(turn, offer)
+    if state := question_state(turn):
+        from . import related_tasks
+
+        related_tasks.request_details(turn, cards)
+        if turn["agenda"].ready():
+            turn["agenda"].next_step = "dispatch"
+            return {"agenda": turn["agenda"]}
+        details = related_tasks.program_details(turn["agenda"])
+        return {"reply": render_comparison(turn, cards, offer, details), "fact_candidates": state["facts"]}
     evidence = published_details(db, turn, cards)
     return {"reply": render_comparison(turn, cards, offer, evidence), "fact_candidates": company_facts.read(turn)}
 
@@ -353,7 +387,7 @@ def stored_cards(db, turn, url, exact=False):
     if source_mcp.enabled():
         from .catalog_workflow import read
 
-        rows = read(turn, "read_catalog", {}).rows
+        rows = state.get("catalogue", []) if (state := question_state(turn)) else read(turn, "read_catalog", {}).rows
         if exact:
             return [row.model_dump() for row in rows if row.url == url]
         by_url = {programs.program_url(row.url): row.model_dump() | {"date": ""} for row in rows}
@@ -382,7 +416,7 @@ def compare_links(db, turn, profile, links):
     for url in links:
         canonical = programs.program_url(url)
         if not canonical:
-            offer = competitors.read(url, turn["cfg"])
+            offer = question_offer(turn, url)
             if not offer:
                 return follow_link(db, turn, profile, url)
             continue
@@ -397,7 +431,7 @@ def compare_links(db, turn, profile, links):
                 if observations:
                     identified = {k: v for k, v in observations[0].items() if k not in {"price", "price_basis"}}
         if identified is None:
-            data = programs.read(db, canonical, turn["cfg"])
+            data = question_program(db, turn, canonical)
             if not data:
                 return follow_link(db, turn, profile, url)
             identified = {"url": canonical, "title": data["title"]}
@@ -411,7 +445,7 @@ def follow_link(db, turn, profile, raw):
     canonical = programs.program_url(raw)
     original = profile.get("program_question", {}).get("text") or turn["text"]
     if not canonical:
-        offer = competitors.read(raw, turn["cfg"])
+        offer = question_offer(turn, raw)
         compare_requested = re.search(r"сравн|compare|разниц|difference", turn["text"], re.IGNORECASE)
         if offer and compare_requested and (profile.get("options") or profile.get("chosen")):
             return compare(db, turn | {"profile": profile}, offer)
@@ -441,9 +475,11 @@ def follow_link(db, turn, profile, raw):
     matches = rows or stored_cards(db, turn, canonical)
     if matches:
         return confirm(turn, profile, matches, original)
-    if published := programs.read(db, canonical, turn["cfg"]):
+    if published := question_program(db, turn, canonical):
         card = {"url": canonical, "date": "", "title": published["title"], "schedule_unknown": True}
         return confirm(turn, profile, [card], original)
+    if question_state(turn) and turn["agenda"].next_step == "dispatch":
+        return {"agenda": turn["agenda"]}
     profile["program_question"] = {"unknown": True, "cards": [], "text": original + "\n" + raw if raw not in original else original}
     return request_detail(
         turn, profile, "Identify the unmatched program",
@@ -491,7 +527,9 @@ def answer(db, turn, profile, card, text):
                     "reply": translated(turn, "Сотрудник подтвердил: ", "A Viapol staff member confirmed: ") + evidence["text"],
                     "answer_basis": {"staff_confirmation": evidence["message"], "text": evidence["text"]}}
         return handoff(turn, profile, card_name(card) + "\n" + text)
-    data = programs.read(db, card["url"], turn["cfg"])
+    data = question_program(db, turn, card["url"])
+    if question_state(turn) and turn["agenda"].next_step == "dispatch":
+        return {"agenda": turn["agenda"]}
     name = card_name(card, turn["lang"])
     meal = official_meal(data) if data else None
     if meal == "extra" and MEAL.search(text):
