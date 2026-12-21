@@ -44,7 +44,8 @@ def request_details(turn, cards, after=()):
 
 def request_knowledge(turn, card, after=()):
     flow = turn["agenda"]
-    topic = knowledge.topic_for(turn["text"])
+    topic = next((task.arguments.get("question") for task in turn.get("tasks", [])
+                  if task.tool == "search_knowledge"), None)
     if (topic and card.get("date") and card.get("route") and turn["cfg"].get("knowledge_base")
             and knowledge.source_policy(turn["cfg"])
             and not card.get("cached") and "lookup_card" not in flow.evidence):
@@ -88,8 +89,10 @@ def execute(turn, task):
         state = turn["agenda"].evidence
         cfg = turn["cfg"]
         case = {"state": {"chosen": state["lookup_card"]}, "lang": turn["lang"]}
-        pending = knowledge.begin(cfg, case, task.arguments["question"])
-        if pending and state.get("resolved"):
+        pending = knowledge.begin(cfg, case, task.arguments["question"], turn=turn)
+        if pending and (state.get("resolved") or state.get("question") and not knowledge.same_departure(
+            turn["profile"].get("chosen") or {}, pending[0]
+        )):
             pending[0]["_from_options"] = True
         return pending, knowledge.read_initial(cfg, pending)
     raise ValueError("Unexpected supplemental task")
@@ -149,7 +152,7 @@ def combine(turn):
     state = flow.evidence
     cards = state["cards"]
     if flow.missing:
-        choices = [questions.card_name(c) + " " + c.get("start_time", "") for c in cards]
+        choices = [questions.card_name(c) for c in cards]
         return clarifications.ask(turn, "Resolve the departure before looking up meeting details",
                                   evidence=" / ".join(choices[:6]))
     result = {"fact_candidates": state["facts"]}
@@ -178,7 +181,7 @@ def combine(turn):
             if stamp := state.get("last_check"):
                 reply += tr(turn, " Последняя проверка — ", " Last checked on ") + stamp
     lookup = state.get("knowledge")
-    if knowledge.topic_for(turn["text"]) and (not lookup or not lookup[1][0]):
+    if "lookup_card" in state and (not lookup or not lookup[1][0]):
         reply += tr(turn, "\nДополнительные условия пока не подтверждены.",
                     "\nAdditional details have not been confirmed yet.")
     return result | {"reply": reply}

@@ -101,6 +101,7 @@ class Turn(TypedDict, total=False):
     actions: list
     continue_search: bool
     primary_answer: bool
+    substantive: bool
     answer_basis: dict
     telegram: bool
     model_messages: list[tuple[str, datetime]]
@@ -173,7 +174,7 @@ def limited_answer(state, flow):
     parts.append(tr(state, "Остальные сведения проверить не удалось. Сотрудник может помочь с уточнением.",
                     "I could not verify all the details. A member of staff can help."))
     return state | {"intent": "plan", "agenda": flow, "profile": profile, "cards": cards,
-                    "primary_answer": bool(program or cards),
+                    "substantive": bool(program or cards),
                     "reply": "\n".join(parts),
                     "actions": [{"text": tr(state, "Поговорить с сотрудником", "Talk to Viapol staff"),
                                  "action": "/staff"}]}
@@ -218,11 +219,13 @@ def reply_stream_configured(cfg):
 
 
 def _task(role, instruction):
+    from . import knowledge
+
     if role == "controller":
         return "controller"
     if instruction in (telegram_intent.INSTRUCTION, clarifications.INSTRUCTION):
         return "intent"
-    if instruction in (assessment.MATCH, assessment.EXPLAIN, assessment.VERIFY, assessment.CHECK_QUESTION):
+    if instruction in (assessment.MATCH, assessment.EXPLAIN, assessment.VERIFY, assessment.CHECK_QUESTION, knowledge.REVIEW):
         return "assessment"
     if instruction == catalog_workflow.TICKET_INSTRUCTION:
         return "semantic"
@@ -237,6 +240,7 @@ async def _call_model_async(settings, role, instruction, content, *, report=None
     model = settings["models"][role]["name"]
     started = monotonic()
     task = _task(role, instruction)
+    operation = task
     stage = "public_reply" if report else "question" if instruction == clarifications.INSTRUCTION else task
     if task == "assessment":
         stage = "semantic"
@@ -264,7 +268,7 @@ async def _call_model_async(settings, role, instruction, content, *, report=None
     elif not result or (report and result != content):
         _record(stage, model, started, "invalid_output")
         return None
-    elif task != "intent" and _task(role, instruction) != "assessment":
+    elif operation not in {"intent", "assessment"}:
         if task == "semantic":
             try:
                 catalog_workflow.TicketAssessment.model_validate_json(result, strict=True)

@@ -544,6 +544,16 @@ def remember_confirmation(db, case, text, message):
 
 
 def answer(db, turn, profile, card, text):
+    if state := question_state(turn):
+        from . import related_tasks
+
+        flow = turn["agenda"]
+        if "lookup_card" not in state:
+            related_tasks.request_knowledge(turn, card, list(flow.completed))
+            if flow.ready():
+                related_tasks.request_details(turn, [card], list(flow.completed))
+                flow.next_step = "dispatch"
+                return {"agenda": flow}
     condition = condition_kind(text)
     if condition and turn.get("case_id"):
         booking = turn.get("booking") if source_mcp.enabled() else db.execute("SELECT departure FROM bookings WHERE case_id=%s AND status!='cancelled'",

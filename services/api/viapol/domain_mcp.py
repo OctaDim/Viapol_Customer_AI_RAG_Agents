@@ -237,10 +237,12 @@ def build_app():
 
     @server.tool()
     async def search_knowledge(question: str, route: str, departure: DepartureDate, lang: str, ctx: Context) -> SearchResult:
-        """Look up supplemental information for a verified departure."""
+        """Ask a short, anonymous question on any relevant topic for a verified departure."""
         async def notify(progress, total, message):
             await ctx.report_progress(progress, total, message)
 
+        if not question.strip() or len(question) > 400 or any(c in question for c in "<>@") or "://" in question:
+            raise ToolError("Invalid supplemental question")
         query = Lookup.model_validate({"question": question, "route": route, "departure": departure, "lang": lang})
         return await knowledge_observation(await asyncio.to_thread(installation_settings), query, notify)
 

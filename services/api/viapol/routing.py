@@ -468,6 +468,7 @@ def publish_turn(db,c,text,cfg,turn,*,message_id=None):
         reply = facts if turn.get("company_reply") else reply + "\n\n" + facts
     question_only = p.get("pending_clarification", {}).get("question") == reply
     first_reply = (not question_only and not p.get("contact_offered") and turn.get("primary_answer", True)
+                   and turn.get("substantive", True)
                    and not turn.get("handoff") and turn.get("intent") not in {
                        "model_unavailable", "staff", "staff_question", "resume_assistant", "tour_choice",
                        "retired_selection",

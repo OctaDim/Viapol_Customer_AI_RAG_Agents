@@ -33,6 +33,8 @@ def test_comparison_seats_and_meeting(client, tools, monkeypatch, mode):
     wording = "Какой из двух выездов вам подходит?"
 
     def respond(role, data):
+        if "supplement" in data:
+            return {"index": 0, "quote": "Место сбора у вокзала.", "conflict": False, "relevant": True}
         if data.get("task"):
             return {"missing": ["preferred departure"], "question": wording}
         available = {tool["name"] for tool in data["available_tools"]}
@@ -138,9 +140,14 @@ def test_publication_keeps_both_approved_company_fact_and_departure_detail(clien
             "fragments": [{"route": "Несвиж", "departure": DAY, "text": "Meeting point at the station.",
                            "document_id": "DOC-22", "title": "internal.pdf"}]})
 
-    install(monkeypatch, lambda *_: {"intent": "company", "tasks": [
-        {"id": "company", "tool": "read_facts", "arguments": {}},
-        {"id": "meet", "tool": "search_knowledge", "arguments": {"question": "meeting point"}}]})
+    def respond(role, data):
+        if "supplement" in data:
+            return {"index": 0, "quote": "Meeting point at the station.", "conflict": False, "relevant": True}
+        return {"intent": "company", "tasks": [
+            {"id": "company", "tool": "read_facts", "arguments": {}},
+            {"id": "meet", "tool": "search_knowledge", "arguments": {"question": "meeting point"}}]}
+
+    install(monkeypatch, respond)
     monkeypatch.setattr(domain_mcp, "knowledge_observation", observe)
     send(1, "How long has Viapol been running tours and where is the meeting point for ours?")
     answer, = state(ident)[1]

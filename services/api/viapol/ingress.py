@@ -365,7 +365,7 @@ def defer_search(db, case, item, turn):
     """, (case["id"], item["created_at"], item["seq"], item["bot"])).fetchone()
     if not next_item or not assistant_free_form(case | {"state": turn["profile"]}, next_item):
         return False
-    result = {key: turn[key] for key in ("intent", "profile", "reply", "primary_answer", "cards", "actions", "card_evidence", "fact_candidates", "program_observation") if key in turn}
+    result = {key: turn[key] for key in ("intent", "profile", "reply", "primary_answer", "substantive", "cards", "actions", "card_evidence", "fact_candidates", "program_observation") if key in turn}
     db.execute("""
         UPDATE inbox SET event=event || jsonb_build_object('deferred_search', %s::jsonb) WHERE bot=%s AND seq=%s
     """, (Jsonb(result), item["bot"], item["seq"]))
@@ -552,7 +552,7 @@ def execute_dialogue(item, case, cfg, deferred, retry):
         pending = None if model_turn else knowledge.begin(cfg, context, item["work_text"])
         def on_interpretation(result):
             nonlocal pending
-            if pending is None and (result["intent"] == "program" or not use_context and result["intent"] == "company"):
+            if pending is None and not use_context and result["intent"] in ("program", "company"):
                 pending = knowledge.begin(cfg, context, item["work_text"])
             if result["intent"] in ("plan", "program_availability"):
                 acknowledge_preferences(case, context, item, earlier, result)
@@ -563,6 +563,22 @@ def execute_dialogue(item, case, cfg, deferred, retry):
             pending, (fragment, delayed) = result
         else:
             fragment, delayed = knowledge.read_initial(cfg, pending)
+        if pending and pending[0].get("_question"):
+            query = pending[0]
+            active = knowledge.active_departure(turn["profile"], query)
+            if (query["_context"] != turn.get("versions", {}).get("context")
+                    or not knowledge.same_departure(active, query)):
+                pending, fragment, delayed = None, None, False
+        if pending and pending[0].get("_question"):
+            query, future, _ = pending
+            if meal := turn.get("answer_basis", {}).get("published_meal"):
+                query["_published_meal"] = meal
+            if delayed:
+                budget = turn_limits.active.get()
+                future.review_reserved = bool(budget and not query.get("_failed") and budget.model())
+                future.review_budget = budget
+            elif fragment:
+                fragment = knowledge.review(cfg, query, future.result(), case_id, turn["reply"])
     after_publish = None
     handoff_key = context_key = None
     with store.connect() as db:

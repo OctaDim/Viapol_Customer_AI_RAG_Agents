@@ -155,6 +155,9 @@ When available_tools is present, propose useful tasks in a tasks array. Each ite
 {"id":"lookup","depends_on":[],"tool":"read_catalog","arguments":{}}. Use only advertised
 tools and their exact argument schemas. Dependencies are other task ids, never cycles.
 Leave unknown arguments to the API by omitting that task. Do not invent identifiers.
+If search_knowledge is available and supplemental facts could answer the question for a
+specific departure, propose it with just question: a short, anonymous question in the tourist's
+language. Any subject is allowed. Never include names, contacts, links or personal data.
 The API checks dates, prices and availability against the published timetable.
 References identify links by position only. Use compare when asked to contrast departures,
 including two links. Their number, dates, subjects and names do not change travel preferences.

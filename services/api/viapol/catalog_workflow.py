@@ -294,6 +294,8 @@ def evaluate(t):
             flow.sources[key] = [(value.source, value.checked_at)]
         elif tool == "read_facts":
             state["facts"] = value
+        elif tool == "search_knowledge":
+            state["knowledge"] = value
         flow.decide()
         if flow.next_step == "answer":
             flow.next_step = "program" if state.get("question") else "search"
