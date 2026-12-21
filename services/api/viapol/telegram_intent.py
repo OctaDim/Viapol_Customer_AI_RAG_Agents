@@ -39,6 +39,7 @@ class Interpretation(BaseModel):
     tasks: list[tool_plan.Proposal] = Field(default_factory=list)
     intent: Literal["plan", "staff", "compare", "program", "program_availability", "company", "move", "clarify"]
     route: str | None = None
+    program_detail: TravelPreference | None = None
     people: PositiveInt | None = None
     adults: PositiveInt | None = None
     children: Annotated[int, Field(ge=0)] | None = None
@@ -100,6 +101,9 @@ For trip queries specify requested_results independently of any tools needed:
   A destination, date, group size or seat check does not imply a question about contents.
   "Подберите экскурсию в Несвиж" is plan even when a date and two adults are specified.
 - Questions about itinerary or inclusions alone use program, requested_results ["program"].
+  If asking about one specific activity or feature, include program_detail with the
+  shortest exact phrase from the current question naming it. Do not include the
+  program title, a question or punctuation in this field. Omit it for general descriptions.
 - Only an explicit request for BOTH description and availability uses program_availability,
   requested_results ["program","availability"]. Example "What is included and are there
   two seats on Saturday?" These independent reads can run in parallel after identification.
@@ -240,6 +244,8 @@ def apply(reply, profile, today, routes, *, independent_profile=None, contact=No
               "same_search": data.same_search}
     if goals:
         result["requested_results"] = data.requested_results
+    if data.program_detail and intent == "program":
+        result["program_detail"] = data.program_detail
     if data.tour_choice:
         result["tour_choice"] = data.tour_choice
     return result

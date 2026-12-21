@@ -56,6 +56,9 @@ def definitions(t):
 
 def program_identity(t, catalogue=None):
     profile = t["profile"]
+    if not t.get("program_card") and (named := questions.named_cards(t)):
+        urls = {programs.program_url(card["url"]) for card in named}
+        return next(iter(urls)) if len(urls) == 1 else None
     route = profile.get("route", "").casefold()
     page = t.get("program_card") or t.get("program_context") or {}
     chosen = profile.get("chosen") or {}

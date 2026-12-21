@@ -160,6 +160,26 @@ def request_detail(turn, profile, task, offline_ru, offline_en):
     return {"profile": profile, "reply": translated(turn, offline_ru, offline_en)}
 
 
+def named_cards(turn):
+    """Resolve a title within visible options without changing the chosen departure."""
+    from .tour_choice import mentioned
+
+    profile = turn["profile"]
+    cards = [*profile.get("options", []), *profile.get("previous_options", [])]
+    if profile.get("chosen"):
+        cards.append(profile["chosen"])
+    titles = {}
+    for card in cards:
+        title = card.get("title", "").strip().casefold()
+        for key in (title, title.partition(",")[0].strip()):
+            if key:
+                titles.setdefault(key, []).append(card)
+    if not titles:
+        return []
+    names = mentioned(turn.get("text", ""), {name: name for name in titles})
+    return distinct_cards([card for name in names for card in titles[name]])
+
+
 def question(db, turn):
     profile = dict(turn["profile"])
     pending = profile.get("program_question", {})
@@ -185,6 +205,10 @@ def question(db, turn):
         )
     if direct := turn.get("program_card"):
         return answer(db, turn, profile, direct, text)
+    if not pending and (named := named_cards(turn)):
+        if len(named) == 1:
+            return answer(db, turn, profile, named[0], text)
+        return confirm(turn, profile, named, text)
     if pending:
         selected = selected_card(text, pending.get("cards", []))
         if selected:
@@ -476,6 +500,18 @@ def answer(db, turn, profile, card, text):
                 " A Viapol staff member will check whether the menu meets your request."))
         return {"profile": profile, "reply": name + reply, "answer_basis": {"program": card["url"], "published_meal": meal}}
     if data and not MEAL.search(text):
+        detail = turn.get("program_detail", "").casefold()
+        if detail and detail in text.casefold() and not card.get("schedule_unknown"):
+            paragraphs = [*data.get("description", []), *data.get("included", [])]
+            limit = turn["cfg"]["transport"]["message_characters"] - len(name) - 100
+            sentence = next((line for paragraph in paragraphs for line in re.split(r"(?<=[.!?])\s+|\n", paragraph)
+                             if detail in line.casefold() and len(line) <= limit), None)
+            if sentence:
+                reply = name + "\n" + sentence
+            else:
+                reply = name + translated(turn, "\nПо опубликованной программе подтвердить эту деталь не удалось.",
+                                          "\nI could not confirm that detail in the published program.")
+            return {"profile": profile, "reply": reply, "answer_basis": {"program": card["url"]}}
         excerpt = next(iter(data["description"]), "") or next(iter(data["included"]), "")
         if excerpt:
             reply = name + "\n" + excerpt[:turn["cfg"]["transport"]["message_characters"]-len(name)-100]

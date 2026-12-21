@@ -69,6 +69,7 @@ class Turn(TypedDict, total=False):
     message_id: int | None
     program_context: dict | None
     program_card: dict | None
+    program_detail: str
     card_evidence: dict
     fact_candidates: list
     company_reply: bool

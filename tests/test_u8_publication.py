@@ -237,3 +237,45 @@ def test_conflicting_ordinal_keeps_original_question(client, monkeypatch, channe
         reply = db.execute("SELECT body FROM messages WHERE author='ai' ORDER BY id DESC LIMIT 1").fetchone()["body"]
         assert "Мир" in reply and mir["date"] in reply
         assert ("lunch is included" if lang == "en" else "обед включён") in reply
+
+
+@pytest.mark.parametrize("language,title,detail", [
+    ("ru", "Белорусский калейдоскоп", "мастер-класс"),
+    ("en", "The Old Town", "workshop"),
+])
+def test_named_program_precedes_previous_selection_and_preserves_it(monkeypatch, language, title, detail):
+    from services.api.viapol import catalog_workflow, programs
+
+    other = CARD | {"title": title + ", 3 дня", "url": "https://viapol.by/another.htm"}
+    profile = {"chosen": CARD, "options": [other, CARD], "route": CARD["route"]}
+    turn = {"lang": language, "profile": profile, "text": f"«{title}» — {detail}?",
+            "program_detail": detail, "cfg": {"transport": {"message_characters": 4096}}}
+    reads = []
+
+    def read(db, url, cfg):
+        reads.append(url)
+        return {"description": ["Intro. " + detail + " (15:00). Other activities."], "included": []}
+
+    monkeypatch.setattr(programs, "read", read)
+    result = questions.question(None, turn)
+    assert reads == [other["url"]]
+    assert title in result["reply"] and detail in result["reply"] and "Intro" not in result["reply"]
+    assert catalog_workflow.program_identity(turn) == other["url"]
+    assert result["profile"]["chosen"] == CARD and profile["chosen"] == CARD
+    monkeypatch.setattr(programs, "read", lambda *_: {"description": ["Other activities."], "included": []})
+    result = questions.question(None, turn)
+    assert "Other activities" not in result["reply"]
+    assert ("подтвердить" if language == "ru" else "confirm") in result["reply"]
+
+
+def test_ambiguous_short_title_never_silently_uses_old_choice():
+    from services.api.viapol import catalog_workflow
+
+    alternatives = [CARD | {"title": "Путешествие по Беларуси, " + str(n) + " дня",
+                            "url": f"https://viapol.by/trip{n}.htm"} for n in (2, 3)]
+    turn = {"lang": "ru", "profile": {"chosen": CARD, "options": alternatives},
+            "text": "А что входит в «Путешествие по Беларуси»?"}
+    result = questions.question(None, turn)
+    assert len(result["actions"]) == 2
+    assert catalog_workflow.program_identity(turn) is None
+    assert result["profile"]["chosen"] == CARD
