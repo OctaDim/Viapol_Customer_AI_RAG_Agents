@@ -179,3 +179,45 @@ def test_dependencies_release_a_ready_task_while_an_unrelated_read_is_pending():
     finally:
         blocked.set()
         flow.close()
+
+
+def test_combined_reply_to_telegram_card_uses_its_program_and_early_progress(client, tools, monkeypatch):
+    from services.api.viapol import routing
+
+    configure_telegram_models()
+    with store.connect() as db:
+        case = store.channel_case(db, "telegram", "51", "ru")
+        card = dialogue._option(observation().rows[0].model_dump())
+        routing.publish_turn(db, case, "", store.config(db), {"profile": {"options": [card], "contact_offered": True},
+                                                            "reply": "Выезд", "cards": [card.copy()]})
+    base = "/internal/telegram/public"
+    for ident in (41, 42):
+        cmd = client.post(base + "/next").json()
+        receipt = {"lease": cmd["lease"], "message_id": ident}
+        assert client.post(f"{base}/{cmd['id']}/begin", json=receipt).json()["send"]
+        assert client.post(f"{base}/{cmd['id']}/ack", json=receipt).json()["sent"]
+    observed = []
+
+    def model(settings, role, instruction, content):
+        if role == "controller":
+            return "SAFE"
+        with store.connect() as db:
+            observed.append(db.execute("SELECT phase FROM inbox WHERE NOT done").fetchone()["phase"])
+        return json.dumps({"intent": "program_availability", "people": 2, "date_options": [{"start": DAY, "end": DAY}]})
+
+    monkeypatch.setattr(dialogue, "_call_model", model)
+    monkeypatch.setattr(dialogue.privacy, "entity_spans", lambda *args: [])
+    monkeypatch.setattr(domain_mcp, "catalog_for_period", lambda _: observation())
+    monkeypatch.setattr(domain_mcp, "published_program", lambda query: domain_mcp.ProgramObservation.model_validate({
+        "source": query.url, "checked_at": STAMP, "cached": False,
+        "data": {"title": "Несвиж", "included": ["Входной билет включён"], "description": []},
+    }))
+    incoming = update(501, 51, "Что входит и есть ли два места на субботу?")
+    incoming["message"]["reply_to_message"] = {"message_id": 42}
+    client.post(base + "/updates", json=incoming).raise_for_status()
+    assert observed == ["searching"]
+    with store.connect() as db:
+        body = db.execute("""
+            SELECT body FROM messages WHERE author='ai' AND primary_answer ORDER BY id DESC LIMIT 1
+        """).fetchone()["body"]
+        assert DAY in body and "Входной билет включён" in body and "хватает" in body

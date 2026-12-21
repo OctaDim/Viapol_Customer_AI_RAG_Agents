@@ -112,3 +112,24 @@ def test_absolute_website_timeout_with_continuous_data(monkeypatch):
     with pytest.raises(httpx.TimeoutException):
         site.read_schedule("https://viapol.by/schedule", .1)
     assert monotonic() - start < .35
+
+
+def test_result_arrived_in_time_while_graph_was_assessing_a_sibling(monkeypatch):
+    clock = [0.0]
+    monkeypatch.setattr(turn_limits, "monotonic", lambda: clock[0])
+    flow = agenda.Agenda.start({"cfg": {"timeouts": {"dialogue_data_seconds": 4, "dialogue_turn_seconds": 30}}})
+    try:
+        task = flow.add("read_catalog", {})
+        flow.dispatch(lambda _: "availability")
+        flow.pending[task.id].result(timeout=1)
+        clock[0] += 6
+        assert flow.receive() == task.id
+        assert flow.completed[task.id] == "availability"
+    finally:
+        flow.close()
+
+
+@pytest.mark.parametrize("goals", [["program", "departures"], ["program", "program"], ["availability", "departures"]])
+def test_invalid_goal_combinations_cannot_create_extra_actions(goals):
+    payload = {"intent": "plan", "requested_results": goals}
+    assert telegram_intent.apply(json.dumps(payload), {}, date.today(), {}) is None

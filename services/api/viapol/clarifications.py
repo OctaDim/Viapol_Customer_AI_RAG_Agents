@@ -2,6 +2,7 @@
 
 import json
 import re
+from time import monotonic
 from typing import Annotated
 
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints
@@ -74,7 +75,13 @@ def acceptable(turn, proposal):
 
 
 def ask(turn, reason, *, evidence="", prefix="", actions=None):
-    from .dialogue import _call_model, approved_fragments, unavailable_reply
+    from .dialogue import (
+        _call_model,
+        _record,
+        approved_fragments,
+        invalid_proposal,
+        unavailable_reply,
+    )
 
     case_context.check_active()
     proposal = turn.get("clarification")
@@ -88,15 +95,21 @@ def ask(turn, reason, *, evidence="", prefix="", actions=None):
         if safe is not None:
             content = json.dumps({"language": turn["lang"], "task": reason, "fragments": safe}, ensure_ascii=False)
             for role in ("primary", "fallback"):
+                started = monotonic()
                 reply = turn_limits.invoke(_call_model, turn["cfg"], role, INSTRUCTION, content)
                 if not reply:
                     continue
+                model = turn["cfg"]["models"][role]["name"]
                 try:
-                    proposal = Proposal.model_validate_json(reply)
+                    candidate = Proposal.model_validate_json(reply)
                 except ValueError:
+                    _record(role, model, started, invalid_proposal(reply))
                     continue
-                if turn.get("intent") == "tour_choice" and not acceptable(turn, proposal):
+                if not acceptable(turn, candidate):
+                    _record(role, model, started, "question_rejected")
                     continue
+                _record(role, model, started, "success")
+                proposal = candidate
                 break
     if proposal and acceptable(turn, proposal):
         fields = [proposal.question, *proposal.missing]

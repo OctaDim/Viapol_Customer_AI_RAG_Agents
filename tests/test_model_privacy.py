@@ -169,7 +169,7 @@ def audit_results(caplog):
     return [event["result"] for event in events]
 
 
-@pytest.mark.parametrize("model", ["synthetic-primary", "unsafe\napi_key=synthetic-credential"])
+@pytest.mark.parametrize("model", ["synthetic-primary", "1234:synthetic-not-a-model", "unsafe\napi_key=synthetic-credential"])
 def test_tainted_model_name_does_not_reach_log(monkeypatch, caplog, model):
     monkeypatch.setattr(privacy, "entity_spans", lambda *args: [])
     t = turn()

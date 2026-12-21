@@ -113,6 +113,12 @@ When available_tools is present, propose useful tasks in a tasks array. Each ite
 tools and their exact argument schemas. Dependencies are other task ids, never cycles.
 Leave unknown arguments to the API by omitting that task. Do not invent identifiers.
 The API checks dates, prices and availability against the published timetable.
+A referenced_program identifies the card being discussed. It does not imply a booking request.
+Return a minimal object, not a template. Omit all irrelevant fields entirely. No empty arrays or nulls outside the documented fields. Use JSON integers, never strings, for people, adults, children and duration_days. Only use party_sizes for at least two different ALTERNATIVE totals. Omit weekday when a calendar date is given. For example:
+"Find trips to Minsk on 2027-02-15 for two adults" -> {"intent":"plan","requested_results":["departures"],"route":"Minsk","people":2,"adults":2,"date_options":[{"start":"2027-02-15","end":"2027-02-15"}],"tasks":[{"id":"dates","tool":"read_catalog","arguments":{"start":"2027-02-15","end":"2027-02-15"},"depends_on":[]}]}
+"Что входит в экскурсию?" -> {"intent":"program","requested_results":["program"]}
+"Что входит и есть ли два места на субботу?" -> {"intent":"program_availability","requested_results":["program","availability"],"people":2,"weekday":"saturday"}
+Propose tasks only for advertised tools and known arguments. Never copy an example's names, numbers or dates.
 """.strip() + "\n" + clarifications.INSTRUCTION
 
 
@@ -192,7 +198,7 @@ def apply(reply, profile, today, routes, *, independent_profile=None, contact=No
             p["end"] = p["date_options"][0]["end"]
     intent = "staff" if data.intent == "move" else data.intent
     goals = set(data.requested_results)
-    if len(goals) != len(data.requested_results):
+    if len(goals) != len(data.requested_results) or (len(goals) > 1 and goals != {"program", "availability"}):
         return None
     if goals and intent in {"plan", "program", "program_availability"}:
         if "program" in goals:

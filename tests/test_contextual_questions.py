@@ -182,3 +182,28 @@ def test_ambiguity_must_be_present_in_current_message():
     turn = {"lang": "ru", "profile": {"people": 2}, "text": "В итоге трое"}
     assert not clarifications.acceptable(turn, proposal)
     assert clarifications.acceptable(turn | {"text": "Не уверен, двое или трое"}, proposal)
+
+
+def test_rejected_standalone_question_uses_backup_with_the_same_safe_context(monkeypatch):
+    from services.api.viapol import clarifications
+    from tests.test_model_privacy import turn
+
+    request = turn()
+    request.update(intent="plan", profile={"people": 2})
+    calls = []
+
+    def model(settings, role, instruction, content):
+        if role == "controller":
+            return "SAFE"
+        calls.append((role, content))
+        if role == "primary":
+            return json.dumps({"missing": ["people"], "question": "Сколько человек поедет?"})
+        return json.dumps({"missing": ["arrival"], "question": "К какому времени вы приедете?"})
+
+    monkeypatch.setattr(dialogue.privacy, "entity_spans", lambda *args: [])
+    monkeypatch.setattr(dialogue, "_call_model", model)
+    result = clarifications.ask(request, "Resolve arrival after a train connection")
+    assert [role for role, _ in calls] == ["primary", "fallback"]
+    assert calls[0][1] == calls[1][1]
+    assert result["profile"]["pending_clarification"]["missing"] == ["arrival"]
+    assert "приедете" in result["reply"]

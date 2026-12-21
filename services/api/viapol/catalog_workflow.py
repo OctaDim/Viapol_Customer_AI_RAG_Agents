@@ -57,7 +57,7 @@ def definitions(t):
 def program_identity(t, catalogue=None):
     profile = t["profile"]
     route = profile.get("route", "").casefold()
-    page = t.get("program_context") or {}
+    page = t.get("program_card") or t.get("program_context") or {}
     chosen = profile.get("chosen") or {}
     options = profile.get("options", [])
 
