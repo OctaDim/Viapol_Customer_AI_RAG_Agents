@@ -72,6 +72,7 @@ class Pair(Strict):
 
 class Observation(Strict):
     synthetic: Literal[True]
+    processing_limit: PositiveInt = Field(default=360, le=360)
     series: Literal["normal", "negative", "historical"]
     dialogue: PositiveInt
     turn: PositiveInt
@@ -263,7 +264,7 @@ def automatic(expected, obs):
     delivery = None if obs.deliveries is None else obs.deliveries == 1
     if delivery and obs.times.processing is None:
         delivery = None
-    limit = obs.times.processing is not None and obs.times.processing > 120
+    limit = obs.times.processing is not None and obs.times.processing > obs.processing_limit
     if obs.trace:
         steps = [s for a in obs.trace.attempts for s in a.steps]
         calls = [s for s in steps if s.kind == "call" and s.role != "controller"]
@@ -345,10 +346,11 @@ def metrics(rows):
                        "median": median(values) if values else None,
                        "p95": values[ceil(0.95 * len(values)) - 1] if values else None,
                        "max": max(values, default=None)}
-    for name, key, bound in (("first_second", "reaction", 1), ("absolute", "processing", 120),
+    for name, key, bound in (("first_second", "reaction", 1), ("absolute", "processing", 360),
                              ("within_45", "answer", 45), ("complex", "answer", 90)):
         sample = [r for r in valid if name != "complex" or r.expected.complex]
-        count = sum((v := getattr(r.observed.times, key)) is not None and v <= bound and
+        count = sum((v := getattr(r.observed.times, key)) is not None and
+                    v <= (r.observed.processing_limit if name == "absolute" else bound) and
                     (key != "answer" or r.observed.result in {"answer", "clarification"} and bool(r.observed.messages))
                     for r in sample)
         result[name] = rate(count, len(sample), 0.95 if bound == 45 else 1.0)

@@ -33,10 +33,11 @@ def deadline(settings, role, started):
     end = started + min(turn_limits.CEILINGS[key], limits[key])
     budget = turn_limits.active.get()
     if budget:
-        reserve = 0
-        if role != "fallback" and budget.remaining_models and configured(settings, "fallback"):
-            reserve = min(limits["llm_fallback_seconds"], budget.work_seconds() / 2)
-        end = min(end, monotonic() + budget.work_seconds(reserve=reserve))
+        # The start time fixes the phase even if setup crosses its boundary.
+        boundary = budget.finish_at if started < budget.finish_at or turn_limits.optional.get() else budget.save_at
+        if role == "primary" and budget.remaining_models and configured(settings, "fallback"):
+            boundary -= min(limits["llm_fallback_seconds"], max(0.0, boundary - started) / 2)
+        end = min(end, boundary)
     return end
 
 

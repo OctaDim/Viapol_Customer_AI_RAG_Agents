@@ -32,16 +32,16 @@ class TurnLimits(BaseModel):
     dialogue_parallel_reads: PositiveInt = Field(le=4)
     dialogue_repeats: NonNegativeInt = Field(le=1)
     dialogue_repairs: NonNegativeInt = Field(le=3)
-    dialogue_turn_seconds: PositiveInt = Field(le=120)
+    dialogue_turn_seconds: PositiveInt = Field(le=360)
     dialogue_data_seconds: PositiveInt = Field(le=60)
-    dialogue_save_seconds: PositiveInt = Field(le=5)
+    dialogue_save_seconds: PositiveInt = Field(le=60)
     dialogue_progress_seconds: PositiveInt = Field(le=15)
     dialogue_detail_seconds: PositiveInt = Field(le=30)
     dialogue_wait_seconds: PositiveInt = Field(le=60)
-    dialogue_finish_seconds: PositiveInt = Field(le=90)
-    llm_primary_seconds: PositiveInt = Field(le=30)
-    llm_fallback_seconds: PositiveInt = Field(le=30)
-    llm_privacy_controller_seconds: PositiveInt = Field(le=30)
+    dialogue_finish_seconds: PositiveInt = Field(le=240)
+    llm_primary_seconds: PositiveInt = Field(le=60)
+    llm_fallback_seconds: PositiveInt = Field(le=60)
+    llm_privacy_controller_seconds: PositiveInt = Field(le=60)
     viapol_website_seconds: PositiveInt = Field(le=10)
 
     @staticmethod
@@ -79,6 +79,15 @@ class Usage(BaseModel):
     blocked: bool = False
 
 
+def save_reserve(timeouts):
+    duration = capped(timeouts, "dialogue_turn_seconds")
+    reserve = capped(timeouts, "dialogue_save_seconds")
+    # Keep partial/legacy configurations with short turns usable.
+    if "dialogue_save_seconds" not in timeouts and duration < CEILINGS["dialogue_turn_seconds"]:
+        reserve = min(reserve, 5)
+    return min(reserve, duration / 10) if duration < 6 or reserve >= duration else reserve
+
+
 class Budget:
     def __init__(self, cfg, item=None):
         limits = cfg.get("itinerary", {})
@@ -89,9 +98,10 @@ class Budget:
         self.deadline = self.started + duration
         if item and "turn_remaining" in item:
             self.deadline = min(self.deadline, item["turn_remaining"] + item["started_at"])
-        self.write_reserve = min(capped(timeouts, "dialogue_save_seconds"), duration / 10 if duration < 6 else duration)
+        self.write_reserve = save_reserve(timeouts)
         self.turn_start = self.deadline - duration
-        self.finish_at = self.turn_start + capped(timeouts, "dialogue_finish_seconds")
+        self.save_at = self.deadline - self.write_reserve
+        self.finish_at = min(self.save_at, self.turn_start + capped(timeouts, "dialogue_finish_seconds"))
         self.data_duration = capped(timeouts, "dialogue_data_seconds")
         self.data_deadline: float | None = None
         self.item = item
@@ -122,11 +132,17 @@ class Budget:
     def work_seconds(self, reserve=0.0) -> float:
         return self.remaining_seconds(self.write_reserve + reserve)
 
+    def main_seconds(self):
+        return max(0.0, self.finish_at - monotonic())
+
     @property
     def finishing(self):
         return monotonic() >= self.finish_at
 
-    def data_seconds(self) -> float:
+    def data_seconds(self, *, mandatory=False) -> float:
+        boundary = self.save_at if mandatory else self.finish_at
+        if boundary <= monotonic():
+            self.stop("deadline" if not self.remaining_seconds() else "insufficient_time")
         with self.lock:
             if self.data_deadline is None:
                 self.data_deadline = monotonic() + self.data_duration
@@ -141,7 +157,7 @@ class Budget:
                               self.item["seq"], self.item["attempt_id"]))
                         if not updated.rowcount:
                             raise ValueError("Inactive data phase")
-            seconds = min(self.work_seconds(), self.data_deadline - monotonic())
+            seconds = min(boundary, self.data_deadline) - monotonic()
         if seconds <= 0:
             self.stop("deadline" if not self.remaining_seconds() else "insufficient_time")
         return seconds
@@ -176,9 +192,11 @@ class Budget:
         raise Reached(reason)
 
     def tool(self, name):
-        if self.remaining_seconds() <= 0:
-            self.stop("deadline")
         with self.lock:
+            if not self.remaining_seconds():
+                self.stop("deadline")
+            if (name not in MANDATORY and self.finishing) or (name not in WRITES and not self.work_seconds()):
+                self.stop("insufficient_time")
             if self.privacy_blocked and name != "read_case_context" and name not in WRITES:
                 self.stop("controller_refused")
             if not self.remaining_calls:
@@ -203,7 +221,7 @@ class Budget:
         with self.lock:
             if self.privacy_blocked:
                 return False
-            if not self.work_seconds():
+            if not self.work_seconds() or (optional.get() and self.finishing):
                 result = "deadline" if not self.remaining_seconds() else "insufficient_time"
                 diagnostics.record("graph", "", monotonic(), result, kind="action")
                 self.model_refused = True
@@ -311,6 +329,18 @@ def require_current_write(db, item):
         raise Reached()
 
 
+optional: ContextVar[bool] = ContextVar("optional_dialogue_work", default=False)
+
+
+@contextmanager
+def discretionary():
+    token = optional.set(True)
+    try:
+        yield
+    finally:
+        optional.reset(token)
+
+
 active: ContextVar[Budget | None] = ContextVar("dialogue_budget", default=None)
 
 
@@ -358,7 +388,7 @@ async def operation(name):
     elif name == "read_case_context":
         seconds = budget.work_seconds()
     else:
-        seconds = await asyncio.to_thread(budget.data_seconds)
+        seconds = await asyncio.to_thread(budget.data_seconds, mandatory=name in MANDATORY)
     async with bounded(seconds):
         # A cancelled to_thread(acquire) can take a slot after its caller has gone.
         while not budget.slots.acquire(blocking=False):
@@ -404,6 +434,8 @@ def candidates(call, settings, stage, instruction, content, *, reserve=0, check=
     request = content
     role = "primary"
     while True:
+        if stage == "intent" and budget.finishing:
+            return
         if check:
             check()
         if not budget.model(reserve):

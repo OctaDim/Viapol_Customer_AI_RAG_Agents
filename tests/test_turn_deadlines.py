@@ -189,8 +189,100 @@ def test_model_deadline_covers_entire_call_and_never_extends_the_turn(monkeypatc
     monkeypatch.setattr(model_transport, "monotonic", lambda: clock[0])
     monkeypatch.setattr(model_transport, "configured", lambda *_: True)
     with turn_limits.scope(cfg):
-        for elapsed in (0.0, 29.99, 30.0, 30.01):
+        for elapsed in (0.0, 59.99, 60.0, 60.01):
             clock[0] = elapsed
-            assert model_transport.deadline(cfg, role, 0.0) == 30
-        clock[0] = 111.0
-        assert model_transport.deadline(cfg, role, 111.0) == (115 if role == "fallback" else 113)
+            assert model_transport.deadline(cfg, role, 0.0) == 60
+        for started, boundary in ((239, 240), (240, 300), (297, 300), (300, 300), (301, 300)):
+            clock[0] = started
+            end = model_transport.deadline(cfg, role, started)
+            assert end <= boundary
+            if started < boundary:
+                assert end > started
+        assert model_transport.deadline(cfg, role, 239) <= 240
+
+
+def test_only_mandatory_work_at_phase_boundary(monkeypatch):
+    clock = [0.0]
+    monkeypatch.setattr(turn_limits, "monotonic", lambda: clock[0])
+    calls = []
+
+    def provider(*args):
+        calls.append(args[1])
+        return "ok"
+
+    with turn_limits.scope({}) as budget:
+        clock[0] = 239
+        assert budget.data_seconds() == 1
+        clock[0] = 240
+        for name in ("search_knowledge", "read_catalog", "read_program", "read_facts", "read_comparison"):
+            with pytest.raises(turn_limits.Reached):
+                budget.tool(name)
+        assert not list(turn_limits.candidates(provider, {}, "intent", "plan", "{}"))
+        assert not calls and budget.remaining_models == 16 and budget.remaining_calls == 12
+        budget.tool("recheck_departure")
+        assert list(turn_limits.candidates(provider, {}, "reply", "draft", "{}"))
+        assert list(turn_limits.candidates(provider, {}, "semantic", "verify", "{}"))
+        clock[0] = 300
+        assert not list(turn_limits.candidates(provider, {}, "reply", "draft", "{}"))
+        with pytest.raises(turn_limits.Reached):
+            budget.tool("read_case_context")
+        budget.tool("update_case_context")
+        clock[0] = 360
+        with pytest.raises(turn_limits.Reached, match="deadline"):
+            budget.tool("handoff_case")
+
+
+def test_new_phase_survives_retry_with_time_already_spent(monkeypatch):
+    clock = [1000.0]
+    monkeypatch.setattr(turn_limits, "monotonic", lambda: clock[0])
+    saved = {"started_at": 1000, "turn_remaining": 100, "event": {}, "work_text": "trip"}
+    with turn_limits.scope({}, saved) as resumed:
+        assert resumed.finishing and resumed.work_seconds() == 40
+        assert resumed.remaining_seconds() == 100
+    with turn_limits.scope({}) as fresh:
+        assert not fresh.finishing and fresh.remaining_seconds() == 360
+
+
+def test_discretionary_calls_stop_even_when_a_provider_fails_across_the_boundary(monkeypatch):
+    from services.api.viapol import knowledge, store
+
+    clock = [0.0]
+    monkeypatch.setattr(turn_limits, "monotonic", lambda: clock[0])
+    calls = []
+
+    def provider(settings, role, *args):
+        calls.append(role)
+        clock[0] = 240
+        return turn_limits.Failure("timeout")
+
+    cfg = store.local_defaults(include_local=False)
+    with turn_limits.scope(cfg) as budget:
+        clock[0] = 239
+        with turn_limits.discretionary():
+            assert not list(turn_limits.candidates(provider, cfg, "semantic", "extra", "{}"))
+        assert calls == ["primary"]
+        assert knowledge.begin({}, {}, "question") is None
+        assert budget.model() and budget.remaining_models == 14
+        with pytest.raises(turn_limits.Reached):
+            asyncio.run(domain_mcp.list_tools({"read_catalog"}, 10))
+
+
+def test_reserve_blocks_late_mcp_but_allows_a_single_commit(monkeypatch):
+    clock = [0.0]
+    monkeypatch.setattr(turn_limits, "monotonic", lambda: clock[0])
+
+    async def send(name):
+        async with turn_limits.operation(name):
+            return name
+
+    with turn_limits.scope({}) as budget:
+        clock[0] = 240
+        assert asyncio.run(send("recheck_departure")) == "recheck_departure"
+        clock[0] = 300
+        with pytest.raises(turn_limits.Reached):
+            asyncio.run(send("read_case_context"))
+        clock[0] = 359
+        assert asyncio.run(send("handoff_case")) == "handoff_case"
+        with pytest.raises(turn_limits.Reached):
+            asyncio.run(send("update_case_context"))
+        assert budget.remaining_calls == 10

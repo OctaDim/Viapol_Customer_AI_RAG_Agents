@@ -37,10 +37,10 @@ def test_openai_profile_is_importable_without_credentials(panel):
 def test_deadline_defaults_and_upgrade_preserve_existing_limits(panel):
     defaults = store.local_defaults(include_local=False)
     assert defaults["timeouts"].items() >= {
-        "llm_primary_seconds": 30, "llm_fallback_seconds": 30, "llm_privacy_controller_seconds": 30,
-        "dialogue_turn_seconds": 120, "dialogue_data_seconds": 60, "dialogue_save_seconds": 5,
+        "llm_primary_seconds": 60, "llm_fallback_seconds": 60, "llm_privacy_controller_seconds": 60,
+        "dialogue_turn_seconds": 360, "dialogue_data_seconds": 60, "dialogue_save_seconds": 60,
         "dialogue_progress_seconds": 15, "dialogue_detail_seconds": 30, "dialogue_wait_seconds": 60,
-        "dialogue_finish_seconds": 90,
+        "dialogue_finish_seconds": 240,
     }.items()
     with store.connect() as db:
         old = store.config(db)
@@ -52,7 +52,7 @@ def test_deadline_defaults_and_upgrade_preserve_existing_limits(panel):
     with TestClient(app) as restarted:
         current = restarted.get("/admin/config", auth=CHIEF).raise_for_status().json()["values"]
         assert current["timeouts"]["llm_primary_seconds"] == 29
-        assert current["timeouts"]["dialogue_turn_seconds"] == 120
+        assert current["timeouts"]["dialogue_turn_seconds"] == 360
         assert current["generation"] == defaults["generation"]
 
 
@@ -62,7 +62,9 @@ def test_model_limits_reject_bad_values_and_round_trip(panel):
         ("timeouts", "viapol_website_seconds", 0),
         ("timeouts", "llm_primary_seconds", 0), ("timeouts", "llm_fallback_seconds", -1),
         ("timeouts", "llm_privacy_controller_seconds", True), ("timeouts", "dialogue_data_seconds", 121),
-        ("timeouts", "dialogue_save_seconds", 120), ("timeouts", "dialogue_turn_seconds", 121),
+        ("timeouts", "dialogue_save_seconds", 61), ("timeouts", "dialogue_turn_seconds", 361),
+        ("timeouts", "dialogue_finish_seconds", 241), ("timeouts", "llm_primary_seconds", 61),
+        ("timeouts", "llm_fallback_seconds", 61), ("timeouts", "llm_privacy_controller_seconds", 61),
         ("timeouts", "dialogue_progress_seconds", 30), ("timeouts", "dialogue_wait_seconds", 29),
         ("itinerary", "dialogue_repairs", 4), ("itinerary", "dialogue_repeats", 2),
         ("itinerary", "dialogue_model_calls", 17), ("itinerary", "dialogue_mcp_calls", 13),

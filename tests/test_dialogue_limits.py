@@ -339,14 +339,16 @@ def test_privacy_stop_survives_lease_loss(client):
         assert retry.remaining_calls == 10
 
 
-def test_prioritize_finishing_at_90_seconds(monkeypatch):
+def test_prioritize_finishing_at_240_seconds(monkeypatch):
     from services.api.viapol import turn_limits
 
     clock = [0.0]
     monkeypatch.setattr(turn_limits, "monotonic", lambda: clock[0])
     budget = turn_limits.Budget(store.local_defaults(include_local=False))
     for when, finishing, work, remaining in (
-        (89.99, False, 25.01, 30.01), (90, True, 25, 30), (115, True, 0, 5), (120, True, 0, 0),
+        (90, False, 210, 270), (239.99, False, 60.01, 120.01), (240, True, 60, 120),
+        (240.01, True, 59.99, 119.99), (299.99, True, 0.01, 60.01), (300, True, 0, 60),
+        (300.01, True, 0, 59.99), (359.99, True, 0, 0.01), (360, True, 0, 0), (360.01, True, 0, 0),
     ):
         clock[0] = when
         assert budget.finishing is finishing
@@ -431,7 +433,8 @@ def test_retry_cannot_raise_original_limits_when_admin_changes_configuration(cli
     with store.connect() as db:
         cfg = store.config(db)
         cfg["itinerary"]["dialogue_model_calls"] = 1
-        cfg["timeouts"]["llm_fallback_seconds"] = 3
+        cfg["timeouts"].update(llm_fallback_seconds=3, dialogue_turn_seconds=120,
+                               dialogue_finish_seconds=90, dialogue_save_seconds=5)
         saved = ingress.held(db, item)
         turn_limits.begin_attempt(db, saved, cfg)
     with turn_limits.scope(cfg, saved) as initial:
@@ -448,9 +451,11 @@ def test_retry_cannot_raise_original_limits_when_admin_changes_configuration(cli
         assert not resumed.model()
         assert resumed.remaining_models == 0
         assert updated["timeouts"]["llm_fallback_seconds"] == 3
+        assert 119 < resumed.remaining_seconds() <= 120
+        assert resumed.finish_at == resumed.turn_start + 90 and resumed.write_reserve == 5
     with store.connect() as db:
         assert store.config(db)["itinerary"]["dialogue_model_calls"] == 16
-        assert store.config(db)["timeouts"]["llm_fallback_seconds"] == 30
+        assert store.config(db)["timeouts"]["llm_fallback_seconds"] == 60
 
 
 def test_recheck_timestamp_is_not_new_evidence_and_zero_repeats_allows_changed_proposal():
@@ -481,3 +486,34 @@ def test_privacy_stop_supersedes_partial_results():
     assert stopped["unavailable"] and not stopped["primary_answer"]
     assert stopped["actions"][0]["action"] == "staff-question:42"
     assert stopped["profile"]["fallback_question"] == 42
+
+
+def test_last_retry_wakes_before_deadline_and_does_not_claim_other_turn(client, monkeypatch):
+    from tests.test_case_context import incoming
+
+    item = incoming()
+    with store.connect() as db:
+        turn_limits.begin_attempt(db, ingress.held(db, item), store.config(db))
+        db.execute("""UPDATE inbox SET event=event || jsonb_build_object('dialogue_deadline',
+                       extract(epoch FROM clock_timestamp()) + 61)""")
+    timers = []
+    monkeypatch.setattr(ingress, "Timer", lambda delay, wake: timers.append((delay, wake)) or
+                        type("Timer", (), {"start": lambda self: None})(), raising=False)
+    ingress.fail(item)
+    assert len(timers) == 1
+    delay, wake = timers[0]
+    assert 0 < delay <= 1
+    assert not ingress.claim("public")
+    # Do not replace next_attempt: it fences this wake-up from a later cycle.
+    with store.connect() as db:
+        db.execute("SELECT pg_sleep(%s)", (delay,))
+    wake()
+    with store.connect() as db:
+        result = db.execute("SELECT done, attempts, event FROM inbox").fetchone()
+        assert result["done"] and result["attempts"] == 2
+        assert result["event"]["diagnostics"]["publication"]["result"] == "stopped"
+    second = incoming(2)
+    with store.connect() as db:
+        db.execute("UPDATE inbox SET attempt_id=NULL,attempt_until=NULL WHERE NOT done")
+    wake()
+    assert ingress.claim("public")["seq"] == second["seq"]

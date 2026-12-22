@@ -2,7 +2,7 @@
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from datetime import UTC, datetime
-from threading import Event, Thread
+from threading import Event, Thread, Timer
 from uuid import uuid4
 
 from psycopg.types.json import Jsonb
@@ -183,7 +183,7 @@ def bind_turn(db, case, bot, seq, text, *, posted_at=None):
     routing.public(db,case,"ai",note)
 
 
-def claim(bot, *, stream=None, case_id=None):
+def claim(bot, *, stream=None, case_id=None, retry_key=None):
     with store.connect() as db:
         cfg = store.config(db)["telegram_ingress"]
         # A targeted wake-up must observe a concurrent writer committing this
@@ -195,6 +195,7 @@ def claim(bot, *, stream=None, case_id=None):
                 SELECT i.* FROM inbox i
                 WHERE ((%s::text IS NULL AND i.bot IN ('web','public')) OR i.bot=%s)
                   AND NOT i.done AND NOT i.failed
+                  AND (%s::text IS NULL OR (i.seq=%s AND i.attempts=%s AND i.next_attempt=%s))
                   AND (%s::text IS NULL OR stream_key=%s)
                   AND (%s::bigint IS NULL OR case_id=%s)
                   AND (attempt_until IS NULL OR attempt_until<=now())
@@ -205,7 +206,8 @@ def claim(bot, *, stream=None, case_id=None):
                         OR (p.bot IN ('public','web') AND i.bot IN ('public','web') AND p.case_id=i.case_id)
                     ) AND (p.created_at,p.seq::numeric,p.bot)<(i.created_at,i.seq::numeric,i.bot))
                 ORDER BY i.created_at,i.seq::numeric LIMIT 1
-            """ + lock_clause, (bot,bot,stream,stream,case_id,case_id)).fetchone()
+            """ + lock_clause, (bot, bot, retry_key[0] if retry_key else None,
+                                   *(retry_key or (None, None, None)), stream, stream, case_id, case_id)).fetchone()
             if row is None:
                 return None
             if row["attempts"] < cfg["max_processing_attempts"]:
@@ -547,13 +549,13 @@ def execute(item):
         if not saved["turn_remaining"]:
             return stop_turn(db, case, saved, "deadline")
         retry = case_context.resume(db, case, saved) if source_mcp.enabled() else None
+        budget = turn_limits.Budget(cfg, saved)
+        if not retry and not budget.work_seconds():
+            return stop_turn(db, case, saved, "insufficient_time")
         if source_mcp.enabled():
-            budget = turn_limits.Budget(cfg, saved)
             required = 1 if retry or item["work_text"] == "/staff" and not deferred else 2 + int(budget.booking)
             if budget.remaining_calls < required:
                 return stop_turn(db, case, saved, "tool_limit")
-            if not retry and not budget.work_seconds():
-                return stop_turn(db, case, saved, "insufficient_time")
         if (assistant_free_form(case, item) or item["event"].get("callback_query")
                 or item["work_text"].startswith(("/staff", "pick:", "/fare ", "staff-question:"))
                 or item["bot"] == "web" and not item["work_text"].startswith("/")):
@@ -659,7 +661,7 @@ def execute_dialogue(item, case, cfg, deferred, retry):
                 query["_published_meal"] = meal
             if delayed:
                 budget = turn_limits.active.get()
-                future.review_reserved = bool(budget and not query.get("_failed") and budget.model())
+                future.review_reserved = bool(budget and not budget.finishing and not query.get("_failed") and budget.model())
                 future.review_budget = budget
             elif fragment:
                 fragment = knowledge.review(cfg, query, future.result(), case_id, turn["reply"])
@@ -764,17 +766,34 @@ def fail(item):
         if not row:
             return
         cfg=store.config(db)
-        record_failure(db, row, cfg, row["attempts"]>=cfg["telegram_ingress"]["max_processing_attempts"])
+        wake = record_failure(db, row, cfg, row["attempts"] >= cfg["telegram_ingress"]["max_processing_attempts"])
+    if wake:
+        # A second full Airflow interval may run past the save window. The
+        # durable row remains eligible for normal recovery after process loss.
+        delay, retry_key = wake
+        bot = row["bot"]
+        timer = Timer(delay, lambda: process_one(bot, retry_key=retry_key))
+        timer.daemon = True
+        timer.start()
 
 
 def record_failure(db, row, cfg, exhausted):
     unfinished.transition(db, row, "interrupted")
     diagnostics.action(db, row, "exhausted" if exhausted else "retry")
     limits=cfg["telegram_ingress"]
-    db.execute("""UPDATE inbox SET failed=%s,attempt_id=NULL,attempt_until=NULL,
-               next_attempt=now()+%s*interval '1 minute' WHERE bot=%s AND seq=%s""",
-               (exhausted,limits["recovery_interval_minutes"],row["bot"],row["seq"]))
+    event = row["event"]
+    latest = None
+    if not exhausted and "dialogue_deadline" in event:
+        latest = event["dialogue_deadline"] - turn_limits.save_reserve(event["dialogue_limits"])
+    scheduled = db.execute("""
+        UPDATE inbox SET failed=%s,attempt_id=NULL,attempt_until=NULL,
+            next_attempt=least(now()+%s*interval '1 minute', to_timestamp(%s))
+        WHERE bot=%s AND seq=%s
+        RETURNING next_attempt, extract(epoch FROM next_attempt-clock_timestamp()) AS delay
+    """, (exhausted, limits["recovery_interval_minutes"], latest, row["bot"], row["seq"])).fetchone()
     reply_stream.finish(db, row)
+    if latest is not None:
+        return max(0.0, float(scheduled["delay"])), (row["seq"], row["attempts"], scheduled["next_attempt"])
     if exhausted:
         catalog_progress.finish(db, row)
         failure_cycles.exhausted(db,row["bot"],row["seq"])
@@ -792,8 +811,8 @@ def record_failure(db, row, cfg, exhausted):
             routing.public(db,case,"system",text)
 
 
-def process_one(bot, *, stream=None, case_id=None):
-    item=claim(bot,stream=stream,case_id=case_id)
+def process_one(bot, *, stream=None, case_id=None, retry_key=None):
+    item = claim(bot, retry_key=retry_key) if retry_key else claim(bot, stream=stream, case_id=case_id)
     if not item:
         return {"processed": False}
     try:

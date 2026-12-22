@@ -1,18 +1,19 @@
 # Предлагаемые значения для испытаний MVP. Уточнить по результатам замеров.
 # Значения в секундах.
 [timeouts]
-# Абсолютные сроки с учётом получения последнего фрагмента.
-dialogue_turn_seconds = 120
+# До 240 с основная работа, до 300 с проверки и ответ, до 360 с сохранение.
+# Вызов модели вместе с последним фрагментом ограничен оставшимся временем этапа.
+dialogue_turn_seconds = 360
 dialogue_data_seconds = 60
-dialogue_save_seconds = 5
+dialogue_save_seconds = 60
 # С начала обработки реплики, без ожидания ответа туриста.
 dialogue_progress_seconds = 15
 dialogue_detail_seconds = 30
 dialogue_wait_seconds = 60
-dialogue_finish_seconds = 90
-llm_primary_seconds = 30
-llm_fallback_seconds = 30
-llm_privacy_controller_seconds = 30
+dialogue_finish_seconds = 240
+llm_primary_seconds = 60
+llm_fallback_seconds = 60
+llm_privacy_controller_seconds = 60
 viapol_website_seconds = 10
 telegram_api_seconds = 10
 airflow_api_seconds = 10

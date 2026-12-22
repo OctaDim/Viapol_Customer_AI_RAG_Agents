@@ -340,3 +340,14 @@ def test_saved_issue_identifies_the_failed_dimension_and_its_context(tmp_path):
     quality.save_regressions(destination, [quality.compare(expected(), obs, judge("intent"))])
     saved, = quality.load_regressions(destination)
     assert saved.issues == ["intent"] and saved.context == obs.context and saved.channel == obs.channel
+
+
+@pytest.mark.parametrize("limit,elapsed,passes", [(120, 121, False), (360, 121, True),
+                                                  (360, 360, True), (360, 360.01, False)])
+def test_absolute_metric_uses_the_observed_policy(limit, elapsed, passes):
+    obs = row(processing_limit=limit, times={"processing": elapsed, "answer": elapsed})
+    report = quality.compare(expected(complex=True), obs, judge())
+    metrics = quality.aggregate([report])["all"]
+    assert (report.checks["delivery"].status == "pass") is passes
+    assert metrics["absolute"]["passed"] is passes
+    assert metrics["complex"]["passed"] is False

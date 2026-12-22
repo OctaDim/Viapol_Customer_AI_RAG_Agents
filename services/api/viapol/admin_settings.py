@@ -77,7 +77,7 @@ def model_conflicts(cfg):
             if values.dialogue_data_seconds > values.dialogue_turn_seconds:
                 yield ("timeouts", "dialogue_data_seconds"), "Время на данные превышает общий срок обработки реплики"
             if values.dialogue_save_seconds > turn_limits.CEILINGS["dialogue_save_seconds"]:
-                yield ("timeouts", "dialogue_save_seconds"), "Резерв не должен превышать 5 секунд"
+                yield ("timeouts", "dialogue_save_seconds"), "Резерв не должен превышать 60 секунд"
             stages = ("dialogue_progress_seconds", "dialogue_detail_seconds",
                       "dialogue_wait_seconds", "dialogue_finish_seconds")
             for left, right in pairwise(stages):

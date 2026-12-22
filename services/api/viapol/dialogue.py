@@ -275,6 +275,7 @@ async def _call_model_async(settings, role, instruction, content, *, report=None
     return result
 
 
+@turn_limits.discretionary()
 def stream_public_reply(t, report):
     # A provider cannot add a claim or disclose another prompt in any published prefix.
     approved = t.get("reply", "")
@@ -325,7 +326,8 @@ async def _controllers_approve(settings, check, prepared, parallel):
 def approved_fragments(t, fragments, *, replacements=None, parallel=False, aliases=None, cards=()):
     settings = t["cfg"]
     budget = turn_limits.active.get()
-    if budget and budget.privacy_blocked:
+    if budget and (budget.privacy_blocked or not budget.work_seconds()
+                   or turn_limits.optional.get() and budget.finishing):
         return None
     if not settings["models"]["controller"]["name"] or not settings["models"]["primary"]["url"]:
         return None
@@ -397,6 +399,7 @@ def consult_model(t, missing):
     return None
 
 
+@turn_limits.discretionary()
 def interpret_telegram(t):
     from . import case_context
 
@@ -1100,7 +1103,8 @@ def build_graph(db, *, on_interpretation=None, on_reply=None):
                 result["reply"] = reasons + "\n\n" + reply
             if t["agenda"].budget.privacy_blocked:
                 return unavailable_reply(t)
-        if cards and pricing.basis_matters(p, cards) and not t.get("declined_clarification"):
+        if (cards and pricing.basis_matters(p, cards) and not t.get("declined_clarification")
+                and not t["agenda"].budget.finishing):
             question = clarifications.ask(t | {"profile": p, "clarification": None},
                                           "Clarify budget_basis for this group size")
             if question.get("asks_tourist"):

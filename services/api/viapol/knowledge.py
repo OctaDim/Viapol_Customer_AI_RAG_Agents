@@ -144,6 +144,7 @@ unverified promises, prices, availability, booking or tariff claims and conflict
 facts. If none is safe and useful, use index 0, empty quote, relevant false."""
 
 
+@turn_limits.discretionary()
 def review(cfg, query, items, case_id, reply, *, reserved=False):
     from . import assessment, dialogue
 
@@ -563,11 +564,15 @@ class KnowledgeFuture(Future):
         self.ready.set()
 
 
+@turn_limits.discretionary()
 def begin(cfg, case, text, *, turn=None):
     global _active_searches
     from . import source_mcp
     from .questions import ORDINAL, URL, choice_key
 
+    budget = turn_limits.active.get()
+    if budget and budget.finishing:
+        return None
     kb = cfg["knowledge_base"]
     policy = source_policy(cfg)
     if not policy:
@@ -593,6 +598,8 @@ def begin(cfg, case, text, *, turn=None):
         query["_context"] = turn.get("versions", {}).get("context")
     if chosen.get("url"):
         query["_departure_key"] = choice_key(chosen)
+    if budget and budget.finishing:
+        return None
     dispatched = monotonic()
     future = KnowledgeFuture()
     with _search_lock:
@@ -635,14 +642,14 @@ def read_initial(cfg, pending):
     short = cfg["timeouts"]["knowledge_base_initial_seconds"]
     budget = turn_limits.active.get()
     if budget:
-        short = min(short, budget.work_seconds())
+        short = min(short, budget.main_seconds())
     if isinstance(future, KnowledgeFuture) and future.external_started is None and not future.done():
         future.ready.wait(max(0, dispatched + short - monotonic()))
     actual = getattr(future, "external_started", None)
     start = max(dispatched, actual) if actual is not None else dispatched
     deadline = start + short
     if budget:
-        deadline = min(deadline, monotonic() + budget.work_seconds())
+        deadline = min(deadline, budget.finish_at)
     try:
         items = future.result(timeout=max(0, deadline - monotonic()))
         finished = getattr(future, "finished_at", None) or start
