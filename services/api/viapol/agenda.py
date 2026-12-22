@@ -91,10 +91,10 @@ class Agenda:
         return key
 
     @property
-    def program_versions(self):
+    def program_snapshots(self):
         from .domain_mcp import ProgramObservation
 
-        return {row.source: row.checked_at for row in self.completed.values()
+        return {row.source: row for row in self.completed.values()
                 if isinstance(row, ProgramObservation) and row.snapshot}
 
     def decide(self):

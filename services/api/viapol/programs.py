@@ -51,14 +51,25 @@ def current_versions(db, turn):
     versions = turn.get("program_versions")
     if not versions:
         return True
+    from .case_context import fingerprint
+
     # The program reader stores the observation before returning it. Lock
     # any later refresh out until the publication transaction is committed.
     rows = db.execute("""
-        SELECT url, checked FROM program_snapshots WHERE url=ANY(%s) ORDER BY url FOR SHARE
+        SELECT url, checked, data FROM program_snapshots WHERE url=ANY(%s) ORDER BY url FOR SHARE
     """, (list(versions),)).fetchall()
-    return len(rows) == len(versions) and all(
-        row["checked"] == datetime.fromisoformat(versions[row["url"]]) for row in rows
-    )
+    content = turn.get("program_content")
+    for row in rows:
+        url = row["url"]
+        checked = datetime.fromisoformat(versions[url])
+        # Older staged commands only have a timestamp. Concurrent readers may
+        # advance it safely only when the entire observed program still matches.
+        if content is None:
+            if row["checked"] != checked:
+                return False
+        elif row["checked"] < checked or content.get(url) != fingerprint(row["data"]):
+            return False
+    return len(rows) == len(versions)
 
 
 def cached_urls(db, urls):

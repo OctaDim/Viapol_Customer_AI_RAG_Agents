@@ -120,7 +120,8 @@ def test_unconfirmed_claim_reloads_exact_program_once(monkeypatch):
         result = assessment.explain(t, [card], {URL: data}, "Can I skip the walk?")
     assert reads == [("read_program", {"url": URL})]
     assert result == (["Walking is optional."], "primary")
-    assert t["agenda"].program_versions == {URL: "2031-12-25T12:00:00+03:00"}
+    assert list(t["agenda"].program_snapshots) == [URL]
+    assert t["agenda"].program_snapshots[URL].checked_at == "2031-12-25T12:00:00+03:00"
 
 
 def test_rejected_card_claim_can_be_corrected_before_ranking(monkeypatch):
@@ -144,3 +145,28 @@ def test_rejected_card_claim_can_be_corrected_before_ranking(monkeypatch):
         cards, _ = assessment.shortlist(t, [card], details, assessment.wishes(t))
     assert cards[0]["matches"][0]["answer"] == quote
     assert len(calls) == 2 and calls[-1]["correction"] == "unsupported_claim"
+
+
+def test_concurrent_reader_can_only_advance_timestamp_of_identical_content(client):
+    from services.api.viapol import agenda, domain_mcp, handoff_mcp
+
+    case = {"id": 1, "assignment_version": 1, "selection_version": 1, "mode": "ai", "state": {}}
+    item = {"seq": "1", "bot": "web", "attempt_id": "attempt"}
+    flow = agenda.Agenda.start(turn("en"))
+    record = domain_mcp.ProgramObservation.model_validate({
+        "source": URL, "checked_at": STAMP, "cached": False, "snapshot": True,
+        "data": {"title": "Trip", "description": ["Walking optional."], "included": ["Lunch"]}})
+    flow.completed["read_program"] = record
+    _, staged = handoff_mcp.prepare(case, item, {"agenda": flow}, False, None, None, False)
+    with store.connect() as db:
+        db.execute("INSERT INTO program_snapshots VALUES (%s,%s,%s)", (URL, STAMP, Jsonb(record.data.model_dump())))
+        assert programs.current_versions(db, staged.turn)
+        db.execute("UPDATE program_snapshots SET checked=checked+interval '1 second'")
+        assert programs.current_versions(db, staged.turn)
+        db.execute("UPDATE program_snapshots SET data=jsonb_set(data,'{included}','[]')")
+        assert not programs.current_versions(db, staged.turn)
+        db.execute("UPDATE program_snapshots SET checked=%s", (STAMP,))
+        assert not programs.current_versions(db, staged.turn)
+        db.execute("UPDATE program_snapshots SET checked=checked-interval '1 second',data=%s",
+                   (Jsonb(record.data.model_dump()),))
+        assert not programs.current_versions(db, staged.turn)

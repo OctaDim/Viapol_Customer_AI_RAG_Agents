@@ -241,3 +241,28 @@ def test_assessment_cannot_forward_unscreened_presentation_metadata(monkeypatch)
                         [{"url": URL, "date": DAY}], {URL: {"checked_at": STAMP}},
                         [condition], ["Прогулка по парку."])
     assert all("закрытая метка" not in text for text in sent)
+
+
+@pytest.mark.parametrize("clarify", [True, False])
+def test_uncertain_wish_preserves_independent_validated_changes(client, tools, monkeypatch, clarify):
+    ident, send = channel_session(client, "pwa", "en")
+    with store.connect() as db:
+        db.execute("UPDATE cases SET state=%s WHERE id=%s",
+                   (Jsonb({"duration_days": 2, "special_conditions": "avoid stairs"}), ident))
+
+    def respond(role, payload):
+        if "registry" in payload:
+            return {"supported": False, "clarify": clarify, "duplicates": []}
+        return {"intent": "plan", "message_language": "en", "clear": ["duration_days"],
+                "people": 3, "budget": {"amount": "215", "currency": "BYN", "basis": "person"},
+                "date_options": [{"start": "2032-10-04", "end": "2032-10-04"}],
+                "earliest_departure": "11:15", "condition_edits": [{"op": "remove", "target": 1}]}
+
+    install(monkeypatch, respond)
+    send(1, "Three people, 4 October 2032 after 11:15. Up to 215 BYN each, any duration. Perhaps stairs are OK.")
+    profile, replies = state(ident)
+    assert profile["special_conditions"] == "avoid stairs" and profile["unresolved_condition"]
+    assert profile.get("people") == 3 and "duration_days" not in profile
+    assert profile["budget"] == {"amount": "215", "currency": "BYN", "basis": "person"}
+    assert profile["start"] == profile["end"] == "2032-10-04" and profile["earliest_departure"] == "11:15"
+    assert len(replies) == 1 and replies[0].endswith("?") and not profile.get("options")

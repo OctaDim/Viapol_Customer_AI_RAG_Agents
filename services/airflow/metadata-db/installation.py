@@ -18,7 +18,6 @@ from sqlalchemy.engine import make_url
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.pool import NullPool
 
-
 STATE = Path("/opt/airflow/state")
 IDENTITY_FILE = "metadata-installation.json"
 MARKER = "public.viapol_airflow_installation"

@@ -122,3 +122,68 @@ def test_delayed_web_input_cannot_revert_interface(client, tools, monkeypatch):
     }).is_success
     assert snapshot(ident)["lang"] == "en"
     assert state(ident)[0]["communication_lang"] == "ru"
+
+
+@pytest.mark.parametrize("channel", ["pwa", "widget"])
+def test_legacy_web_switch_is_honored_until_explicit_control(client, tools, monkeypatch, channel):
+    ident, headers = new_session(client, channel, "ru")
+    install(monkeypatch, lambda *_: {"intent": "company", "message_language": "ru"})
+
+    def send(lang, text="Сколько лет работает компания?", **fields):
+        data = {"case": ident, "lang": lang, "text": text, "operation": str(uuid4()), **fields}
+        response = client.post("/v1/messages", headers=headers, json=data)
+        assert response.is_success
+        return data
+
+    send("en", "/en")
+    assert snapshot(ident)["lang"] == "ru"
+    original = send("en")
+    history = client.get("/v1/history", headers=headers).json()
+    assert history["lang"] == "en"
+    assert state(ident)[0]["communication_lang"] == "ru"
+    send("ru")
+    assert snapshot(ident)["lang"] == "ru"
+    # Already accepted before a language change. A retry cannot change it back.
+    duplicate = client.post("/v1/messages", headers=headers, json=original)
+    assert duplicate.is_success
+    assert snapshot(ident)["lang"] == "ru"
+    # Even an explicit selection of the current language takes precedence.
+    control = {"case": ident, "lang": "ru"}
+    for _ in range(2):
+        response = client.post("/v1/language", headers=headers, json=control)
+        assert response.json() == control
+    send("en")
+    assert snapshot(ident)["lang"] == "ru"
+
+
+def test_queued_before_first_session_cannot_change_current_interface(client, tools, monkeypatch):
+    ident, headers = new_session(client, "widget", "en")
+    install(monkeypatch, lambda *_: {"intent": "company", "message_language": "ru"})
+    data = {"case": ident, "lang": "ru", "operation": str(uuid4()), "text": "Сколько лет компании?",
+            "separate_language": True}
+    malformed = client.post("/v1/messages", headers=headers, json=data | {"separate_language": "true"})
+    assert malformed.status_code == 422
+    accepted = client.post("/v1/messages", headers=headers, json=data)
+    assert accepted.is_success
+    changed = client.post("/v1/messages", headers=headers, json=data | {"separate_language": False})
+    assert changed.status_code == 409
+    assert snapshot(ident)["lang"] == "en"
+    assert state(ident)[0]["communication_lang"] == "ru"
+
+
+def test_interface_receipt_is_not_a_tourist_message(client, tools):
+    ident, headers = new_session(client, "pwa", "ru")
+    for lang in ("en", "ru", "en"):
+        response = client.post("/v1/language", headers=headers, json={"case": ident, "lang": lang})
+        assert response.is_success
+    with store.connect() as db:
+        [control] = db.execute("SELECT operation FROM web_operations WHERE case_id=%s", (ident,))
+    operation = str(control["operation"])
+    receipt = client.get(f"/v1/messages/{operation}?case={ident}", headers=headers)
+    assert receipt.json() == {"accepted": False}
+    conflict = client.post("/v1/messages", headers=headers, json={
+        "case": ident, "lang": "ru", "operation": operation, "text": "Какой маршрут?",
+    })
+    assert conflict.status_code == 409
+    history = client.get("/v1/history", headers=headers).json()
+    assert history["lang"] == "en" and history["messages"] == []

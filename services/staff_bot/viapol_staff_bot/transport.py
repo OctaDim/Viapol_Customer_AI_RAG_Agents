@@ -5,8 +5,22 @@ import httpx
 from aiogram import Bot
 from aiogram.client.session.aiohttp import AiohttpSession
 from aiogram.client.telegram import TelegramAPIServer
-from aiogram.exceptions import ClientDecodeError, TelegramAPIError, TelegramBadRequest, TelegramForbiddenError, TelegramNetworkError, TelegramServerError
-from aiogram.methods import AnswerCallbackQuery, CreateForumTopic, EditMessageText, PinChatMessage, SendMessage, SendPhoto
+from aiogram.exceptions import (
+    ClientDecodeError,
+    TelegramAPIError,
+    TelegramBadRequest,
+    TelegramForbiddenError,
+    TelegramNetworkError,
+    TelegramServerError,
+)
+from aiogram.methods import (
+    AnswerCallbackQuery,
+    CreateForumTopic,
+    EditMessageText,
+    PinChatMessage,
+    SendMessage,
+    SendPhoto,
+)
 from aiogram.types import BotCommand, BotCommandScopeAllPrivateChats
 
 from .settings import load

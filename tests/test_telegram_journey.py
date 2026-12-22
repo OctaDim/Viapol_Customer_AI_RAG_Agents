@@ -2,13 +2,14 @@
 import os
 import unittest
 from concurrent.futures import ThreadPoolExecutor
-from datetime import date,timedelta
+from datetime import date, timedelta
 from unittest.mock import patch
 from uuid import uuid4
 
 import pytest
 from fastapi.testclient import TestClient
 from psycopg.types.json import Jsonb
+
 from services.api.viapol import store
 from services.api.viapol.app import app
 from tests.test_telegram_isolation import fake_telegram_model
@@ -30,8 +31,8 @@ class TelegramJourney(unittest.TestCase):
     def run_journey(self):
         day=(date.today()+timedelta(days=10)).isoformat()
         rows = [
-            dict(key=str(i), date=day, price='180 BYN', seats='5', route=route, title=route+' '+str(i),
-                 start_time='08:45', photo='', url=f'https://viapol.by/test-{i}.htm', cached=False, checked=day)
+            {'key': str(i), 'date': day, 'price': '180 BYN', 'seats': '5', 'route': route, 'title': route+' '+str(i),
+                 'start_time': '08:45', 'photo': '', 'url': f'https://viapol.by/test-{i}.htm', 'cached': False, 'checked': day}
             for i, route in enumerate(['Несвиж']*3+['Мир']*3, 1)
         ]
         with (patch('services.api.viapol.catalog.refresh', return_value=rows),
@@ -69,9 +70,10 @@ class TelegramJourney(unittest.TestCase):
                         ack['message_id']=1000+cmd['id']
                     post(path+'/ack',ack);sent.append(cmd)
                 return sent
-            from services.api.viapol import jobs
             from datetime import datetime
             from zoneinfo import ZoneInfo
+
+            from services.api.viapol import jobs
             with store.connect() as db:
                 cfg=store.config(db)
                 today=datetime.now(ZoneInfo(cfg['work_calendar']['timezone'])).date()

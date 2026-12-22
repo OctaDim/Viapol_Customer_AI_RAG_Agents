@@ -982,3 +982,61 @@ def test_switch_changes_controls_only(browser, web_servers, channel, width):
         expect(view.locator("#history article.ai")).to_have_count(1)
         assert switches == [{"lang": "en", "case": 100}] and len(fixture.calls) == 1
         assert view.locator("body").evaluate("el => el.scrollWidth <= el.clientWidth")
+
+
+@pytest.mark.parametrize("channel,width", [("widget", 390), ("pwa", 1440)])
+@pytest.mark.parametrize("scenario", ["expired", "rejected", "wrong_case", "superseded"])
+def test_queued_send_waits_for_current_language_receipt(browser, web_servers, channel, width, scenario):
+    from playwright.sync_api import expect
+
+    fixture = ApiFixture()
+    switches = []
+    with browser.new_context(service_workers="block", viewport={"width": width, "height": 850}) as context:
+        fixture.install(context)
+
+        def hold_switch(route):
+            if route.request.method == "OPTIONS":
+                return fixture.handle(route, route.request)
+            switches.append(route)
+
+        context.route("**/v1/language", hold_switch)
+        context.route("**/v1/events?*", lambda route: None)
+        page, view = open_website(context, web_servers, channel)
+        send_text(view, "Ваше сообщение", "Отправить", "Какие есть поездки?")
+        expect(view.locator("#history article.ai")).to_have_count(1)
+        with page.expect_request("**/v1/language"):
+            view.locator("#lang").select_option("en")
+        with page.expect_response("**/v1/messages/*") as receipt:
+            send_text(view, "Your message", "Send", "What about weekends?")
+        receipt.value.finished()
+        expect(view.locator("#pending")).to_contain_text("What about weekends?")
+        assert len(fixture.attempts) == 1
+        first = switches[0]
+        first_choice = {"lang": "en", "case": 100}
+        assert first.request.post_data_json == first_choice
+        headers = {"Access-Control-Allow-Origin": "*"}
+        if scenario == "expired":
+            page.clock.set_fixed_time(datetime.now(ZoneInfo("UTC")) + timedelta(days=2))
+            first.fulfill(json=first_choice, headers=headers)
+            expect(view.locator("#status")).to_contain_text("Please enter it again")
+            expect(view.locator("#pending article")).to_have_count(0)
+            assert len(fixture.attempts) == 1
+            return
+
+        with page.expect_request("**/v1/language", timeout=8000):
+            if scenario == "superseded":
+                view.locator("#lang").select_option("ru")
+                first.fulfill(json=first_choice, headers=headers)
+            elif scenario == "wrong_case":
+                first.fulfill(json=first_choice | {"case": 101}, headers=headers)
+            else:
+                first.fulfill(json={}, status=503, headers=headers)
+        expect(view.locator("#pending")).to_contain_text("What about weekends?")
+        assert len(fixture.attempts) == 1
+        latest = switches[1]
+        selected = "ru" if scenario == "superseded" else "en"
+        assert latest.request.post_data_json == {"lang": selected, "case": 100}
+        latest.fulfill(json=latest.request.post_data_json, headers=headers)
+        expect(view.locator("#history")).to_contain_text("What about weekends?")
+        expect(view.locator("#pending article")).to_have_count(0)
+        assert len(fixture.attempts) == 2 and fixture.calls[1]["separate_language"] is True

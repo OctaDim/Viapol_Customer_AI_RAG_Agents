@@ -281,3 +281,62 @@ def test_each_new_live_defect_becomes_a_checked_regression(tmp_path):
     assert len(entries) == 1
     assert entries[0].expected == expected()
     assert entries[0].question == failure.observed.question
+
+
+def test_concurrent_failures_with_different_causes_require_review():
+    report = quality.compare(expected(), row(tasks=[]), judge("intent"))
+    assert report.checks["intent"].status == "open"
+    assert report.automatic["intent"].reason == "missing_task"
+    assert report.semantic["intent"].reason == "wrong_subject"
+    assert quality.metrics([report])["wrong_subject"]["passed"] is None
+
+
+def test_explicit_comparison_can_identify_incompatible_departures_without_recommending_them():
+    condition = "без музеев"
+    matrix = [{"condition": condition, "departure": "А", "status": "contradicted",
+               "evidence": {"text": "Включено посещение музея", "source": 1}}]
+    case = row(departures=["А"], recommended=[], sources=["Включено посещение музея"], matrix=matrix)
+    assert quality.automatic(expected(conditions=[condition]), case)["matrix"].status == "pass"
+    case = row(departures=["А"], recommended=["А"], sources=case.sources, matrix=matrix)
+    assert quality.automatic(expected(conditions=[condition]), case)["matrix"].status == "fail"
+    with pytest.raises(ValidationError):
+        row(departures=["А"], recommended=["Б"])
+
+
+def test_protocol_contains_practical_constraints_as_well_as_basic_fields():
+    from tests import quality_protocol
+
+    protocol = quality_protocol.scenarios()
+    assert all(s.expected.conditions or s.expected.optional_conditions for s in protocol if not s.expected.original)
+    assert "участие в лепке" in protocol[0].expected.conditions
+    assert "поезд" in next(s.expected.optional_conditions for s in protocol
+                          if s.expected.original == 17 and s.turn == 2)
+    assert "помещения" in next(s.expected.optional_conditions for s in protocol
+                               if s.expected.original == 20 and s.turn == 1)
+
+
+def test_complete_series_must_prove_original_order_and_sufficient_repetitions():
+    from tests import quality_protocol
+    from tests.test_diagnostic_statistics import sample
+
+    history = sample()[1]
+    reports = []
+    for scenario in quality_protocol.scenarios():
+        goal = expected(original=scenario.expected.original, complex=scenario.expected.complex)
+        goal.interface = scenario.expected.interface
+        goal.language = scenario.expected.language
+        obs = row(dialogue=scenario.dialogue, turn=scenario.turn, channel=scenario.channel,
+                  question=scenario.question, interface=goal.interface, language=goal.language, trace=history)
+        reports.append(quality.compare(goal, obs, judge()))
+    assert quality.acceptance(reports)["ready"]
+    assert not quality.acceptance(reports[1:])["ready"]
+    assert not quality.acceptance(reports[:-1])["ready"]
+    assert not quality.acceptance(reports[4:10] + reports[:4] + reports[10:])["ready"]
+
+
+def test_saved_issue_identifies_the_failed_dimension_and_its_context(tmp_path):
+    destination = tmp_path / "issues.json"
+    obs = row(context=["Обсуждали работу гончара"], channel="widget")
+    quality.save_regressions(destination, [quality.compare(expected(), obs, judge("intent"))])
+    saved, = quality.load_regressions(destination)
+    assert saved.issues == ["intent"] and saved.context == obs.context and saved.channel == obs.channel

@@ -9,7 +9,6 @@ from psycopg.rows import dict_row
 from sqlalchemy import create_engine
 from sqlalchemy.pool import NullPool
 
-
 DIRECTORY = Path(__file__).resolve().parents[1] / "migrations"
 
 

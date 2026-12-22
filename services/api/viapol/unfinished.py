@@ -145,9 +145,12 @@ def finish(db, item, turn, message):
         work.program_url = url
     if message:
         work.published.append(message)
+    pending_details = "compare" in turn.get("completed_parts", [])
+    if pending_details:
+        work.parts["program"] = "waiting"
     if turn.get("unavailable") or turn.get("interrupted"):
         work.state = "partial" if turn.get("completed_parts") else "interrupted"
-    elif turn.get("asks_tourist") and not turn.get("cards"):
+    elif turn.get("asks_tourist") and (pending_details or not turn.get("cards")):
         work.state = "clarification"
     else:
         work.state = "completed"

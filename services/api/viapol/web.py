@@ -5,7 +5,7 @@ import secrets
 from datetime import datetime
 from typing import Annotated, Literal, NamedTuple
 from urllib.parse import urlsplit
-from uuid import UUID
+from uuid import NAMESPACE_URL, UUID, uuid5
 
 from fastapi import (
     APIRouter,
@@ -16,7 +16,7 @@ from fastapi import (
     Query,
     Request,
 )
-from pydantic import BaseModel, ConfigDict, Field, JsonValue
+from pydantic import BaseModel, ConfigDict, Field, JsonValue, StrictBool
 from starlette.responses import StreamingResponse
 
 from . import (
@@ -46,6 +46,7 @@ class Input(BaseModel):
 
     text: str = Field(min_length=1, max_length=4000)
     lang: Literal["ru", "en"]
+    separate_language: StrictBool = False
     operation: UUID
     case: int | None = Field(default=None, ge=1)
     context: str | None = Field(default=None, max_length=2048)
@@ -204,18 +205,30 @@ def known_program_context(db, context):
     return result[0] if len(result) == 1 else None
 
 
+def language_operation(key: BrowserAccess, case_id: int) -> UUID:
+    # A single case-scoped receipt marks the move from legacy message-based switches.
+    return uuid5(NAMESPACE_URL, f"/v1/language/{key.identity}/{case_id}")
+
+
 @router.post("/language", response_model=InterfaceLanguage)
 def language(body: InterfaceLanguage, key: BrowserKey):
     with store.connect() as db:
         case = case_for(db, key, body.case, lock=True)
+        db.execute("""
+            INSERT INTO web_operations VALUES (%s,%s,%s)
+            ON CONFLICT (case_id,operation) DO NOTHING
+        """, (body.case, language_operation(key, body.case), store.digest(body.model_dump_json())))
         if body.lang != case["lang"]:
             db.execute("UPDATE cases SET lang=%s WHERE id=%s", (body.lang, case["id"]))
     return body
 
 
 def digest_input(body):
-    # Keep the final null for receipts issued before removal of the manual mode.
-    return store.digest(json.dumps([body.text, body.lang, body.context, None], ensure_ascii=False))
+    # Keep the old payload (including the retired manual-mode slot) for legacy retries.
+    payload = [body.text, body.lang, body.context, None]
+    if body.separate_language:
+        payload.append(True)
+    return store.digest(json.dumps(payload, ensure_ascii=False))
 
 
 @router.post("/messages", response_model=AcceptedMessage)
@@ -225,6 +238,9 @@ def send(body: Input, background: BackgroundTasks, key: BrowserKey):
     with store.connect() as db:
         case = case_for(db, key, body.case, lock=True)
         case_id = case["id"]
+        switch = language_operation(key, case_id)
+        if body.operation == switch:
+            raise HTTPException(409, "Reserved operation")
         fingerprint = digest_input(body)
         new = db.execute("""
             INSERT INTO web_operations VALUES (%s,%s,%s)
@@ -237,6 +253,13 @@ def send(body: Input, background: BackgroundTasks, key: BrowserKey):
                 raise HTTPException(409, "Operation already has another payload")
         else:
             hint = routing.language_hint(body.text.strip())
+            # A pre-upgrade tab sends its UI choice alongside text. Once the switch
+            # endpoint has been used, even delayed legacy messages cannot undo it.
+            if not body.separate_language and not hint and body.lang != case["lang"] and not db.execute(
+                "SELECT 1 FROM web_operations WHERE case_id=%s AND operation=%s", (case_id, switch)
+            ).fetchone():
+                db.execute("UPDATE cases SET lang=%s WHERE id=%s", (body.lang, case_id))
+                case["lang"] = body.lang
             context = known_program_context(db, body.context) if not hint and case["origin_channel"] == "widget" else None
             ingress.accept_web(db, case, body.text.strip(), case["lang"], context,
                                operation=body.operation, identity=key.identity)
@@ -249,6 +272,8 @@ def send(body: Input, background: BackgroundTasks, key: BrowserKey):
 def message_status(operation: UUID, key: BrowserKey, case: int | None = None):
     with store.connect() as db:
         current = case_for(db, key, case)
+        if operation == language_operation(key, current["id"]):
+            return {"accepted": False}
         accepted = db.execute("SELECT 1 FROM web_operations WHERE case_id=%s AND operation=%s",
                               (current["id"], operation)).fetchone()
     return {"accepted": bool(accepted)}

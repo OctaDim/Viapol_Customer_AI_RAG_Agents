@@ -53,6 +53,26 @@ def test_sensitive_public_homonyms_stay_private(recognizers):
         assert not any(word in safe for word in ("Мир", "Минск", "Minsk", "Trinity", "Речная"))
 
 
+@pytest.mark.parametrize(("lang", "name", "text"), [
+    ("ru", "Иван Иванов", "С нами поедет Иван Иванов."),
+    ("en", "Alice Smith", "Tour for Alice Smith and me."),
+], ids=["ru", "en"])
+def test_companion_matching_a_whole_catalog_title_stays_private(monkeypatch, recognizers, lang, name, text):
+    assert any(text[a:b] == name and kind == "PERSON"
+               for a, b, kind in privacy.entity_spans(text, lang, recognizers))
+    t = turn(lang)
+    t.update(profile={}, model_messages=[(text, datetime.now(UTC))],
+             program_card={"title": name, "url": "https://viapol.by/1.htm"})
+    with provider(monkeypatch, primary_ok=False, answer='{"intent":"plan"}') as calls:
+        assert dialogue.interpret_telegram(t)["intent"] == "plan"
+    assert [body["model"] for _, _, body in calls] == ["privacy", "privacy", "dialogue", "reserve"]
+    for _, _, body in calls:
+        payload = body["messages"][-1]["content"]
+        assert all(part.casefold() not in payload.casefold() for part in name.split())
+    assert "<ID: 1042>" in privacy.prepare_fragment(text, lang, t["case_id"], recognizers, dialogue.ROUTES,
+                                                   titles=[name])
+
+
 def test_real_screening_at_http_boundary(monkeypatch, recognizers, caplog):
     t = turn()
     now = datetime(2026, 12, 21, tzinfo=UTC)
@@ -121,10 +141,10 @@ def test_diagnosis_alone_never_adds_a_requirement(recognizers):
         assert not any(word in safe.lower() for word in ("walk", "stairs", "лестниц", "ходить"))
 
 
-def test_ambiguous_object_is_bound_only_to_checked_card(monkeypatch):
+@pytest.mark.parametrize("title", ["Linden", "Alice Smith"])
+def test_ambiguous_object_is_bound_only_to_checked_card(monkeypatch, title):
     t = turn("en")
-    title = "Linden"
-    t.update(profile={}, model_messages=[("Tour of Linden", datetime.now(UTC))],
+    t.update(profile={}, model_messages=[(f"Tour of {title}", datetime.now(UTC))],
              program_card={"title": title, "url": "https://viapol.by/1.htm"})
 
     def detect(text, *_):
@@ -140,6 +160,15 @@ def test_ambiguous_object_is_bound_only_to_checked_card(monkeypatch):
         result = dialogue.interpret_telegram(t)
     assert all(title not in body["messages"][-1]["content"] for _, _, body in calls)
     assert result.get("program_name") == title
+
+
+def test_partial_person_match_does_not_release_the_rest_of_a_name(monkeypatch, recognizers):
+    title = "Иван Иванов"
+    text = f"{title} едет со мной."
+    monkeypatch.setattr(privacy, "entity_spans", lambda *_: [(0, 4, "PERSON")])
+    assert privacy.prepare_fragment(text, "ru", 9, recognizers, dialogue.ROUTES, titles=[title]) == (
+        "<ID: 9> едет со мной."
+    )
 
 
 def test_declined_object_preserves_meeting_and_masks_private_names(recognizers):

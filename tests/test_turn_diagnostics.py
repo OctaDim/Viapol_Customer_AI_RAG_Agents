@@ -362,3 +362,41 @@ def test_diagnostic_reservation_does_not_block_event_loop(client, monkeypatch):
             release.cancel()
             release.join()
         assert not calls
+
+
+def test_delivered_stop_notice_requires_system_author(client):
+    from services.api.viapol import diagnostics
+
+    with store.connect() as db:
+        ingress.accept(db, "public", update(83, 83, "Экскурсии"))
+    item = ingress.claim("public")
+    with store.connect() as db:
+        case = db.execute("SELECT * FROM cases WHERE id=%s", (item["case_id"],)).fetchone()
+        assert ingress.stop_turn(db, case, item, "deadline")
+        cmd = db.execute("SELECT * FROM outbox WHERE public_message IS NOT NULL").fetchone()
+        diagnostics.delivery(db, cmd, "delivered")
+        detail = next(diagnostics.details(db, case["id"]))
+        assert detail.publication.result == "stopped"
+        assert detail.publication.message == detail.deliveries[0].message == cmd["public_message"]
+        db.execute("UPDATE messages SET author='ai' WHERE id=%s", (cmd["public_message"],))
+        with pytest.raises(ValueError, match="publication reference"):
+            next(diagnostics.details(db, case["id"]))
+
+
+@pytest.mark.parametrize("ui,language", [("en", "ru"), ("ru", "en")])
+def test_failure_notice_uses_interface_language_after_partial_answer(client, ui, language):
+    from services.api.viapol import routing
+
+    with store.connect() as db:
+        ingress.accept(db, "public", update(84, 84, "Вопрос"))
+    item = ingress.claim("public")
+    with store.connect() as db:
+        case = db.execute("UPDATE cases SET lang=%s WHERE id=%s RETURNING *", (ui, item["case_id"])).fetchone()
+        turn = {"lang": language, "profile": {"communication_lang": language}}
+        turn.update(dialogue.unavailable_reply(turn))
+        prefix = "Details. " if language == "en" else "Подробности. "
+        turn["reply"] = prefix + turn["reply"]
+        answer = routing.publish_turn(db, case, item["work_text"], store.config(db), turn,
+                                      message_id=item["event"]["public_input_id"])
+        row = db.execute("SELECT body FROM messages WHERE id=%s", (answer,)).fetchone()
+        assert row["body"] == prefix + dialogue.unavailable_text(case)

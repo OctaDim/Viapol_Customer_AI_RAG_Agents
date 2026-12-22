@@ -656,3 +656,40 @@ def test_limit_is_not_reported_as_a_provider_failure(monkeypatch, caplog):
     with provider(monkeypatch, primary_ok=False), turn_limits.scope(t["cfg"]):
         assert dialogue.interpret_telegram(t)["intent"] == "model_unavailable"
     assert audit_results(caplog) == ["received", "approved", "provider_unavailable", "model_limit", "limit_reached"]
+
+
+def test_approval_reuse_requires_identical_prepared_fragment_case_policy_and_turn(monkeypatch):
+    t = openai_turn()
+    cfg = t["cfg"]
+    calls = []
+    screened = []
+
+    async def check(settings, role, instruction, text):
+        assert role == "controller"
+        calls.append(text)
+        return "BLOCK" if text == "refuse" else "SAFE"
+
+    def prepare(text, *args, **kwargs):
+        screened.append(text)
+        return text
+
+    monkeypatch.setattr(dialogue, "_call_model_async", check)
+    monkeypatch.setattr(privacy, "prepare_fragment", prepare)
+    with turn_limits.scope(cfg):
+        for values in (["first", "first"], ["first", "second"]):
+            assert dialogue.approved_fragments(t, values) == values
+        assert calls == ["first", "second"]
+        assert screened == ["first", "first", "first", "second"]
+        t["case_id"] += 1
+        assert dialogue.approved_fragments(t, ["first"]) == ["first"]
+        cfg["models"]["controller"]["name"] = "changed"
+        assert dialogue.approved_fragments(t, ["first"]) == ["first"]
+        cfg["privacy"]["en_model"] = "changed"
+        assert dialogue.approved_fragments(t, ["first"]) == ["first"]
+        assert len(calls) == 5
+        assert dialogue.approved_fragments(t, ["first", "refuse"]) is None
+        assert dialogue.approved_fragments(t, ["first"]) is None
+        assert calls[5:] == ["refuse"]
+    with turn_limits.scope(cfg):
+        assert dialogue.approved_fragments(t, ["first"]) == ["first"]
+        assert len(calls) == 7

@@ -29,4 +29,5 @@ def load() -> Bootstrap:
             raise SystemExit(f"Missing required environment variable: {name}")
         credentials.append(secret)
     url = os.environ.get("VIAPOL_API_URL") or config["api_url"]
-    return Bootstrap(url.rstrip("/"), *credentials, float(config["request_timeout_seconds"]), float(config["retry_seconds"]))
+    service_token, bot_token = credentials
+    return Bootstrap(url.rstrip("/"), service_token, bot_token, float(config["request_timeout_seconds"]), float(config["retry_seconds"]))

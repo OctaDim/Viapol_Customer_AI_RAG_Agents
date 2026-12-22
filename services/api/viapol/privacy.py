@@ -176,30 +176,35 @@ def _title_matches(text, title, cfg, document):
         return
     engine = _analyzer(cfg["ru_model"], cfg["en_model"]).nlp_engine
     words = tuple(engine.process_text(title, "ru").lemmas)
-    doc = document()
+    doc = document("ru")
     for i in range(len(doc.lemmas) - len(words) + 1):
         if tuple(doc.lemmas[i:i + len(words)]) == words:
             span = doc.tokens[i:i + len(words)]
             yield span.start_char, span.end_char
 
 
-def _catalog_spans(text, titles, aliases, cfg):
+def _catalog_spans(text, titles, cfg, document):
     # Only the server can supply titles from published cards. A private clause
     # always takes precedence, including a name that coincides with a title.
-    @lru_cache(maxsize=1)
-    def document():
-        return _analyzer(cfg["ru_model"], cfg["en_model"]).nlp_engine.process_text(text, "ru")
-
     for title in titles:
         for start, end in set(_title_matches(text, title, cfg, document)):
             clause = re.split(r"[;,.!?\n]", text[:start])[-1]
             if _PRIVATE_CONTEXT.search(clause):
                 continue
-            if len(title.split()) > 1:
-                yield start, end, None
-            elif aliases is not None:
-                alias = aliases.setdefault(title, "object_" + token_hex(6))
-                yield start, end, alias
+            yield start, end, title
+
+
+def _embedded_name(text, start, end, public, document):
+    # Only a modifier of a public noun inside the verified title (e.g. a
+    # museum's namesake) can be public. Nearby travel words are insufficient.
+    left, right, _ = public
+    if (left, right) == (start, end):
+        return False
+    language = "ru" if re.search("[а-яё]", text[left:right], re.IGNORECASE) else "en"
+    doc = document(language).tokens
+    title, name = doc.char_span(left, right), doc.char_span(start, end)
+    return bool(title and name and title.root.pos_ == "NOUN" and name.root.head == title.root
+                and name.root.dep_ in {"nmod", "compound"})
 
 
 def prepare_fragment(text, lang, case_id, cfg, public_routes, *, replacements=None, titles=(), aliases=None):
@@ -228,18 +233,28 @@ def prepare_fragment(text, lang, case_id, cfg, public_routes, *, replacements=No
     # the text after that boundary independently, preserving source offsets.
     boundaries = [0, *(end + 1 for _, end, mask in spans
                        if mask == "<секрет>" and text[end:end + 1] == ";"), len(text)]
+
+    @lru_cache(maxsize=2)
+    def document(language):
+        return _analyzer(cfg["ru_model"], cfg["en_model"]).nlp_engine.process_text(text, language)
+
     objects = None
     for start, end, kind in _segmented_entities(text, lang, cfg, sorted(set(boundaries))):
         if kind == "DATE_TIME" or _public_entity(text, start, end, kind, public_routes):
             continue
         if kind in {"PERSON", "ORGANIZATION", "LOCATION", "NRP"}:
             if objects is None:
-                objects = list(_catalog_spans(text, titles, aliases, cfg))
+                objects = list(_catalog_spans(text, titles, cfg, document))
             public = next((obj for obj in objects if obj[0] <= start and end <= obj[1]), None)
             if public:
-                if public[2]:
-                    spans.append(public)
-                continue
+                left, right, title = public
+                if len(title.split()) > 1 and (kind != "PERSON" or _embedded_name(text, start, end, public, document)):
+                    continue
+                if aliases is not None:
+                    alias = aliases.setdefault(title, "object_" + token_hex(6))
+                    spans.append((left, right, alias))
+                    continue
+                start, end = left, right
         mask = f"<ID: {case_id}>" if kind == "PERSON" else "<" + _MASKS.get(kind, "данные") + ">"
         spans.append((start, end, mask))
     merged = []

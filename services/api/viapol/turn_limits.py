@@ -103,6 +103,7 @@ class Budget:
         self.maximum = capped(limits, "dialogue_mcp_calls")
         self.model_refused = False
         self.privacy_blocked = usage.blocked
+        self.approved_fragments: set[str] = set()
         self.models = capped(limits, "dialogue_model_calls")
         self.parallel = capped(limits, "dialogue_parallel_reads")
         self.repeats = capped(limits, "dialogue_repeats")

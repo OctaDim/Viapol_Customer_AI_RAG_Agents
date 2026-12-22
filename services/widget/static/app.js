@@ -26,7 +26,8 @@ let t = translator(lang);
 let settings = store.read('settings', {});
 let options = [];
 let selectionLang = lang;
-let savingLanguage = Promise.resolve();
+let languageChange;
+let savingLanguage;
 let suggestedActions = [];
 let cursor = 0;
 let noticeCursor = store.read('noticeCursor', 0);
@@ -231,6 +232,7 @@ function setActive(history) {
     const previous = activeCase ?? store.read('activeCase');
     if (previous != null && previous !== history.case) $('text').value = '';
     activeCase = history.case;
+    languageChange = null;
     if (history.lang && history.lang !== lang) saveLanguage();
     cursor = 0;
     options = [];
@@ -333,7 +335,10 @@ function expireLocalText() {
 async function flushPending() {
   expireLocalText();
   if (!navigator.onLine || flushing) return;
-  if (!Object.keys(store.read('pending', {})).length) return;
+  if (!Object.keys(store.read('pending', {})).length) {
+    if (languageChange) syncLanguage();
+    return;
+  }
   flushing = true;
   let id = activeCase;
   let sending;
@@ -347,15 +352,17 @@ async function flushPending() {
       sending = operation;
       const receipt = () => api.json(`/v1/messages/${operation}?${caseQuery(id)}`);
       let {accepted} = await receipt();
+      if (!accepted && languageChange) await syncLanguage();
+      // The queued message may have expired or been acknowledged during either request.
       expireLocalText();
       const live = store.read('pending', {})[operation];
-      if (!live) continue;
+      if (!live || live.case !== id) continue;
       const sendable = live.text && Date.now() < deadline(live);
       if (!accepted && sendable) {
+        if (activeCase !== id || languageChange || !navigator.onLine) return;
         try {
-          await savingLanguage;
           accepted = (await api.json('/v1/messages', {
-            text: live.text, lang: live.lang, operation, case: id, context: live.context,
+            text: live.text, lang: live.lang, separate_language: true, operation, case: id, context: live.context,
           })).accepted;
         } catch (error) {
           // The server may have accepted the message before the connection failed.
@@ -535,10 +542,32 @@ async function resume() {
 
 function saveLanguage() {
   if (activeCase != null && token) {
-    const change = {lang, case: activeCase};
-    savingLanguage = savingLanguage.then(() => api.json('/v1/language', change))
-      .then(() => scheduleRefresh()).catch(() => status('offline'));
+    languageChange = {lang, case: activeCase};
+    syncLanguage();
   }
+}
+
+function syncLanguage() {
+  if (savingLanguage) return savingLanguage;
+  savingLanguage = (async () => {
+    while (languageChange && navigator.onLine) {
+      const change = languageChange;
+      try {
+        const receipt = await api.json('/v1/language', change);
+        if (receipt?.case !== change.case || receipt.lang !== change.lang) throw new Error('Invalid language receipt');
+        if (change === languageChange) {
+          languageChange = null;
+          scheduleRefresh();
+        }
+      } catch {
+        if (change !== languageChange) continue;
+        // Keep the choice pending. A later flush will retry before sending text.
+        status('offline');
+        break;
+      }
+    }
+  })().finally(() => { savingLanguage = null; });
+  return savingLanguage;
 }
 
 $('lang').onchange = () => {

@@ -18,7 +18,13 @@ def settings():
     return values
 
 
+class WebServer(ThreadingHTTPServer):
+    api_url: str
+
+
 class Assets(SimpleHTTPRequestHandler):
+    server: WebServer
+
     def __init__(self, *args, **kwargs):
         super().__init__(*args, directory=str(ROOT / "static"), **kwargs)
 
@@ -46,7 +52,7 @@ class Assets(SimpleHTTPRequestHandler):
 
 if __name__ == "__main__":
     config = settings()
-    server = ThreadingHTTPServer(
+    server = WebServer(
         (os.environ.get("VIAPOL_BIND", config["bind"]),
          int(os.environ.get("PORT", config["port"]))), Assets,
     )

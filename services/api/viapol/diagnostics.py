@@ -267,7 +267,7 @@ def details(db, case_id):
         ORDER BY created_at,seq
     """, (case_id,))
     messages = {row["id"]: row["author"] for row in db.execute(
-        "SELECT id,author FROM messages WHERE case_id=%s AND author IN ('tourist','ai')", (case_id,)
+        "SELECT id,author FROM messages WHERE case_id=%s AND author IN ('tourist','ai','system')", (case_id,)
     )}
     for row in rows:
         inputs = [part["message_id"] for part in row["turn_parts"] or [] if isinstance(part, dict)
@@ -281,6 +281,10 @@ def details(db, case_id):
             if published.result == "combined":
                 if messages.get(published.successor) != "tourist" or published.successor in detail.inputs:
                     raise ValueError("Invalid diagnostic successor")
+            elif published.result == "stopped" and published.message is not None:
+                if messages.get(published.message) != "system" or published.cards:
+                    raise ValueError("Invalid diagnostic publication reference")
+                outputs = {published.message}
             elif published.result in ("answered", "unavailable"):
                 outputs = {published.message, *published.cards}
                 if any(messages.get(ident) != "ai" for ident in outputs):

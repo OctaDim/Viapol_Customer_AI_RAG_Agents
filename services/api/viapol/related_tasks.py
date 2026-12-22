@@ -184,6 +184,15 @@ def combine(turn):
             reply += tr(turn, "\nНаличие мест не подтверждено.", "\nAvailability is unconfirmed.")
             if stamp := state.get("last_check"):
                 reply += tr(turn, " Последняя проверка — ", " Last checked on ") + stamp
+    if (state.get("resolved") and len(cards) > 1
+            and any(task.tool == "search_knowledge" for task in turn.get("tasks", []))
+            and knowledge.source_policy(turn["cfg"])):
+        choices = " / ".join(questions.card_name(card) for card in cards)
+        follow_up = clarifications.ask(
+            turn | {"profile": result["profile"]},
+            "Ask which departure to check for the additional details only. The comparison is complete.",
+            evidence=choices, prefix=reply + "\n\n")
+        return result | follow_up | {"completed_parts": ["compare"]}
     lookup = state.get("knowledge")
     if "lookup_card" in state and (not lookup or not lookup[1][0]):
         reply += tr(turn, "\nДополнительные условия пока не подтверждены.",

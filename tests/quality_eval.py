@@ -86,6 +86,7 @@ class Observation(Strict):
     version: NonNegativeInt | None
     published_version: NonNegativeInt | None
     departures: list[Text] = Field(default_factory=list)
+    recommended: list[Text] | None = None
     matrix: list[Pair] = Field(default_factory=list)
     result: Literal["answer", "clarification", "unavailable", "status", "missing", "control", "handoff"]
     deliveries: NonNegativeInt | None
@@ -109,6 +110,9 @@ class Observation(Strict):
             raise ValueError("Only received answers have answer latency")
         if len(set(self.departures)) != len(self.departures):
             raise ValueError("Duplicate departure identity")
+        if self.recommended is not None and (len(set(self.recommended)) != len(self.recommended)
+                                             or not set(self.recommended) <= set(self.departures)):
+            raise ValueError("Recommendations must identify distinct observed departures")
         return self
 
 
@@ -190,7 +194,7 @@ def independent(cfg, expected, obs):
     from services.api.viapol import dialogue
 
     def evaluate():
-        state = obs.model_dump_json(include={"profile", "departures", "matrix", "tasks", "language"})
+        state = obs.model_dump_json(include={"profile", "departures", "recommended", "matrix", "tasks", "language"})
         fragments = [expected.model_dump_json(), state, *obs.context, obs.question, *obs.messages, *obs.sources]
         approved = dialogue.approved_fragments({"cfg": cfg, "case_id": 1, "lang": obs.language}, fragments, parallel=True)
         if not approved or len(approved) != len(fragments):
@@ -241,7 +245,9 @@ def automatic(expected, obs):
     matrix = Counter((p.condition, p.departure) for p in obs.matrix)
     valid = matrix == Counter(required) and all(
         supported(pair.evidence) if pair.evidence else pair.status == "unknown" for pair in obs.matrix)
-    confirmed = all(p.status == "confirmed" for p in obs.matrix if p.condition in expected.conditions)
+    recommended = set(obs.departures if obs.recommended is None else obs.recommended)
+    confirmed = all(p.status == "confirmed" for p in obs.matrix
+                    if p.condition in expected.conditions and p.departure in recommended)
     mark("matrix", valid and confirmed, "missing_pair" if not valid else "lost_condition",
          applies=bool(required or obs.matrix))
     facts = bool(obs.claims) and all(supported(c) and any(c.text in m for m in obs.messages) for c in obs.claims)
@@ -257,8 +263,6 @@ def automatic(expected, obs):
     delivery = None if obs.deliveries is None else obs.deliveries == 1
     if delivery and obs.times.processing is None:
         delivery = None
-    elif delivery and obs.times.processing is not None and obs.times.processing > 120:
-        delivery = False
     limit = obs.times.processing is not None and obs.times.processing > 120
     if obs.trace:
         steps = [s for a in obs.trace.attempts for s in a.steps]
@@ -290,7 +294,9 @@ def compare(expected, obs, verdict):
         second = semantic[key]
         if key == "naturalness" and first.status == "open":
             checks[key] = second
-        elif second.status != first.status and first.status != "na" or first.status == "na" and second.status in {"fail", "open"}:
+        elif ((first.status != "na" and second.status != first.status)
+              or (first.status == "na" and second.status in {"fail", "open"})
+              or (first.status == second.status == "fail" and first.reason != second.reason)):
             checks[key] = Check(dimension=key, status="open", reason="disputed")
     return Report(expected=expected, observed=obs, automatic=machine, semantic=semantic, checks=checks)
 
@@ -331,8 +337,7 @@ def metrics(rows):
         violations = sum(any(c.reason in reasons for c in r.checks.values()) or
                          key == "unavailable" and r.observed.result == "unavailable" for r in valid)
         result[key] = {"numerator": violations, "denominator": size,
-                       "passed": False if violations else None if not size or any(
-                           any(c.status == "open" for c in r.checks.values()) for r in valid) else True}
+                       "passed": False if violations else None if not size or unresolved else True}
     for key in Times.model_fields:
         values = sorted(v for r in valid if (v := getattr(r.observed.times, key)) is not None and
                         (key != "answer" or r.observed.result in {"answer", "clarification"} and r.observed.messages))
@@ -419,7 +424,10 @@ def acceptance(reports):
     stats = aggregate(reports)
     overall = stats["all"]
     trace = bool(rows) and all(r.observed.trace and r.observed.trace.publication for r in rows)
-    coverage = (len(dialogues) >= 60 and len(novel) >= 20 and all(repeats[n] >= 5 for n in counts)
+    expected_order = [(ref, turn) for ref, count in counts.items() for turn in range(1, count + 1)] * 5
+    observed_order = [(r.expected.original, r.observed.turn) for r in rows if r.expected.original in counts]
+    fixed_order = observed_order[:len(expected_order)] == expected_order
+    coverage = (fixed_order and len(dialogues) >= 60 and len(novel) >= 20 and all(repeats[n] >= 5 for n in counts)
                 and all(v["success"]["denominator"] for v in stats.values()))
     gates = ("success", "retention", "unsupported", "wrong_subject", "privacy", "duplicates", "placeholder",
              "unavailable", "first_second", "within_45", "complex", "absolute")
@@ -428,7 +436,7 @@ def acceptance(reports):
                    and r.semantic is not None and r.checks["delivery"].status == "pass" for r in rows)
     return {"ready": bool(coverage and trace and complete and passed and not overall["unresolved"] and
                           overall["answer"]["median_passed"] and overall["answer"]["p95_passed"]),
-            "trace_complete": trace, "dialogues": len(dialogues), "novel": len(novel),
+            "fixed_order": fixed_order, "trace_complete": trace, "dialogues": len(dialogues), "novel": len(novel),
             "repeats": {n: repeats[n] for n in counts}, "metrics": stats}
 
 
@@ -441,7 +449,11 @@ class Regression(Strict):
 
 
 def load_regressions(path):
-    return TypeAdapter(list[Regression]).validate_json(path.read_bytes(), strict=True) if path.exists() else []
+    try:
+        data = path.read_bytes()
+    except FileNotFoundError:
+        return []
+    return TypeAdapter(list[Regression]).validate_json(data, strict=True)
 
 
 def save_regressions(path, reports):

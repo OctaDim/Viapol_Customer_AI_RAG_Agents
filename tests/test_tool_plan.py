@@ -74,7 +74,8 @@ def test_changed_access_blocks_read_before_call(tools, monkeypatch):
         asyncio.run(domain_mcp.call_tool("read_catalog", {}, {"read_catalog"}, 4))
 
 
-def test_primary_cannot_execute_unadvertised_tasks(monkeypatch):
+@pytest.mark.parametrize("correct", [True, False])
+def test_primary_cannot_execute_unadvertised_tasks(monkeypatch, correct):
     from services.api.viapol import dialogue, store
 
     monkeypatch.setenv("VIAPOL_MCP_REQUIRED", "1")
@@ -85,7 +86,7 @@ def test_primary_cannot_execute_unadvertised_tasks(monkeypatch):
 
     def respond(cfg, role, instruction, content):
         calls.append(role)
-        tasks = [task("admin", "refresh_programs")] if role == "primary" else []
+        tasks = [task("admin", "refresh_programs")] if not correct or len(calls) == 1 else []
         return json.dumps({"intent": "plan", "people": 2, "tasks": tasks})
 
     monkeypatch.setattr(domain_mcp, "list_tools", definitions)
@@ -95,5 +96,8 @@ def test_primary_cannot_execute_unadvertised_tasks(monkeypatch):
     result = dialogue.interpret_telegram({"profile": {}, "lang": "ru", "text": "Поездка на двоих",
                                         "model_messages": [("Поездка на двоих", datetime.now(UTC))],
                                         "cfg": store.local_defaults(include_local=False)})
-    assert calls == ["primary", "fallback"]
-    assert result["tasks"] == [] and result["profile"]["people"] == 2
+    assert calls == ["primary", "primary"]
+    if correct:
+        assert result["tasks"] == [] and result["profile"]["people"] == 2
+    else:
+        assert result["intent"] == "model_unavailable" and not result.get("tasks")

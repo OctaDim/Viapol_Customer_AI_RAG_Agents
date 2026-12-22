@@ -116,18 +116,18 @@ def create(s3, cfg, operation):
     object_key = f"backups/{storage}/{ident}/{secrets.token_hex(16)}.pgdump.enc"
     with tempfile.TemporaryDirectory() as work:
         path = Path(work, "archive.enc")
-        with path.open("wb") as encrypted:
-            with subprocess.Popen(["pg_dump", "--format=custom", "--no-password",
-                                   "--exclude-schema=viapol_restore_state", "--exclude-table=*.viapol_installation_pending"],
-                                  stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=database_env(source)) as proc:
-                try:
-                    for block in iter(lambda: proc.stdout.read(BLOCK), b""):
-                        encrypted.write(cipher.update(block))
-                    encrypted.write(cipher.finalize())
-                finally:
-                    proc.stdout.close()
-                if proc.wait():
-                    raise RuntimeError("pg_dump failed")
+        with (path.open("wb") as encrypted,
+              subprocess.Popen(["pg_dump", "--format=custom", "--no-password",
+                               "--exclude-schema=viapol_restore_state", "--exclude-table=*.viapol_installation_pending"],
+                              stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=database_env(source)) as proc):
+            try:
+                for block in iter(lambda: proc.stdout.read(BLOCK), b""):
+                    encrypted.write(cipher.update(block))
+                encrypted.write(cipher.finalize())
+            finally:
+                proc.stdout.close()
+            if proc.wait():
+                raise RuntimeError("pg_dump failed")
         with path.open("rb") as stream:
             checksum, size = digest(stream)
         s3.upload_file(str(path), bucket, object_key)
@@ -136,10 +136,10 @@ def create(s3, cfg, operation):
         remote_digest, remote_size = digest(stream)
     if remote_size != size or not hmac.compare_digest(remote_digest, checksum):
         raise ValueError("Object verification failed")
-    manifest = dict(version=1, owner=OWNER, installation=cfg["installation"], archive_id=ident,
-                    object_key=object_key, sha256=checksum, size=size, nonce=nonce.hex(), tag=cipher.tag.hex(),
-                    created_at=datetime.now(UTC).isoformat(), snapshot_at=snapshot_at,
-                    postgres_version=pg_version, schema_revisions=revisions)
+    manifest = {"version": 1, "owner": OWNER, "installation": cfg["installation"], "archive_id": ident,
+                    "object_key": object_key, "sha256": checksum, "size": size, "nonce": nonce.hex(), "tag": cipher.tag.hex(),
+                    "created_at": datetime.now(UTC).isoformat(), "snapshot_at": snapshot_at,
+                    "postgres_version": pg_version, "schema_revisions": revisions}
     try:
         s3.put_object(Bucket=bucket, Key=manifest_key(ident), ContentType="application/json",
                       Body=json.dumps(manifest).encode(), IfNoneMatch="*")
@@ -261,7 +261,7 @@ def main():
         else:
             result = {"removed": prune(client, cfg)}
         print(json.dumps(result))
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001 - never expose storage or database credentials in CLI errors
         print(f"Backup operation failed ({type(exc).__name__})", file=sys.stderr)
         sys.exit(1)
 

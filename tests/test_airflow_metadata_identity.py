@@ -11,7 +11,6 @@ from psycopg.conninfo import conninfo_to_dict
 from sqlalchemy import URL, create_engine, text
 from sqlalchemy.pool import NullPool
 
-
 AIRFLOW = Path(__file__).resolve().parents[1] / "services/airflow"
 
 
@@ -39,7 +38,7 @@ def test_run_reports_only_the_identity_diagnostic_for_failed_init(tmp_path):
     docker.chmod(0o700)
     result = subprocess.run(
         [AIRFLOW / "run"], cwd=tmp_path, env={**os.environ, "PATH": f"{tmp_path}:{os.environ['PATH']}"},
-        capture_output=True, text=True,
+        capture_output=True, text=True, check=False,
     )
     assert result.returncode == 17
     assert result.stderr == "Идентификатор метаданных Airflow · mismatch\n"

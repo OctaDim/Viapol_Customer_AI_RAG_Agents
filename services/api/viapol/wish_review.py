@@ -24,6 +24,18 @@ with personal participation or two related but independent needs. Use clarify fo
 unclear contradictions or a need that cannot be determined from safe material."""
 
 
+def pending_profile(original, proposed):
+    """Keep validated trip parameters independent of a disputed registry edit."""
+    result = original.copy()
+    for key in ("people", "adults", "children", "party_sizes", "party_decision_date",
+                "date_options", "start", "end", "budget", "duration_days", "earliest_departure"):
+        if key in proposed:
+            result[key] = proposed[key]
+        else:
+            result.pop(key, None)
+    return result
+
+
 def review(turn, result, prepared, approved_fragments):
     profile = result["profile"]
     message = turn.get("message_id")

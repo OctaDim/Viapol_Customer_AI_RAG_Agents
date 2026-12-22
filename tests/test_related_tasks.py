@@ -113,7 +113,15 @@ def test_comparison_seats_and_meeting(client, tools, monkeypatch, mode):
     answer = row["body"]
     assert sum("Чужая экскурсия" in text for text in answers) <= 1
     if mode == "ambiguous":
+        assert len(profile["options"]) == 2 and "11:30" in answer
+        assert answer.count("Чужая экскурсия") == 1
+        assert answer.index("Чужая экскурсия") < answer.index(wording)
+        assert profile["pending_clarification"]["question"] == wording
         assert wording in answer and not searched.is_set()
+        with store.connect() as db:
+            work = db.execute("SELECT event->'work' AS work FROM inbox WHERE case_id=%s AND event ? 'work'",
+                              (ident,)).fetchone()["work"]
+        assert work["parts"] == {"compare": "completed", "program": "clarification"}
         return
     assert (mode == "changed" or len(profile["options"]) == 1) and answer.count("Чужая экскурсия") == 1
     assert DAY in answer and "мест" in answer and "Обед включён" in answer

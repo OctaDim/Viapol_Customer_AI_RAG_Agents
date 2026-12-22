@@ -47,7 +47,7 @@ def prepare(case, item, turn, bump, pending, fragment, delayed):
     key = HandoffKey(case=case["id"], bot=item["bot"], sequence=item["seq"], ticket=uuid4().hex,
                      verification_id=turn.get("verification_id"))
     flow = turn.get("agenda")
-    versions = flow.program_versions if flow else {}
+    snapshots = flow.program_snapshots if flow else {}
     prepared = HandoffStage(
         ticket=key.ticket, attempt=str(item["attempt_id"]), version=case["assignment_version"], selection=case["selection_version"],
         mode=case["mode"], profile=case["state"], bump_selection=bump, query=pending[0] if pending else None,
@@ -55,8 +55,11 @@ def prepare(case, item, turn, bump, pending, fragment, delayed):
         turn={field: turn[field] for field in ("lang", "resume_url", "interrupted", "completed_parts", "unavailable", "reply_source", "profile", "reply", "actions", "additional_tour", "primary_answer", "asks_tourist", "substantive", "intent",
                                                "handoff", "handoff_request", "cards", "card_evidence", "fact_candidates", "company_reply", "same_search", "verification_id", "program_observation") if field in turn},
     )
-    if versions:
-        prepared.turn["program_versions"] = versions
+    if snapshots:
+        from .case_context import fingerprint
+
+        prepared.turn["program_versions"] = {url: row.checked_at for url, row in snapshots.items()}
+        prepared.turn["program_content"] = {url: fingerprint(row.data.model_dump()) for url, row in snapshots.items()}
     return key, prepared
 
 

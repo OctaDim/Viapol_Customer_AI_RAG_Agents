@@ -8,7 +8,6 @@ from psycopg.types.json import Jsonb
 
 from . import store
 
-
 ROLES = {"public": "tourist", "staff": "staff"}
 
 
