@@ -461,7 +461,10 @@ def interpret_telegram(t):
                         if key in profile:
                             result["profile"][key] = profile[key]
                     return result
-                return tour_choice.resolve(t, result, ROUTES)
+                resolved = tour_choice.resolve(t, result, ROUTES)
+                if lang := result.get("lang"):
+                    resolved["profile"]["communication_lang"] = resolved["lang"] = lang
+                return resolved
             if answer:
                 code = rejection[0] if rejection else "business_rejected"
                 _record("intent", model, started, code, role=role)
@@ -626,6 +629,11 @@ def model_clarification(t):
     return clarifications.ask(t, "Resolve the outstanding travel preferences")
 
 
+def unavailable_text(t):
+    return tr(t, "ИИ-помощник временно недоступен. Вы можете передать вопрос сотруднику Виаполя.",
+              "The AI assistant is temporarily unavailable. You can pass your question to a Viapol staff member.")
+
+
 def unavailable_reply(t):
     profile = dict(t["profile"])
     profile.pop("manual", None)
@@ -634,8 +642,7 @@ def unavailable_reply(t):
         profile["fallback_question"] = message_id
     return {
         "profile": profile,
-        "reply": tr(t, "ИИ-помощник временно недоступен. Вы можете передать вопрос сотруднику Виаполя.",
-                    "The AI assistant is temporarily unavailable. You can pass your question to a Viapol staff member."),
+        "reply": unavailable_text(t),
         "actions": [{"text": tr(t, "Поговорить с сотрудником", "Talk to Viapol staff"),
                      "action": f"staff-question:{message_id}" if message_id is not None else "/staff"}],
         "primary_answer": False,

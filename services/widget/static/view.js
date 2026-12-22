@@ -64,7 +64,7 @@ function fareRows(option, t) {
     `${t('partyFor')} ${group.people}: ${fareDetails(group.cost_estimate, t)}`);
 }
 
-export function showOptions(options, compare, settings, lang, t, pick) {
+export function showOptions(options, compare, settings, lang, t, pick, ui = t) {
   const list = $('options');
   $('choices').hidden = !options.length;
   $('comparison-toggle').hidden = options.length < 2;
@@ -121,13 +121,13 @@ export function showOptions(options, compare, settings, lang, t, pick) {
     }
     for (const group of partyAvailability(option, t)) card.append(tag('p', group));
     for (const fare of fareRows(option, t)) card.append(tag('p', fare));
-    const select = tag('button', t('pick'));
+    const select = tag('button', ui('pick'));
     select.type = 'button';
     select.addEventListener('click', () => pick(option));
     card.append(select);
     const url = pageUrl(option.url);
     if (settings.show_website_link && url) {
-      const link = tag('a', t('original'));
+      const link = tag('a', ui('original'));
       link.href = url;
       link.target = '_blank';
       link.rel = 'noopener noreferrer';

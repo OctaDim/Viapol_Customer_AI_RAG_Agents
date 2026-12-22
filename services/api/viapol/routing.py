@@ -376,6 +376,10 @@ def deliver_to_recipients(db, case, transfer, cfg, day):
     return bool(recipients)
 
 
+def communication_language(case):
+    return case["state"].get("communication_lang", case["lang"])
+
+
 def handoff(db,c,p,request,*,reopening=None):
     from .calendar import ReplyDeadline, deadline
 
@@ -397,7 +401,7 @@ def handoff(db,c,p,request,*,reopening=None):
     """, (uuid.uuid4(), c["id"], request, promised.due_at, settings["revision"], promised.basis_at,
           promised.basis, promised.wait_minutes)).fetchone()
     has_recipient = deliver_to_recipients(db, c, transfer, cfg, today.date())
-    english = c["lang"] == "en"
+    english = communication_language(c) == "en"
     if not has_recipient and not cfg["staff"]["telegram_ids"]:
         body = ("Your request has been saved. Staff delivery is currently unavailable." if english
                 else "Обращение сохранено. Сейчас передать его сотруднику не удаётся.")
@@ -444,7 +448,7 @@ def forward_to_owner(db,c,text,*,message_id=None):
         if resumed and resumed['due_at']:
             label = resumed['due_at'].astimezone(ZoneInfo(config(db)['work_calendar']['timezone']))
             public(db,c,'system',
-                   ('A member of staff will reply here by ' if c['lang']=='en' else 'Сотрудник ответит здесь до ')
+                   ('A member of staff will reply here by ' if communication_language(c)=='en' else 'Сотрудник ответит здесь до ')
                    + label.strftime('%d.%m.%Y %H:%M %Z') + '.')
     db.execute("""
         UPDATE transfers SET answered=NULL,outcome=NULL WHERE id=(
@@ -465,7 +469,14 @@ def publish_turn(db,c,text,cfg,turn,*,message_id=None):
     from . import tour_choice
 
     tour_choice.publish(db, cfg, c, turn, message_id)
-    lang=c['lang']; en=lang=='en'; p=turn['profile'];reply=turn['reply']
+    p = turn["profile"]
+    lang = turn.get("lang", p.get("communication_lang", c["lang"]))
+    en = lang == "en"
+    reply = turn["reply"]
+    if turn.get("unavailable"):
+        reply = reply.removesuffix(dialogue.unavailable_text({"lang": lang})) + dialogue.unavailable_text(c)
+    if turn.get("cards"):
+        p["selection_lang"] = lang
     selection_version = c['selection_version'] if turn.get('cards') else None
     candidates = turn.get("fact_candidates", [])
     company = list(company_facts.current_lines(db, candidates, lang, "company"))[:1] if candidates else []
@@ -484,7 +495,7 @@ def publish_turn(db,c,text,cfg,turn,*,message_id=None):
         if not p.get('phone'):
             reply+='\n'+('You can leave a phone number for a callback, or continue here.' if en else 'Можете оставить номер для звонка или продолжить здесь.')
         p['contact_offered']=True
-    actions = turn.get('actions') or []
+    actions = localized_actions(turn.get("actions") or [], c["lang"])
     buttons = [[{'text': action['text'], 'callback_data': action['action']}] for action in actions]
     if actions:
         p['actions'] = actions
@@ -531,7 +542,7 @@ def publish_turn(db,c,text,cfg,turn,*,message_id=None):
         label=departure_button_text(c['lang'])
         card_buttons = [[{'text':label,'callback_data':'pick:'+card['key']}]]
         if cfg["catalog"]["show_website_link"] and card.get("url"):
-            card_buttons.append([{"text": "Viapol website" if en else "На сайт Виаполь", "url": card["url"]}])
+            card_buttons.append([{"text": "Viapol website" if c["lang"] == "en" else "На сайт Виаполь", "url": card["url"]}])
         card_id = publish_departure_card(db, c, card, body, card_buttons, cfg["transport"], selection_version)
         turn["published_cards"].append(card_id)
     if applied:
@@ -605,12 +616,51 @@ def conversation_status(db, case):
     return "The assistant is here to help." if en else "Сейчас вам отвечает помощник."
 
 
+LANGUAGE_BUTTONS = {"🇷🇺 Русский": "ru", "🇬🇧 English": "en"}
+
+
+def localized_actions(actions, lang):
+    result = []
+    for item in actions:
+        command = item["action"]
+        if command == "/staff" or command.startswith(("staff-question:", "/fare ")):
+            item = item | {"text": tourist_turn_text("staff-question:" if command == "/staff" else command, lang)}
+        result.append(item)
+    return result
+
+
+def language_hint(text):
+    return text.casefold() in ("/ru", "/en")
+
+
+def language_control(db, case, text, bot):
+    if language_hint(text):
+        if case["lang"] == "en":
+            control = "language buttons" if bot == "public" else "language switch"
+            hint = f"To change the interface language, use the {control}. You can write to me in Russian or English."
+        else:
+            control = "кнопками выбора языка" if bot == "public" else "переключателем языка"
+            hint = (f"Чтобы изменить язык интерфейса, воспользуйтесь {control}. "
+                    "Вы можете писать мне по-русски или по-английски")
+        public(db, case, "system", hint)
+        return True
+    if bot != "public" or text not in LANGUAGE_BUTTONS:
+        return False
+    lang = LANGUAGE_BUTTONS[text]
+    db.execute("UPDATE cases SET lang=%s WHERE id=%s", (lang, case["id"]))
+    args = public_welcome(lang)
+    if db.execute("SELECT FROM messages WHERE case_id=%s AND author='tourist' LIMIT 1", (case["id"],)).fetchone():
+        args["text"] = "Interface language set to English." if lang == "en" else "Выбран русский язык интерфейса."
+    queue(db, "public", int(case["origin_identity"]), "sendMessage", args, case["id"])
+    return True
+
+
 def public_welcome(lang):
     start, requests = PUBLIC_MENU[lang]
     welcome = ("The bot is ready. Tell me what you're interested in or ask a question about your trip."
                if lang == "en" else "Бот запущен. Напишите, что вас интересует, или задайте вопрос о поездке.")
     return {"text": welcome, "reply_markup": {
-        "keyboard": [[{"text": start}, {"text": requests}]], "resize_keyboard": True, "is_persistent": True,
+        "keyboard": [[{"text": start}, {"text": requests}], [{"text": label} for label in LANGUAGE_BUTTONS]], "resize_keyboard": True, "is_persistent": True,
     }}
 
 
@@ -775,9 +825,8 @@ def handle(db,bot,update,*,accepted_case=None):
             queue(db, bot, chat_id, "sendMessage", {"text": reply})
             return
         c=channel_case(db,'telegram',str(chat_id),lang)
-        if text.lower() in ('/en','/ru'):
-            c['lang']=text[1:].lower()
-            db.execute('UPDATE cases SET lang=%s WHERE id=%s',(c['lang'],c['id']))
+        if language_control(db, c, text, "public"):
+            return
         if action == '/history':
             queue(db,bot,chat_id,'sendMessage',tourist_history(db,c,argument,cfg,str(chat_id)),c['id'])
             return

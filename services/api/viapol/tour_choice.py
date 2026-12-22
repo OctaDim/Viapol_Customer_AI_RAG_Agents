@@ -233,7 +233,7 @@ def publish(db, cfg, case, turn, message_id):
         copy_history(db, case, cfg, child, target, message_id, names(profile, dialogue.ROUTES))
         children[target] = child
     title = f"{label(target, case['lang'], dialogue.ROUTES)} · №{child}"
-    turn["reply"] += dialogue.tr(case,
+    turn["reply"] += dialogue.tr(turn if "lang" in turn else case,
         f" Второй тур можно заказать в диалоге «{title}». В одном диалоге можно заказать только один тур, "
         "чтобы я правильно понял ваши пожелания и не перепутал выезды.",
         f" You can book your second tour in “{title}”. Each conversation is for one tour only "

@@ -541,6 +541,8 @@ def test_updates_at_thresholds_change_only_existing_message(client):
         catalog_progress.report(db, case, item, "searching")
         timeouts = store.config(db)["timeouts"]
     resolve_telegram(client, telegram_command(client), message_id=123)
+    with store.connect() as db:
+        db.execute("UPDATE cases SET lang='en' WHERE id=%s", (case["id"],))
     for elapsed, expected in ((14.99, None), (15, "checking"), (29.99, None), (30, "checking_program"),
                               (59.99, None), (60, "still_checking"), (90, None)):
         with store.connect() as db:
@@ -550,6 +552,7 @@ def test_updates_at_thresholds_change_only_existing_message(client):
         command = telegram_command(client)
         if expected:
             assert command["method"] == "editMessageText" and command["args"]["message_id"] == 123
+            assert command["args"]["text"] == catalog_progress.UPDATES[expected]["en"]
             resolve_telegram(client, command)
         else:
             assert not command

@@ -39,10 +39,11 @@ def test_free_knowledge_question_through_both_mcp_levels(client, tools, monkeypa
 
     def respond(role, data):
         if "supplement" in data:
+            assert data["language"] == "en"
             assert "DOC-98" not in str(data) and "private.pdf" not in str(data)
             return {"index": 0, "quote": fact if mode != "forged" else "Free transport.",
                     "relevant": mode != "unrelated", "conflict": mode == "conflict"}
-        return {"intent": "company", "tasks": [] if mode == "off" else [
+        return {"intent": "company", "message_language": "en", "tasks": [] if mode == "off" else [
             {"id": "support", "tool": "search_knowledge", "arguments": {"question": query}}]}
 
     install(monkeypatch, respond)
@@ -53,6 +54,8 @@ def test_free_knowledge_question_through_both_mcp_levels(client, tools, monkeypa
         send(1, "How experienced is Viapol and can we have a breather along the way?")
         if mode == "late":
             assert fact not in str(state(ident)[1])
+            with store.connect() as db:
+                db.execute("UPDATE cases SET lang='ru' WHERE id=%s", (ident,))
             deadline = monotonic() + 12
             while monotonic() < deadline and len(state(ident)[1]) == 1:
                 sleep(0.1)

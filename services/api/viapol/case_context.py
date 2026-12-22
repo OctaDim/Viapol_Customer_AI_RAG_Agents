@@ -59,6 +59,8 @@ class Preferences(TypedDict, total=False):
 
 
 class Questions(TypedDict, total=False):
+    communication_lang: Literal["ru", "en"]
+    selection_lang: Literal["ru", "en"]
     tour_choice: Record
     pending_clarification: Record
     program_question: Record
@@ -156,7 +158,7 @@ def fingerprint(data):
 def version(case):
     # Opaque equality token, small enough to round-trip through JSON numbers.
     return int(
-        fingerprint([case[k] for k in ("id", "lang", "mode", "assignment_version", "selection_version", "state")])[
+        fingerprint([case[k] for k in ("id", "mode", "assignment_version", "selection_version", "state")])[
             :13
         ],
         16,

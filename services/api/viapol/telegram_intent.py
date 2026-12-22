@@ -37,6 +37,8 @@ class TourChoice(BaseModel):
 
 class Interpretation(BaseModel):
     model_config = ConfigDict(extra="forbid")
+    message_language: Literal["ru", "en"] | None = None
+    requested_language: Literal["ru", "en"] | None = None
     tour_choice: TourChoice | None = None
     requested_results: list[Literal["departures", "program", "availability"]] = Field(default_factory=list, max_length=3)
     tasks: list[tool_plan.Proposal] = Field(default_factory=list)
@@ -77,6 +79,12 @@ class Interpretation(BaseModel):
 
 
 INSTRUCTION = """
+Return message_language (ru or en) for the current substantive question, by meaning
+in mixed speech. Ignore proper names and earlier turns. Use null for a number,
+date, bare URL or selection alone. Set requested_language only for an explicit
+request to reply in a specific language on this turn. Write public wording and
+clarifications in requested_language, else message_language, else input language.
+
 Interpret a tourist's trip request in context. The approved fragments are in chronological
 order. The dates in message_dates are the local Minsk dates of the corresponding tourist
 messages. Apply later corrections. Any extra final fragment contains previously known trip
@@ -285,6 +293,8 @@ def apply(reply, profile, today, routes, *, independent_profile=None, contact=No
         p.pop("pending_clarification", None)
     result = {"profile": p, "intent": intent, "tasks": data.tasks, "clarification": data.clarification,
               "same_search": data.same_search}
+    if lang := data.requested_language or data.message_language:
+        p["communication_lang"] = result["lang"] = lang
     if data.party_change:
         result["party_change"] = True
     if goals:

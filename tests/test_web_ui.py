@@ -139,7 +139,9 @@ class ApiFixture:
         after = int(parameters.get("after", [0])[0])
         messages = [record for record in self.messages.get(case, []) if record["id"] > after]
 
-        if path == "/v1/history":
+        if path == "/v1/language":
+            reply(body)
+        elif path == "/v1/history":
             reply({"case": case, "messages": messages, "options": self.options.get(case, []),
                    "actions": self.actions.get(case, []), "settings": self.settings})
         elif path == "/v1/events":
@@ -955,3 +957,28 @@ def test_progress_reconciles_lost_receipt_before_background_retry(browser, web_s
         expect(view.locator("#history article.ai")).to_have_count(1)
         expect(view.locator("#pending article")).to_have_count(0)
         assert len(fixture.calls) == len(fixture.attempts) == 1
+
+
+@pytest.mark.parametrize("channel,width", [("widget", 390), ("pwa", 1440)])
+def test_switch_changes_controls_only(browser, web_servers, channel, width):
+    from playwright.sync_api import expect
+
+    fixture = ApiFixture()
+    switches = []
+    with browser.new_context(service_workers="block", viewport={"width": width, "height": 850}) as context:
+        fixture.install(context)
+        def language(route):
+            if route.request.method == "OPTIONS":
+                return fixture.handle(route, route.request)
+            switches.append(route.request.post_data_json)
+            route.fulfill(json=switches[-1], headers={"Access-Control-Allow-Origin": "*"})
+        context.route("**/v1/language", language)
+        _, view = open_website(context, web_servers, channel, "ru")
+        send_text(view, "Ваше сообщение", "Отправить", "Какие есть поездки?")
+        expect(view.locator("#options")).to_contain_text("Места по данным сайта")
+        view.locator("#lang").select_option("en")
+        expect(view.locator("#options button").first).to_have_text("I want to go")
+        expect(view.locator("#options")).to_contain_text("Места по данным сайта")
+        expect(view.locator("#history article.ai")).to_have_count(1)
+        assert switches == [{"lang": "en", "case": 100}] and len(fixture.calls) == 1
+        assert view.locator("body").evaluate("el => el.scrollWidth <= el.clientWidth")

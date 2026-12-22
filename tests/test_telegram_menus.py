@@ -47,7 +47,8 @@ def test_tourist_start_uses_a_persistent_menu_and_legacy_button_asks_about_the_t
     menu = start["reply_markup"]
     assert menu["is_persistent"]
     start_button = "▶️ Start" if language == "en" else "▶️ Старт"
-    assert menu["keyboard"] == [[{"text": start_button}, {"text": requests}]]
+    assert menu["keyboard"] == [[{"text": start_button}, {"text": requests}],
+                                [{"text": "🇷🇺 Русский"}, {"text": "🇬🇧 English"}]]
     assert "inline_keyboard" not in menu
     with store.connect() as db:
         count = db.execute("SELECT count(*) FROM messages WHERE author='tourist'").fetchone()["count"]

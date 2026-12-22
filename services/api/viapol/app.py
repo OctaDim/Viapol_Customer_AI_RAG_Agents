@@ -468,7 +468,7 @@ def ack(bot:Bot,command:int,body:Ack):
             first=db.execute('INSERT INTO deliveries(transfer,case_id) VALUES(%s,%s) ON CONFLICT DO NOTHING RETURNING transfer',(cmd['transfer'],cmd['case_id'])).fetchone()
             if first:
                 c=db.execute('SELECT * FROM cases WHERE id=%s FOR UPDATE',(cmd['case_id'],)).fetchone()
-                routing.public(db,c,'system','Viapol staff received your request.' if c['lang']=='en' else 'Сотрудник Виаполя получил ваше обращение.')
+                routing.public(db,c,'system','Viapol staff received your request.' if routing.communication_language(c)=='en' else 'Сотрудник Виаполя получил ваше обращение.')
         if cmd['method']=='createForumTopic':
             if not body.thread:raise HTTPException(422)
             db.execute('UPDATE topics SET thread=%s WHERE staff_id=%s AND case_id=%s AND thread IS NULL',

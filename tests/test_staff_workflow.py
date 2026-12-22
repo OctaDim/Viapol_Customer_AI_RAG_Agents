@@ -801,13 +801,14 @@ def test_take_dialog_version_fences_concurrent_actions(client):
         assert db.execute("SELECT count(*) AS n FROM messages WHERE public").fetchone()["n"] == 1
 
 
-def test_handoff_buttons_confirm_assignment_show_history_and_allow_reply(client):
+@pytest.mark.parametrize("communication", ["ru", "en"])
+def test_handoff_buttons_confirm_assignment_show_history_and_allow_reply(client, communication):
     with store.connect() as db:
         case_id, _ = arrange(db)
         case = db.execute("SELECT * FROM cases WHERE id=%s", (case_id,)).fetchone()
         store.message(db, case_id, "tourist", "Есть места на этот выезд?")
         store.message(db, case_id, "tourist", "pick:old-selection")
-        routing.handoff(db, case, case["state"], "Уточнить выезд")
+        routing.handoff(db, case, case["state"] | {"communication_lang": communication}, "Уточнить выезд")
     summary = client.post("/internal/telegram/staff/next").json()
     assert summary["args"]["chat_id"] == 700
     assert summary["args"]["message_thread_id"] == 30
@@ -865,5 +866,8 @@ def test_handoff_buttons_confirm_assignment_show_history_and_allow_reply(client)
         assert client.post(path + "/begin", json={"lease": command["lease"]}).json() == {"send": True}
         assert client.post(path + "/ack", json={"lease": command["lease"]}).json() == {"sent": True}
         delivered.append(command["args"]["text"])
-    assert delivered.count("Сотрудник Виаполя получил ваше обращение.") == 1
+    assert delivered.count("Сотрудник Виаполя получил ваше обращение." if communication == "ru"
+                           else "Viapol staff received your request.") == 1
+    assert ("Разговор продолжает сотрудник Виаполя." if communication == "ru"
+            else "A member of Viapol staff is now with you.") in delivered
     assert delivered[-1] == "Сотрудник Виаполя · На этот выезд есть места."

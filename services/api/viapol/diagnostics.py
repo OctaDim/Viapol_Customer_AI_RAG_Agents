@@ -77,6 +77,7 @@ class Delivery(Step):
 
 
 class Publication(Strict):
+    language: Literal["ru", "en"] | None = None
     substantive: bool | None = None
     cards: list[PositiveInt] = Field(default_factory=list)
     successor: PositiveInt | None = None
@@ -219,10 +220,10 @@ def action(db, item, result):
         append(db, item, Step(kind="action", stage="queue", started=now(), result=result, duration=0))
 
 
-def publication(db, item, result, message=None, source="api", *, cards=None, successor=None, substantive=None):
+def publication(db, item, result, message=None, source="api", *, cards=None, successor=None, substantive=None, language=None):
     if item["bot"] == "staff":
         return
-    value = Publication(result=result, message=message, source=source, time=now(), substantive=substantive,
+    value = Publication(result=result, message=message, language=language, source=source, time=now(), substantive=substantive,
                         cards=cards or [], successor=successor)
     db.execute("""
         UPDATE inbox SET event=jsonb_set(event,'{diagnostics,publication}',%s)
@@ -240,7 +241,7 @@ def publish(db, item, turn, message):
     )
     publication(db, item, "unavailable" if failed else "answered", message,
                 "api" if failed else turn.get("reply_source", "api"), cards=turn.get("published_cards"),
-                substantive=substantive)
+                substantive=substantive, language=turn.get("lang"))
 
 
 def delivery(db, cmd, result):

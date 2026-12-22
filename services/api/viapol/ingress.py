@@ -115,6 +115,10 @@ def accept_web(db, case, text, lang, program_context, mode=None, *, operation=No
 
 
 def bind_turn(db, case, bot, seq, text, *, posted_at=None):
+    if routing.language_control(db, case, text, bot):
+        db.execute("""UPDATE inbox SET done=true,case_id=%s,attempt_id=NULL,attempt_until=NULL
+                      WHERE bot=%s AND seq=%s""", (case["id"], bot, seq))
+        return
     posted_at = posted_at or datetime.now(UTC)
     message_id = store.message(db, case["id"], "tourist", routing.tourist_turn_text(text, case["lang"]))
     part = {"text": text, "posted_at": posted_at.isoformat(), "message_id": message_id}
@@ -276,7 +280,9 @@ def turn_parts(item):
 
 def assistant_free_form(case, item):
     text = item["work_text"]
-    if text is None or text.startswith(("/", "pick:", "keep:", "inspect:", "staff-question:")):
+    if text is None or text.startswith(("pick:", "keep:", "inspect:", "staff-question:")):
+        return False
+    if text.startswith("/") and not (text.lower().startswith(("/ru", "/en")) and not routing.language_hint(text)):
         return False
     if item["event"].get("callback_query"):
         return False
@@ -317,7 +323,7 @@ def acknowledge_preferences(case, context, item, provisional, result):
             return
         if source_mcp.enabled() and not authorized_turn(db, current, saved):
             return
-        t = {"lang": case["lang"]}
+        t = {"lang": after.get("communication_lang", case["lang"])}
         sizes = after.get("party_sizes")
         if sizes and sizes != before.get("party_sizes"):
             counts = ", ".join(str(size) for size in sizes)
@@ -442,7 +448,7 @@ def calculate(case, cfg, item, *, published_profile=None, on_interpretation=None
                 "channel": case.get("origin_channel", item["bot"]),
                 "versions": {"context": case["snapshot"].context_version if case.get("snapshot") else 0,
                              "selection": case["selection_version"], "assignment": case["assignment_version"]},
-                "text":text, "posted_at":posted_at, "lang":case["lang"], "profile":profile,"cfg":cfg,
+                "text":text, "posted_at":posted_at, "lang":profile.get("communication_lang", case["lang"]), "profile":profile,"cfg":cfg,
                 "case_id":case["id"], "case_mode":case["mode"], "booking": booked, "conversation": case.get("conversation"), "context_read": installed, "message_id":message_id,
                 "program_context":item["event"].get("program_context"),
                 "program_card":item["event"].get("program_card"),
@@ -455,7 +461,7 @@ def calculate(case, cfg, item, *, published_profile=None, on_interpretation=None
 def route_to_owner(db, case, deferred, item):
     forward_deferred(db, case, deferred)
     for text, _, message_id in turn_parts(item):
-        if text.startswith(("staff-question:", "keep:", "/fare ", "pick:", "/move", "/cancel", "/number", "/staff", "/ru", "/en")):
+        if text.startswith(("staff-question:", "keep:", "/fare ", "pick:", "/move", "/cancel", "/number", "/staff")):
             body = ("A staff member is handling this conversation. Send them a message here." if case["lang"] == "en"
                     else "Диалог уже ведёт сотрудник. Напишите ему здесь.")
             routing.public(db, case, "system", body)
@@ -503,12 +509,9 @@ def execute(item):
             diagnostics.publication(db, item, "stopped")
             complete(db, item)
             return True
-        requested_lang = item["event"].get("lang") if item["bot"] == "web" else None
-        if item["work_text"].lower() in ("/ru","/en"):
-            requested_lang = item["work_text"][1:].lower()
-        if requested_lang and requested_lang != case["lang"]:
-            case["lang"] = requested_lang
-            db.execute("UPDATE cases SET lang=%s WHERE id=%s", (requested_lang,case_id))
+        if routing.language_control(db, case, item["work_text"], item["bot"]):
+            complete(db, item)
+            return True
         deferred = deferred_search(db, case)
         if case["mode"]=="human":
             route_to_owner(db, case, deferred, item)
@@ -580,7 +583,8 @@ def execute_dialogue(item, case, cfg, deferred, retry):
     context = case
     if use_context and not earlier and item["work_text"] == "/staff":
         # Direct contact needs no profile read. The handoff tool retains it under lock.
-        context = case | {"state": {}, "booking": None}
+        context = case | {"state": {}, "booking": None,
+                          "lang": case["state"].get("communication_lang", case["lang"])}
     elif use_context:
         sections = ["preferences", "current_selection", "previous_selection", "chosen_departure",
                     "pending_questions", "case_mode"]
@@ -609,7 +613,7 @@ def execute_dialogue(item, case, cfg, deferred, retry):
         def on_interpretation(result):
             nonlocal pending
             if pending is None and not use_context and result["intent"] in ("program", "company"):
-                pending = knowledge.begin(cfg, context, item["work_text"])
+                pending = knowledge.begin(cfg, context | {"lang": result.get("lang", context["lang"])}, item["work_text"])
             if result["intent"] in ("plan", "program_availability"):
                 acknowledge_preferences(case, context, item, earlier, result)
 

@@ -25,6 +25,8 @@ let lang = store.read('lang', 'ru') === 'en' ? 'en' : 'ru';
 let t = translator(lang);
 let settings = store.read('settings', {});
 let options = [];
+let selectionLang = lang;
+let savingLanguage = Promise.resolve();
 let suggestedActions = [];
 let cursor = 0;
 let noticeCursor = store.read('noticeCursor', 0);
@@ -166,7 +168,8 @@ function renderNotices() {
 
 function renderOptions() {
   const searching = searchPhases.has(progress?.phase);
-  showOptions(searching ? [] : options, comparing, settings, lang, t, option => submit(`pick:${option.key}`, t('pick')));
+  showOptions(searching ? [] : options, comparing, settings, selectionLang, translator(selectionLang),
+    option => submit(`pick:${option.key}`, t('pick')), t);
 }
 
 function renderActions() {
@@ -204,7 +207,9 @@ function applyHistory(history) {
     renderActions();
   }
   for (const message of history.messages) append(message);
-  if (JSON.stringify(options) !== JSON.stringify(history.options || [])) {
+  if (JSON.stringify(options) !== JSON.stringify(history.options || []) ||
+      (history.selection_lang && selectionLang !== history.selection_lang)) {
+    selectionLang = history.selection_lang || history.lang || lang;
     options = history.options || [];
     renderOptions();
   }
@@ -226,6 +231,7 @@ function setActive(history) {
     const previous = activeCase ?? store.read('activeCase');
     if (previous != null && previous !== history.case) $('text').value = '';
     activeCase = history.case;
+    if (history.lang && history.lang !== lang) saveLanguage();
     cursor = 0;
     options = [];
     suggestedActions = [];
@@ -347,6 +353,7 @@ async function flushPending() {
       const sendable = live.text && Date.now() < deadline(live);
       if (!accepted && sendable) {
         try {
+          await savingLanguage;
           accepted = (await api.json('/v1/messages', {
             text: live.text, lang: live.lang, operation, case: id, context: live.context,
           })).accepted;
@@ -526,10 +533,19 @@ async function resume() {
   }
 }
 
+function saveLanguage() {
+  if (activeCase != null && token) {
+    const change = {lang, case: activeCase};
+    savingLanguage = savingLanguage.then(() => api.json('/v1/language', change))
+      .then(() => scheduleRefresh()).catch(() => status('offline'));
+  }
+}
+
 $('lang').onchange = () => {
   lang = $('lang').value;
   store.write('lang', lang);
   language();
+  saveLanguage();
 };
 $('case-switch').onchange = () => switchCase(Number($('case-switch').value));
 $('compose').onsubmit = event => {
@@ -561,7 +577,10 @@ window.addEventListener('message', event => {
 document.addEventListener('visibilitychange', () => {
   if (document.visibilityState === 'visible') resume();
 });
-window.addEventListener('online', resume);
+window.addEventListener('online', () => {
+  saveLanguage();
+  resume();
+});
 window.addEventListener('offline', () => {
   stopStream();
   status('offline');

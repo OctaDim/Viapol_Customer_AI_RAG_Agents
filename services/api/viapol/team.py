@@ -7,6 +7,7 @@ from pydantic import BaseModel, ConfigDict, Field, validate_call
 
 from .routing import (
     TRANSLATION_ACTIONS,
+    communication_language,
     ensure_topic,
     public,
     staff_text,
@@ -49,7 +50,7 @@ def assignment_notice(db, case, chat, cfg):
     admin = chat in administrator_chats(db, cfg)
     label = (
         "A Viapol administrator is now with you." if admin else "A member of Viapol staff is now with you."
-    ) if case["lang"] == "en" else (
+    ) if communication_language(case) == "en" else (
         "Разговор продолжает администратор Виаполя." if admin else "Разговор продолжает сотрудник Виаполя."
     )
     public(db, case, "system", label)
@@ -183,7 +184,7 @@ def return_to_ai(db, case, cfg):
         UPDATE cases SET owner=NULL,mode=%s,assignment_version=assignment_version+1 WHERE id=%s
     """, ("closed" if terminal else "ai", case["id"]))
     clear_human_tasks(db, case)
-    label = "Back with the assistant." if case["lang"] == "en" else "Подбор снова ведёт помощник."
+    label = "Back with the assistant." if communication_language(case) == "en" else "Подбор снова ведёт помощник."
     public(db, case, "system", label)
 
 
@@ -227,7 +228,7 @@ def phone(db, case, chat):
     """, (case["id"],))
     if result.rowcount:
         clear_human_tasks(db, case)
-        label = "Moved to a phone call." if case["lang"] == "en" else "Переведено в звонок."
+        label = "Moved to a phone call." if communication_language(case) == "en" else "Переведено в звонок."
         public(db, case, "system", label)
     staff_text(db, chat, case["id"], "Переведено в звонок." if result.rowcount else "Обращение уже переведено в звонок или не ожидает ответа.")
 

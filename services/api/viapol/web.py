@@ -114,7 +114,13 @@ class PublicAction(BaseModel):
     text: str
 
 
+class InterfaceLanguage(CurrentCase):
+    model_config = ConfigDict(strict=True, extra="forbid")
+    lang: Literal["ru", "en"]
+
+
 class History(CurrentCase):
+    selection_lang: Literal["ru", "en"]
     lang: Literal["ru", "en"]
     mode: str
     settings: BrowserSettings
@@ -197,6 +203,14 @@ def known_program_context(db, context):
     return result[0] if len(result) == 1 else None
 
 
+@router.post("/language", response_model=InterfaceLanguage)
+def language(body: InterfaceLanguage, key: BrowserKey):
+    with store.connect() as db:
+        case = case_for(db, key, body.case, lock=True)
+        db.execute("UPDATE cases SET lang=%s WHERE id=%s", (body.lang, case["id"]))
+    return body
+
+
 def digest_input(body):
     # Keep the final null for receipts issued before removal of the manual mode.
     return store.digest(json.dumps([body.text, body.lang, body.context, None], ensure_ascii=False))
@@ -220,11 +234,10 @@ def send(body: Input, background: BackgroundTasks, key: BrowserKey):
             if old["fingerprint"] != fingerprint:
                 raise HTTPException(409, "Operation already has another payload")
         else:
-            context = known_program_context(db, body.context) if case["origin_channel"] == "widget" else None
-            if case["lang"] != body.lang:
-                db.execute("UPDATE cases SET lang=%s WHERE id=%s", (body.lang, case_id))
-                case["lang"] = body.lang
-            ingress.accept_web(db, case, body.text.strip(), body.lang, context,
+            hint = routing.language_hint(body.text.strip())
+            context = known_program_context(db, body.context) if not hint and case["origin_channel"] == "widget" else None
+            # A retried offline message carries its original UI language in the receipt.
+            ingress.accept_web(db, case, body.text.strip(), case["lang"], context,
                                operation=body.operation, identity=key.identity)
     if new:
         background.add_task(ingress.run_case, case_id)
@@ -275,13 +288,14 @@ def get_history(key: BrowserKey, after: Cursor = 0, case: int | None = None):
         state = row["state"]
         actions = [action for action in state.get("actions", [])
                    if not dialogue.legacy_manual_action(action["action"]) and not action["action"].startswith("keep:")]
-        return {"case": row["id"], "lang": row["lang"], "mode": row["mode"],
+        selection_lang = state.get("selection_lang", row["lang"])
+        return {"case": row["id"], "lang": row["lang"], "mode": row["mode"], "selection_lang": selection_lang,
                 "settings": cfg,
                 "messages": history(db, row, after, key, config),
                 "progress": catalog_progress.current(db, row["id"]),
                 "draft": reply_stream.current(db, row["id"]),
-                "options": cards(state, cfg["show_website_link"], row["lang"]),
-                "actions": actions}
+                "options": cards(state, cfg["show_website_link"], selection_lang),
+                "actions": routing.localized_actions(actions, row["lang"])}
 
 
 def stream_batch(key, case, after, notice_after, *, include_mode=False):
