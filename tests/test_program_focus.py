@@ -290,3 +290,73 @@ def test_comparing_a_different_pair_does_not_query_the_chosen_trip(monkeypatch):
     monkeypatch.setattr(related_tasks, "request_knowledge", lambda t, card: reads.append(card))
     related_tasks.prepare(state)
     assert state["agenda"].evidence["cards"] == pair and not reads
+
+
+@pytest.mark.parametrize("intent", ["program", "compare"])
+def test_common_qualified_statement_has_support_in_each_program(monkeypatch, intent):
+    first = observation().rows[0].model_dump()
+    second = first | {"url": "https://viapol.by/another.htm", "title": "Second tour", "key": "9"}
+    from services.api.viapol import company_facts
+
+    monkeypatch.setattr(company_facts, "read", lambda _: [])
+    wording = "The weaver demonstrates the loom, but trying it yourself is not confirmed."
+
+    def generate(data):
+        return {"results": [statement(c["ref"], LOOM) | {"status": "partial", "answer": wording}
+                            for c in data["candidates"]]}
+
+    def validate(data):
+        assert len(data["claims"]) == 2
+        assert all(LOOM in c["evidence"] for c in data["claims"])
+        return {"supported": True}
+
+    result, reads = graph(monkeypatch, {"options": [first, second]}, "Can we use the loom ourselves?",
+                          {"intent": intent, "topics": ["loom"], "program_refs": [1, 2]},
+                          {URL: [LOOM], second["url"]: [LOOM]}, generate, validate)
+    assert len([r for r in reads if r[0] == "read_program"]) == 2
+    assert result["reply"].count(wording) == 1
+    assert first["title"] in result["reply"] and second["title"] in result["reply"]
+
+
+def test_technical_failure_during_correction_keeps_original_question_for_staff(monkeypatch):
+    from services.api.viapol import assessment, turn_limits
+
+    first = observation().rows[0].model_dump()
+    second = first | {"url": "https://viapol.by/b.htm", "title": "Park", "key": "b"}
+    attempts = []
+    original = dialogue._call_model
+
+    def answer(settings, role, instruction, content):
+        if instruction == assessment.EXPLAIN:
+            attempts.append(role)
+            if len(attempts) > 1:
+                return turn_limits.Failure("rate_limit")
+        return original(settings, role, instruction, content)
+
+    def generate(data):
+        return {"results": [statement(c["ref"], WALK) for c in data["candidates"]]}
+
+    def reject(data):
+        ref = data["claims"][0]["statements"][0]["ref"]
+        return {"supported": False, "issues": [{"ref": ref, "condition": 1, "reason": "wrong_subject"}]}
+
+    monkeypatch.setattr(dialogue, "_call_model", answer)
+    result, _ = graph(monkeypatch, {"options": [first, second]}, "How long is the walk?",
+                      {"intent": "program", "topics": ["walk"], "program_refs": [1, 2]},
+                      {URL: [WALK], second["url"]: [WALK]}, generate, reject, message_id=77)
+    assert attempts == ["primary", "primary", "fallback"]
+    assert result.get("unavailable") and result["profile"]["fallback_question"] == 77
+    assert result["actions"][0]["action"] == "staff-question:77"
+    assert WALK not in result["reply"]
+
+
+def test_recovery_after_both_providers_fail_cannot_start_a_new_pair():
+    from services.api.viapol import turn_limits
+
+    cfg = turn("en")["cfg"]
+    event = {"diagnostics": {"attempts": [{"started": 0.0, "steps": [
+        {"kind": "action", "stage": "semantic", "result": "both_failed", "started": 1.0, "duration": 0.0}
+    ]}]}}
+    restored = turn_limits.Budget(cfg, {"event": event, "work_text": "Travel"})
+    assert not restored.model()
+    assert turn_limits.Budget(cfg).model()

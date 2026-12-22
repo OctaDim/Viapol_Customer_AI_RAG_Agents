@@ -246,3 +246,103 @@ def test_wish_review_preserves_public_travel_fields_only(monkeypatch, recognizer
     if public:
         assert reviews == [{"route": place, "departure_city": "Минск"}]
         assert place in contents and "Минск" in contents
+
+
+def test_english_review_uses_the_screened_city_before_route_translation(monkeypatch, recognizers):
+    from services.api.viapol import assessment, wish_review
+    from tests.test_wish_registry import apply
+
+    t = turn("en")
+    t["cfg"]["timeouts"]["llm_privacy_controller_seconds"] = 60
+    text = "A city tour of Minsk with an indoor visit."
+    t.update(message_id=8, model_messages=[(text, None)], profile={})
+    proposal = apply({}, 8, {"op": "add", "kind": "preferred", "description": "indoor visit"},
+                     route="Минск", departure_city="Minsk")
+
+    def validate_review(state, instruction, content, validate):
+        assert json.loads(content)["locations"] == {"route": "Minsk", "departure_city": "Minsk"}
+        return validate('{"supported":true,"duplicates":[]}')
+
+    monkeypatch.setattr(assessment, "propose", validate_review)
+    with provider(monkeypatch) as calls:
+        prepared = dialogue.approved_fragments(t, [text])
+        assert prepared == [text]
+        outcome = wish_review.review(t, proposal, prepared, dialogue.approved_fragments)
+    assert outcome == "ok" and proposal["profile"]["route"] == "Минск"
+    approved = [body["messages"][-1]["content"] for _, _, body in calls]
+    assert "Minsk" in approved and "Минск" not in approved
+
+
+@pytest.mark.parametrize("phrase", ["Троицкому предместью", "ТРОИЦКОМУ ПРЕДМЕСТЬЮ"])
+def test_official_landmark_survives_inflection_in_program_but_not_home_address(recognizers, phrase):
+    itinerary = f"Во время пешеходной прогулки по живописному {phrase} вы увидите старый город."
+    address = f"Мой домашний адрес: {phrase}"
+    # Official program excerpts and tourist data are separate fragments.
+    safe = privacy.prepare_fragment(itinerary, "en", 9, recognizers, dialogue.ROUTES)
+    assert safe == itinerary
+    assert phrase not in privacy.prepare_fragment(address, "en", 9, recognizers, dialogue.ROUTES)
+    private = privacy.prepare_fragment(itinerary + "; " + address, "en", 9, recognizers, dialogue.ROUTES)
+    assert phrase not in private.split(";")[-1]
+
+
+def test_location_reference_bound_to_current_program_question(monkeypatch, recognizers):
+    from services.api.viapol import programs
+
+    text = "Is admission included at the museum in Zaslavl or do we pay separately?"
+    t = turn("en")
+    t["cfg"]["timeouts"].update(llm_primary_seconds=60, llm_privacy_controller_seconds=60)
+    t.update(message_id=8, text=text, model_messages=[(text, datetime.now(UTC))], profile={})
+
+    def answer(body):
+        content = json.loads(body["messages"][-1]["content"])
+        token = re.search(r"place_[a-f0-9]{12}", content["fragments"][0])
+        assert token
+        return json.dumps({"intent": "program", "program_destination": token[0],
+                           "topics": ["admission", token[0]]})
+
+    with provider(monkeypatch, answer=answer) as calls:
+        result = dialogue.interpret_telegram(t)
+    assert result["intent"] == "program"
+    assert programs.matches_route({"route": "Заславль"}, result["program_destination"])
+    assert not programs.matches_route({"route": "Минск"}, result["program_name"])
+    assert "Zaslavl" not in str(result["profile"]) and "place_" not in str(result["profile"])
+    assert all("Zaslavl" not in body["messages"][-1]["content"] for _, _, body in calls)
+
+
+@pytest.mark.parametrize("city", ["Мире", "Несвиже"])
+def test_verified_city_forms_in_context_but_never_in_private_clause(recognizers, city):
+    text = f"Сравните программы в {city}."
+    assert privacy.prepare_fragment(text, "ru", 7, recognizers, dialogue.ROUTES) == text
+    address = f"Мой домашний адрес в {city}."
+    assert city not in privacy.prepare_fragment(address, "ru", 7, recognizers, dialogue.ROUTES)
+
+
+def test_landmark_in_short_inclusion_and_ambiguous_person_are_distinct(recognizers):
+    service = "Экскурсия по Троицкому предместью"
+    assert privacy.prepare_fragment(service, "en", 9, recognizers, dialogue.ROUTES) == service
+    person = "Меня зовут Троицкий, хочу на экскурсию."
+    assert "Троицкий" not in privacy.prepare_fragment(person, "ru", 9, recognizers, dialogue.ROUTES)
+
+
+def test_numbered_program_is_screened_in_the_same_form_as_the_model_sees(monkeypatch, recognizers):
+    from services.api.viapol import assessment
+
+    url = "https://viapol.by/travel.htm"
+    details = {url: {"source": url, "checked_at": "2026-12-23T00:00:00Z",
+                     "description": ["Катание на пролетках", "Обед в национальном стиле",
+                                     "Продолжительность экскурсии: 120 км, 6 часов"]}}
+    t = turn()
+    t["cfg"]["timeouts"]["llm_privacy_controller_seconds"] = 60
+    t.update(profile={}, text="Есть ли обед?")
+    checked = []
+
+    def verify(turn, candidates, payload, cards, details):
+        checked.append(payload["candidates"][0]["evidence"])
+        return candidates[0]["evidence"]
+
+    monkeypatch.setattr(assessment, "checked_answer", verify)
+    with provider(monkeypatch) as calls:
+        evidence = assessment.explain(t, [{"url": url}], details, t["text"])
+    assert "Обед в национальном стиле" in evidence.splitlines()
+    assert "[2] Обед в национальном стиле" in checked[0]
+    assert checked[0] in [body["messages"][-1]["content"] for _, _, body in calls]

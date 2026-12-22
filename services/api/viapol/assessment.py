@@ -159,20 +159,42 @@ def propose(t, instruction, content, validate):
     return None
 
 
-def numbered(candidates):
-    def number(text):
-        if "\n" not in text:
-            return text
-        return "\n".join(f"[{i}] {line}" for i, line in enumerate(text.splitlines(), 1))
+def number(text):
+    if "\n" not in text:
+        return text
+    return "\n".join(f"[{i}] {line}" for i, line in enumerate(text.splitlines(), 1))
 
+
+def numbered(candidates):
     return [c | {"evidence": number(c["evidence"])} for c in candidates]
+
+
+def screen_evidence(t, fragments, indices, cards):
+    from .dialogue import approved_fragments
+
+    # Preserve list boundaries during recognition. Keep plain lines locally
+    # for quote binding, but only send the exact approved numbered version.
+    marked = list(fragments)
+    for i in indices:
+        marked[i] = number(marked[i])
+    safe = approved_fragments(t, marked, parallel=True, cards=cards)
+    if safe is None or len(safe) != len(marked):
+        return None
+    for i in indices:
+        if "\n" not in fragments[i]:
+            continue
+        plain = "\n".join(line.removeprefix(f"[{n}] ") for n, line in enumerate(safe[i].splitlines(), 1))
+        if number(plain) != safe[i]:
+            return None
+        safe[i] = plain
+    return safe
 
 
 def evaluate(t, cards, details, requested, raw):
     from .dialogue import approved_fragments
 
     fragments = [t["text"] if item.get("question") else item["description"] for item in requested] + raw
-    prepared = approved_fragments(t, fragments, parallel=True, cards=cards)
+    prepared = screen_evidence(t, fragments, range(len(requested), len(fragments)), cards)
     if prepared is None:
         return False
     conditions = [{key: item[key] for key in ("kind", "priority", "destination", "question") if key in item}
@@ -457,10 +479,10 @@ def guide(t, cards, details):
 
 
 def explain(t, cards, details, question, *, guidance=False):
-    from .dialogue import approved_fragments
-
     constraints = [item for item in wishes(t) if not item.get("question")]
     requested = [{"description": question, "kind": "preferred"}]
+    if flow := t.get("agenda"):
+        flow.evidence.pop("shared_answer", None)
     source = []
     rows = [details.get(programs.program_url(card["url"])) or {} for card in cards]
     evidence = [evidence_lines(card, data, sections=True) for card, data in zip(cards, rows, strict=True)]
@@ -480,7 +502,7 @@ def explain(t, cards, details, question, *, guidance=False):
     fragments.extend(topics)
     if t["profile"].get("earliest_departure"):
         fragments.append(t["profile"]["earliest_departure"])
-    safe = approved_fragments(t, fragments, parallel=True, cards=cards)
+    safe = screen_evidence(t, fragments, range(len(requested), len(requested) + len(cards)), cards)
     if safe is None:
         return None
     conditions = [item | {"description": safe[i], "id": i + 1} for i, item in enumerate(requested)]
@@ -498,8 +520,6 @@ def explain(t, cards, details, question, *, guidance=False):
 
 def refresh_evidence(t, candidates, cards, details, issues):
     from . import catalog_workflow, domain_mcp
-    from .dialogue import approved_fragments
-
     flow = t.get("agenda")
     budget = turn_limits.active.get()
     if not flow or not t.get("context_read") or not budget or budget.remaining_models < 2:
@@ -535,7 +555,7 @@ def refresh_evidence(t, candidates, cards, details, issues):
                 continue
             schedule = [related.get("date"), programs.start_time(programs.with_program(related, data))]
             source = "\n".join(filter(None, [*schedule, evidence_lines(related, data, sections=True)]))
-            approved = approved_fragments(t, [source], cards=cards)
+            approved = screen_evidence(t, [source], range(1), cards)
             if approved is None:
                 return False
             if approved[0] != item["evidence"]:
@@ -600,7 +620,15 @@ def checked_answer(t, candidates, payload, cards, details):
             break
         if verdict.supported:
             if flow := t.get("agenda"):
-                flow.evidence["all_confirmed"] = all(row.status == "confirmed" for row in combined.values())
+                # A common conclusion requires the same independently
+                # supported parts for every program, including qualifications.
+                variants = {tuple((row.status, row.answer) for row in parts.values())
+                            for parts in matrix.values()}
+                flow.evidence["shared_answer"] = (
+                    len(variants) == 1 and all(row.quote for row in combined.values())
+                    and all(not details.get(programs.program_url(c.get("url")), {}).get("cached")
+                            for c in cards)
+                )
             return render_parts(matrix), attempt.role
         if budget:
             budget.semantic_rejected = True
@@ -652,7 +680,7 @@ def check_claims(t, conditions, candidates, matrix, earliest=None, *, partial=Fa
     verification = {"language": t["lang"], "conditions": conditions}
     if earliest:
         verification["earliest_departure"] = earliest
-    verification["claims"] = [{"evidence": c["evidence"],
+    verification["claims"] = [{"evidence": number(c["evidence"]),
                                "review_unknown": any(row.status == "unknown" for row in matrix[c["ref"]].values()),
                                "statements": [row.model_dump() for row in matrix[c["ref"]].values()]}
                               for c in candidates]

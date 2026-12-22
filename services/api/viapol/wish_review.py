@@ -87,18 +87,31 @@ def review(turn, result, prepared, approved_fragments):
                                 if name in ("description", "public_description")))
     if not all(passes_public_text_filter(text) for text in fields):
         return "unsafe_wording"
+    from .dialogue import ROUTES
+
+    count = len(turn["model_messages"])
+    lang = result.get("lang", turn["lang"])
     locations = {key: profile.get(key) for key in ("route", "departure_city")}
+    # The API canonicalizes route names for lookup. For review, prefer the
+    # already screened spelling of that same place from the current request.
+    # Keep the stored route intact and screen the isolated value again.
+    for fragment in prepared[:count]:
+        for token in fragment.split():
+            spelling = token.strip(".,!?;:()")
+            canonical = ROUTES.get(spelling.casefold())
+            if canonical and has_label_script(spelling, lang):
+                for key, place in locations.items():
+                    if place == canonical and not has_label_script(place, lang):
+                        locations[key] = spelling
     # Keep indices distinct even if a wish happens to match a location.
     first_location = len(fields)
-    fields.extend(value for value in locations.values() if value)
-    lang = result.get("lang", turn["lang"])
+    fields.extend(dict.fromkeys(value for value in locations.values() if value))
     safe = approved_fragments(turn | {"lang": lang}, fields, parallel=True,
                               location_indices=range(first_location, len(fields)))
     if safe is None:
         return "blocked"
     if safe != fields:
         return "unsafe_wording"
-    count = len(turn["model_messages"])
     filters = [key for key in ("people", "adults", "children", "party_sizes", "party_decision_date",
                                "date_options", "route", "budget", "duration_days", "earliest_departure",
                                "departure_city", "priority") if key in profile]

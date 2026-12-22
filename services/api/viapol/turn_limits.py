@@ -113,6 +113,8 @@ class Budget:
         self.maximum = capped(limits, "dialogue_mcp_calls")
         self.model_refused = False
         self.privacy_blocked = usage.blocked
+        history = diagnostics.History.model_validate(item["event"].get("diagnostics", {}) if item else {})
+        self.both_failed = any(step.result == "both_failed" for attempt in history.attempts for step in attempt.steps)
         self.approved_fragments: set[str] = set()
         self.models = capped(limits, "dialogue_model_calls")
         self.parallel = capped(limits, "dialogue_parallel_reads")
@@ -218,7 +220,7 @@ class Budget:
 
     def model(self, reserve=0):
         with self.lock:
-            if self.privacy_blocked:
+            if self.privacy_blocked or self.both_failed:
                 return False
             if not self.work_seconds() or (optional.get() and self.finishing):
                 result = "deadline" if not self.remaining_seconds() else "insufficient_time"
@@ -445,6 +447,7 @@ def candidates(call, settings, stage, instruction, content, *, reserve=0, check=
             if role == "primary":
                 role = "fallback"
                 continue
+            budget.both_failed = True
             diagnostics.record(stage, "", monotonic(), "both_failed", kind="action")
             return
         if isinstance(result, Failure) and result.reason in {"invalid_json", "schema_rejected"}:

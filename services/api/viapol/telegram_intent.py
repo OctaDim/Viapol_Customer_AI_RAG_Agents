@@ -109,6 +109,9 @@ For program or compare, when the traveller specifies a destination for the trips
 themselves, set program_destination to that place in its local catalogue spelling
 (nominative) and include the literal location phrase among topics. Never infer
 a destination from the previous trip or use it for a feature within an itinerary.
+If a masked place_ reference names the destination in the current program question,
+use that exact token as program_destination and one of the topics. Do not copy it
+into any profile field, clarification or tool argument. Do not guess its identity.
 A new destination takes precedence over unrelated visible cards. For a comparison
 of previously discussed programs use their refs, even when neither is selected.
 For an ordinal reference return ordinal (1-based), even if positions changed.

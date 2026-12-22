@@ -328,7 +328,7 @@ def approved_fragments(t, fragments, *, replacements=None, parallel=False, alias
                        location_indices=()):
     settings = t["cfg"]
     budget = turn_limits.active.get()
-    if budget and (budget.privacy_blocked or not budget.work_seconds()
+    if budget and (budget.privacy_blocked or budget.both_failed or not budget.work_seconds()
                    or turn_limits.optional.get() and budget.finishing):
         return None
     if not settings["models"]["controller"]["name"] or not settings["models"]["primary"]["url"]:
@@ -497,6 +497,22 @@ def interpret_telegram(t):
                     candidate.rejection = "wrong_subject"
                     _record("intent", model, started, "wrong_subject", role=role)
                     continue
+                # A masked location is only an ephemeral key for comparison
+                # against published routes. Never put it into a saved search.
+                places = {token: name for name, token in aliases.items()
+                          if token.startswith("place_") and token in prepared[len(messages)-1]}
+                if places:
+                    rest = {k: v for k, v in result.items()
+                            if k not in ("program_destination", "program_name", "topics")}
+                    if any(token in str(rest) for token in places):
+                        candidate.rejection = "wrong_subject"
+                        _record("intent", model, started, "wrong_subject", role=role)
+                        continue
+                    for key in ("program_destination", "program_name"):
+                        if result.get(key) in places:
+                            result[key] = programs.normalized_name(places[result[key]])
+                    result["topics"] = [topic for topic in result.get("topics", [])
+                                        if not any(token in topic for token in places)]
                 if destination := result.get("program_destination"):
                     matches = [card for card in visible if programs.matches_route(card, destination)
                                and programs.matches_route(card, result["program_name"])]
@@ -534,7 +550,8 @@ def interpret_telegram(t):
                     return {"profile": profile, "intent": "model_unavailable"}
                 _record("intent", model, started, "success", role=role)
                 for title, reference in aliases.items():
-                    if result.get("program_name") == reference and any(reference in part for part in prepared):
+                    if (reference.startswith("object_") and result.get("program_name") == reference
+                            and any(reference in part for part in prepared)):
                         result["program_name"] = title
                 result["intent_source"] = role
                 result["available_tools"] = request.get("available_tools", [])
@@ -578,7 +595,7 @@ def interpret_telegram(t):
                 if feedback.get("field") in {"condition_edits", "special_conditions", "interests", "accommodation"}:
                     unclear = t["lang"]
         budget = turn_limits.active.get()
-        if unclear and not (budget and budget.privacy_blocked):
+        if unclear and not (budget and (budget.privacy_blocked or budget.both_failed)):
             pending = pending | {"communication_lang": unclear}
             if t.get("message_id"):
                 pending["unresolved_condition"] = t["message_id"]
@@ -749,7 +766,7 @@ def clarify_wish(t):
         t, "Resolve only the disputed practical need in the latest request. Ask about a specific "
         "choice affecting the trip. Do not ask the traveller to list all their wishes again.",
     )
-    if result.get("asks_tourist") or t["agenda"].budget.privacy_blocked:
+    if result.get("asks_tourist") or t["agenda"].budget.privacy_blocked or t["agenda"].budget.both_failed:
         return result
     # Never reopen the same unanswered clarification when generation failed.
     if profile.get("pending_clarification"):

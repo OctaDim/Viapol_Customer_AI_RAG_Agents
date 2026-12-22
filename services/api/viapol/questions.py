@@ -92,7 +92,7 @@ def comparison_lines(turn, card, details, answer=None):
         lines.append(translated(turn, "Включено: ", "Included: ") + (" · ".join(services)[:360] or unknown))
     if meal == "extra":
         lines.append(translated(turn, "Обед оплачивается отдельно.", "Lunch is paid separately."))
-    if description and not answer and not (turn["lang"] == "en" and re.search("[а-яё]", description[0], re.IGNORECASE)):
+    if description and answer is None and not (turn["lang"] == "en" and re.search("[а-яё]", description[0], re.IGNORECASE)):
         lines.append(description[0][:220])
     if details.get("cached") and details.get("checked_at"):
         lines.append(translated(turn, "Последняя проверка программы: ", "Program last checked: ") + details["checked_at"])
@@ -179,6 +179,11 @@ def render_comparison(turn, cards, offer, evidence):
         answers = assessment.explain(turn, cards, evidence, turn["text"])
         if answers:
             lines, source = answers
+            if ((flow := turn.get("agenda")) and flow.evidence.get("shared_answer")
+                    and len(cards) > 1 and len(lines) == len(cards) and len(set(lines)) == 1):
+                common = translated(turn, "Во всех сравниваемых программах", "Across the compared programs")
+                sections = [comparison_lines(turn, card, data, "") for card, data in zip(cards, rows, strict=True)]
+                return "\n\n".join([common + "\n" + lines[0], *sections]), source
             return "\n\n".join(comparison_lines(turn, card, data, answer)
                                   for card, data, answer in zip(cards, rows, lines, strict=True)), source
         else:
@@ -290,10 +295,10 @@ def applicable(db, turn, profile, cards, text):
         if checked:
             answers, source = checked
             lines = {choice_key(card): line for card, line in zip(known, answers, strict=True)}
-        elif not flow.budget.semantic_rejected or flow.budget.privacy_blocked:
+        elif flow.budget.both_failed or not flow.budget.semantic_rejected or flow.budget.privacy_blocked:
             return unavailable_reply(turn)
     names = [card_name(card, turn["lang"]) for card in cards]
-    if (len(lines) == len(cards) and len(set(lines.values())) == 1 and flow.evidence.get("all_confirmed")
+    if (len(lines) == len(cards) and len(set(lines.values())) == 1 and flow.evidence.get("shared_answer")
             and not any(data.get("cached") for data in details.values())):
         reply = " / ".join(names) + "\n" + next(iter(lines.values()))
     else:
@@ -672,7 +677,7 @@ def answer(db, turn, profile, card, text):
         answers = assessment.explain(turn, [card], {url: data}, text)
         if not answers:
             budget = turn["agenda"].budget
-            if budget.semantic_rejected and not budget.privacy_blocked:
+            if budget.semantic_rejected and not (budget.privacy_blocked or budget.both_failed):
                 gap = translated(turn, "Эту деталь программы подтвердить не удалось. Уточнить у сотрудника?",
                                  "I could not verify this detail in the program. Would you like staff to check?")
                 return {"profile": profile, "reply": name + "\n" + gap, "reply_source": "api",

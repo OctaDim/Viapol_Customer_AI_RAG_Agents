@@ -117,7 +117,13 @@ def _public_entity(text, start, end, kind, routes, *, travel_location=False):
     if value == "russian" and text[:start].endswith("in "):
         return True
     if value not in routes and value not in _PUBLIC:
-        return False
+        # Use only the catalogue's existing inflections of verified city
+        # names, with a native location tag and an explicit travel context.
+        from .programs import normalized_name
+
+        if (kind != "LOCATION" or not re.fullmatch("[а-яё]+", value)
+                or normalized_name(value) not in {normalized_name(name) for name in routes.values()}):
+            return False
     context = text[text.rfind(";", 0, start) + 1:]
     if _PRIVATE_CONTEXT.search(context):
         return False
@@ -186,6 +192,44 @@ def _title_matches(text, title, cfg, document):
             yield span.start_char, span.end_char
 
 
+@lru_cache(maxsize=2)
+def _public_landmarks(ru_model, en_model):
+    engine = _analyzer(ru_model, en_model).nlp_engine
+    return {tuple(engine.process_text(title, "ru").lemmas)
+            for title in _PUBLIC if " " in title and re.search("[а-яё]", title)}
+
+
+def _landmark_spans(text, cfg, document):
+    # Only match complete multiword names from the public catalogue. Parse
+    # lower case locally to handle headings with inflected words in capitals.
+    lower = text.lower()
+    if (len(text) != len(lower) or not _TRAVEL_CONTEXT.search(text)
+            or not any(" " in title and re.match("[а-яё]", title) and title[:3] in lower for title in _PUBLIC)):
+        return
+    documents = [document("ru")]
+    if re.search("[А-ЯЁ]{2,}", text):
+        engine = _analyzer(cfg["ru_model"], cfg["en_model"]).nlp_engine
+        documents.append(engine.process_text(lower, "ru"))
+    for doc in documents:
+        for words in _public_landmarks(cfg["ru_model"], cfg["en_model"]):
+            for i in range(len(doc.lemmas) - len(words) + 1):
+                if tuple(doc.lemmas[i:i + len(words)]) != words:
+                    continue
+                span = doc.tokens[i:i + len(words)]
+                clause = re.split(r"[;\n]", text[:span.start_char])[-1]
+                if _TRAVEL_CONTEXT.search(clause) and not _PRIVATE_CONTEXT.search(clause):
+                    yield span.start_char, span.end_char
+
+
+def _landmark_adjective(document, left, right, start, end):
+    # The recognizer can tag just the inflected adjective as a person.
+    # Require the native parse to bind it to the verified place noun.
+    doc = document("ru").tokens
+    place, part = doc.char_span(left, right), doc.char_span(start, end)
+    return bool(place and part and len(part) == 1 and part[0].pos_ == "ADJ"
+                and part[0].dep_ == "amod" and part[0].head == place.root and place.root.pos_ == "NOUN")
+
+
 def _catalog_spans(text, titles, cfg, document):
     # Only the server can supply titles from published cards. A private clause
     # always takes precedence, including a name that coincides with a title.
@@ -243,11 +287,18 @@ def prepare_fragment(text, lang, case_id, cfg, public_routes, *, replacements=No
         return _analyzer(cfg["ru_model"], cfg["en_model"]).nlp_engine.process_text(text, language)
 
     objects = None
+    landmarks = None
     for start, end, kind in _segmented_entities(text, lang, cfg, sorted(set(boundaries))):
         if kind == "DATE_TIME" or _public_entity(text, start, end, kind, public_routes,
                                                   travel_location=travel_location):
             continue
         if kind in {"PERSON", "ORGANIZATION", "LOCATION", "NRP"}:
+            if landmarks is None:
+                landmarks = list(_landmark_spans(text, cfg, document))
+            if any(left <= start and end <= right and (
+                kind != "PERSON" or _landmark_adjective(document, left, right, start, end)
+            ) for left, right in landmarks):
+                continue
             if objects is None:
                 objects = list(_catalog_spans(text, titles, cfg, document))
             public = next((obj for obj in objects if obj[0] <= start and end <= obj[1]), None)
@@ -260,6 +311,14 @@ def prepare_fragment(text, lang, case_id, cfg, public_routes, *, replacements=No
                     spans.append((left, right, alias))
                     continue
                 start, end = left, right
+        # Only the current input has a replacement ledger. An opaque
+        # location can be used as a local lookup key, never as a fact.
+        if (kind == "LOCATION" and aliases is not None and replacements is not None
+                and _TRAVEL_CONTEXT.search(text[:start]) and not _PRIVATE_CONTEXT.search(text)
+                and all(c.isalpha() or c in " -" for c in text[start:end])):
+            key = text[start:end]
+            spans.append((start, end, aliases.setdefault(key, "place_" + token_hex(6))))
+            continue
         mask = f"<ID: {case_id}>" if kind == "PERSON" else "<" + _MASKS.get(kind, "данные") + ">"
         spans.append((start, end, mask))
     merged = []
