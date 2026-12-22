@@ -64,7 +64,7 @@ def prepare(turn):
     if link and turn["intent"] == "compare":
         bind(turn, "read_comparison", {"url": link})
     if turn["intent"] == "compare" and profile.get("start") and (
-        link or any(t.tool == "read_catalog" for t in turn.get("tasks", []))
+        link or (not turn.get("referenced_cards") and any(t.tool == "read_catalog" for t in turn.get("tasks", [])))
     ):
         catalog.phase("searching")
         args = {k: profile[k] for k in ("start", "end") if profile.get(k)}
@@ -74,7 +74,9 @@ def prepare(turn):
             cards = questions.comparison_cards(turn, bool(link))
             state["cards"] = cards
             request_details(turn, cards)
-        if chosen and not questions.ORDINAL.search(turn["text"]):
+        if (chosen and not questions.ORDINAL.search(turn["text"])
+                and (not turn.get("referenced_cards") or any(
+                    questions.choice_key(card) == questions.choice_key(chosen) for card in state["cards"]))):
             request_knowledge(turn, chosen)
     bind(turn, "read_facts", {})
     return {"agenda": flow}
@@ -169,8 +171,12 @@ def combine(turn):
     reply, result["reply_source"] = questions.render_comparison(turn, cards, offer, details)
     if external_link(turn) and not offer:
         reply += tr(turn, "\nНе удалось проверить предложение по ссылке.", "\nI could not verify the linked offer.")
-    if state.get("resolved"):
+    if cards and turn["intent"] == "compare":
         profile = dict(turn["profile"])
+        questions.remember_discussion(profile, cards)
+        result["profile"] = profile
+    if state.get("resolved"):
+        profile = dict(result.get("profile", turn["profile"]))
         questions.record_list(profile, cards)
         result.update(profile=profile, cards=cards, card_evidence=details)
         if len(cards) == 1:

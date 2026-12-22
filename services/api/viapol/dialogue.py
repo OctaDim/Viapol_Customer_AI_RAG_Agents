@@ -89,6 +89,7 @@ class Turn(TypedDict, total=False):
     ordinal: int
     program_detail: str
     program_name: str
+    program_destination: str
     linked_comparison: bool
     read_card_facts: bool
     card_evidence: dict
@@ -489,11 +490,17 @@ def interpret_telegram(t):
                 refs = result.get("program_refs", [])
                 current = prepared[len(messages)-1].casefold()
                 if (len(set(refs)) != len(refs) or any(i > len(visible) for i in refs)
+                        or (result.get("program_destination") and not result.get("topics"))
                         or any(topic.casefold() not in current for topic in result.get("topics", []))):
                     candidate.rejection = "wrong_subject"
                     _record("intent", model, started, "wrong_subject", role=role)
                     continue
-                if refs:
+                if destination := result.get("program_destination"):
+                    matches = [card for card in visible if programs.matches_route(card, destination)
+                               and programs.matches_route(card, result["program_name"])]
+                    if matches and (result["intent"] != "compare" or len(matches) >= 2):
+                        result["referenced_cards"] = matches
+                elif refs:
                     result["referenced_cards"] = [visible[i-1] for i in refs]
                 elif visible and (subject := result.get("program_name")) and any(
                         subject.casefold() in topic.casefold() for topic in result.get("topics", [])):
@@ -531,7 +538,7 @@ def interpret_telegram(t):
                 result["available_tools"] = request.get("available_tools", [])
                 if result["intent"] == "compare" and len(links) == 2:
                     result["linked_comparison"] = True
-                elif result["intent"] == "compare" and not result.get("referenced_cards") and not (
+                elif result["intent"] == "compare" and not (result.get("program_name") or result.get("referenced_cards")) and not (
                     t.get("context_read") and (questions.URL.search(t["text"])
                                                or any(task.tool == "read_catalog" for task in result["tasks"]))
                 ) and (

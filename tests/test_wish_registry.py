@@ -472,3 +472,40 @@ def test_retained_label_in_previous_language_requires_correction(monkeypatch, la
                            "description": prior, "public_description": translated})
     assert review(fixed) == "ok"
     assert assessment.condition_label(assessment.wishes(fixed)[0], lang) == translated
+
+
+@pytest.mark.parametrize("destination", [None, "Полоцк", "Пинск"])
+def test_interest_review_distinguishes_destination_and_departure(monkeypatch, destination):
+    from services.api.viapol import wish_review
+
+    request = "Покажите деревянную архитектуру Полоцка, отправление из Минска."
+    state = {"lang": "ru", "message_id": 7, "model_messages": [(request, None)]}
+    current = apply({}, 7, {"op": "add", "kind": "preferred", "description": "деревянная архитектура"},
+                    departure_city="Минск", route=destination)
+    screened = []
+
+    def approve(t, fields, **kw):
+        screened.extend(fields)
+        return fields
+
+    def review(t, instruction, content, validate):
+        data = json.loads(content)
+        assert data["locations"]["departure_city"] == "Минск" and "Минск" in screened
+        if data["locations"]["route"] != "Полоцк":
+            return validate('{"supported":false,"duplicates":[],"reason":"omitted_need"}')
+        assert "Полоцк" in screened
+        return validate('{"supported":true,"duplicates":[]}')
+
+    monkeypatch.setattr(assessment, "propose", review)
+    result = wish_review.review(state, current, [request], approve)
+    assert result == ("ok" if destination == "Полоцк" else "omitted_need")
+
+
+def test_location_cannot_bypass_fragment_review(monkeypatch):
+    from services.api.viapol import wish_review
+
+    current = apply({}, 7, {"op": "add", "kind": "preferred", "description": "архитектура"}, route="Полоцк")
+    state = {"lang": "ru", "message_id": 7, "model_messages": [("...", None)]}
+    monkeypatch.setattr(assessment, "propose", lambda *_: pytest.fail("Unapproved location"))
+    assert wish_review.review(state, current, ["..."], lambda t, fields, **kw: [
+        "<данные>" if f == "Полоцк" else f for f in fields]) == "unsafe_wording"

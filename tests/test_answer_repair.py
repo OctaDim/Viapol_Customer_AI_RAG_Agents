@@ -274,3 +274,32 @@ def test_masked_public_wording_is_never_forwarded_or_allowed_to_drop_other_facts
     assert [row["answer"] for row in checked] == ["Lunch is included.", corrected]
     assert len(calls) == 2 and calls[1]["correction"]["issues"][0]["condition"] == 2
     assert [m["status"] for m in cards[0]["matches"]] == ["confirmed", "confirmed"]
+
+
+def test_unsupported_uncertainty_is_repaired_using_inclusions(monkeypatch):
+    state = turn("en")
+    state["profile"] = {}
+    card = observation().rows[0].model_dump()
+    details = {URL: {"source": URL, "checked_at": STAMP, "included": ["Bicycle rental"],
+                     "description": ["Explore the forest."]}}
+    monkeypatch.setattr(privacy, "entity_spans", lambda *_: [])
+    flagged = []
+    def respond(body):
+        data = json.loads(body["messages"][-1]["content"])
+        if "claims" in data:
+            claim = data["claims"][0]
+            row = claim["statements"][0]
+            if claim.get("review_unknown") and "Included services" in claim["evidence"]:
+                flagged.append(row["ref"])
+                return json.dumps({"supported": False, "issues": [
+                    {"ref": row["ref"], "condition": 1, "part": 1, "reason": "source_conflict"}]})
+            return '{"supported":true}'
+        ref = data["candidates"][0]["ref"]
+        fix = "correction" in data
+        return json.dumps({"results": [{"ref": ref, "condition": 1, "status": "confirmed" if fix else "unknown",
+                            "quote": "Bicycle rental" if fix else "",
+                            "answer": "Bike hire is included." if fix else "Bike hire is not confirmed."}]})
+
+    with provider(monkeypatch, answer=respond), turn_limits.scope(state["cfg"]):
+        result = assessment.explain(state, [card], details, "Is bike hire included?")
+    assert len(flagged) == 1 and result == (["Bike hire is included."], "primary")

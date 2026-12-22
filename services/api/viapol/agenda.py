@@ -142,7 +142,9 @@ def plan(turn):
         elif intent == "company":
             flow.add("read_facts", {})
     flow.next_step = {"plan": "clarify", "clarify": "model_clarification"}.get(intent, intent)
-    if turn.get("linked_comparison"):
+    if turn.get("linked_comparison") or (
+            intent == "compare" and turn.get("program_name") and not turn.get("referenced_cards")
+            and not any(t.tool == "read_comparison" for t in turn.get("tasks", []))):
         flow.next_step = "program"
     elif turn.get("context_read") and intent in ("compare", "company"):
         flow.next_step = "related"

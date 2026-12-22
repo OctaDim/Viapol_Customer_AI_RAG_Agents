@@ -9,6 +9,7 @@ def turn_trace(number, history):
              for i, attempt in enumerate(history.attempts, 1) for step in attempt.steps]
     publication = history.publication
     return {"turn": number, "steps": steps, "calls": [s["model"] for s in steps if s["kind"] == "call"],
+            "substantive": publication.substantive if publication else None,
             "source": publication.source if publication else "unknown",
             "result": publication.result if publication else "unknown",
             "delivery": [d.result for d in history.deliveries]}
@@ -31,6 +32,8 @@ def write_quality_report(directory, reports):
     for report in reports:
         data = report.model_dump(mode="json", exclude={"observed": {"trace"}})
         observation = report.observed
+        if not observation.substantive:
+            data["observed"]["times"]["answer"] = None
         if observation.trace:
             trace = turn_trace(observation.turn, observation.trace)
             data["observed"]["trace"] = trace

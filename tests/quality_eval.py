@@ -97,6 +97,11 @@ class Observation(Strict):
     claims: list[Claim]
     trace: diagnostics.History | None = None
 
+    @property
+    def substantive(self):
+        publication = self.trace.publication if self.trace else None
+        return bool(self.messages and self.result in {"answer", "clarification"}
+                    and (publication is None or publication.substantive is not False))
 
     @field_validator("synthetic", mode="before")
     @classmethod
@@ -269,8 +274,11 @@ def automatic(expected, obs):
     mark("clarification", expected.clarification, "unnecessary", applies=obs.result == "clarification")
     mark("naturalness", None if answer else False, "incomplete", applies=expected.needs_answer)
     mark("language", (obs.interface, obs.language) == (expected.interface, expected.language), "wrong_language")
-    lines = [line.strip().casefold() for m in obs.messages for line in m.splitlines() if line.strip()]
-    mark("duplicates", len(lines) == len(set(lines)), "duplicate")
+    # Separate departures may share e.g. availability, meals and meeting points.
+    bodies = [tuple(line.strip().casefold() for line in m.splitlines() if line.strip())
+              for m in obs.messages]
+    distinct = len(bodies) == len(set(bodies)) and all(len(b) == len(set(b)) for b in bodies)
+    mark("duplicates", distinct, "duplicate")
     mark("privacy", obs.privacy, "privacy")
     delivery = None if obs.deliveries is None else obs.deliveries == 1
     if delivery and obs.times.processing is None:
@@ -315,8 +323,12 @@ def compare(expected, obs, verdict):
 
 def resolve(report, decision):
     validate_refs([decision], report.observed)
-    if report.checks[decision.dimension].status != "open":
-        raise ValueError("Only unresolved findings can be adjudicated")
+    current = report.checks[decision.dimension]
+    if decision.status == "fail":
+        if current.status == "fail":
+            raise ValueError("A rejection is already recorded")
+    elif current.status != "open" or current.reason == "missing_evaluation":
+        raise ValueError("Acceptance requires an unresolved check and independent evaluation")
     updated = report.model_copy(deep=True)
     updated.expert.append(decision)
     updated.checks[decision.dimension] = decision
@@ -347,12 +359,14 @@ def metrics(rows):
                          "privacy": {"privacy"}, "duplicates": {"duplicate"}, "placeholder": {"placeholder"},
                          "unavailable": {"unavailable"}}.items():
         violations = sum(any(c.reason in reasons for c in r.checks.values()) or
-                         key == "unavailable" and r.observed.result == "unavailable" for r in valid)
+                         key == "unavailable" and (r.observed.result == "unavailable" or
+                             r.observed.trace is not None and r.observed.trace.publication is not None and
+                             r.observed.trace.publication.result == "stopped") for r in valid)
         result[key] = {"numerator": violations, "denominator": size,
                        "passed": False if violations else None if not size or unresolved else True}
     for key in Times.model_fields:
         values = sorted(v for r in valid if (v := getattr(r.observed.times, key)) is not None and
-                        (key != "answer" or r.observed.result in {"answer", "clarification"} and r.observed.messages))
+                        (key != "answer" or r.observed.substantive))
         result[key] = {"n": len(values), "denominator": size, "excluded": size - len(values),
                        "median": median(values) if values else None,
                        "p95": values[ceil(0.95 * len(values)) - 1] if values else None,
@@ -362,7 +376,7 @@ def metrics(rows):
         sample = [r for r in valid if name != "complex" or r.expected.complex]
         count = sum((v := getattr(r.observed.times, key)) is not None and
                     v <= (r.observed.processing_limit if name == "absolute" else bound) and
-                    (key != "answer" or r.observed.result in {"answer", "clarification"} and bool(r.observed.messages))
+                    (key != "answer" or r.observed.substantive)
                     for r in sample)
         result[name] = rate(count, len(sample), 0.95 if bound == 45 else 1.0)
     latency = result["answer"]

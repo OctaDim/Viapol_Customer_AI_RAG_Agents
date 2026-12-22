@@ -70,12 +70,16 @@ def wishes(t):
     return sorted(active, key=lambda item: item.get("priority") or 10**9)
 
 
-def evidence_lines(card, data):
+def evidence_lines(card, data, *, sections=False):
     if not data or data.get("source") != programs.program_url(card["url"]) or not data.get("checked_at"):
         return ""
     if data.get("start_time") and card.get("start_time") and card["start_time"] != data["start_time"]:
         return ""
-    lines = [*data.get("included", []), *data.get("description", [])]
+    included = data.get("included", [])
+    description = data.get("description", [])
+    lines = [*included, *description]
+    if sections and included:
+        lines = ["<Included services>", *included, "<Itinerary>", *description]
     return "\n".join(dict.fromkeys(line.strip() for paragraph in lines
                                    for line in re.split(r"[\n•]|(?<=[.!?])\s+", paragraph) if line.strip()))
 
@@ -407,7 +411,10 @@ Check the current question and each topic independently. A correct fact about a
 different subject in the very same program is wrong_subject. Do not substitute a
 prior preference for what was asked. An unanswered part is incomplete_answer.
 Check every status against the condition including rows without an answer. Confirmed for
-forbidden means explicit avoidance. Unknown requires no support. Reject duplicate findings.
+forbidden means explicit avoidance. When review_unknown is true, search all the source
+lines for the missing information, including the list of included services and synonyms.
+Reject unsupported uncertainty as source_conflict if the evidence answers the question.
+An unknown still needs an empty quote. Reject duplicate findings.
 A public_description must preserve the complete practical need, polarity and obligation.
 If rejected, return supported false and an exhaustive issues array. Identify each affected
 statement by its ref, condition, part and reason: source_conflict, unsupported_claim,
@@ -443,7 +450,7 @@ def explain(t, cards, details, question, *, guidance=False):
     requested = [{"description": question, "kind": "preferred"}]
     source = []
     rows = [details.get(programs.program_url(card["url"])) or {} for card in cards]
-    evidence = [evidence_lines(card, data) for card, data in zip(cards, rows, strict=True)]
+    evidence = [evidence_lines(card, data, sections=True) for card, data in zip(cards, rows, strict=True)]
     if guidance and not all(evidence):
         return None
     for card, data, lines in zip(cards, rows, evidence, strict=True):
@@ -514,7 +521,7 @@ def refresh_evidence(t, candidates, cards, details, issues):
             if programs.program_url(related.get("url")) != url:
                 continue
             schedule = [related.get("date"), programs.start_time(programs.with_program(related, data))]
-            source = "\n".join(filter(None, [*schedule, evidence_lines(related, data)]))
+            source = "\n".join(filter(None, [*schedule, evidence_lines(related, data, sections=True)]))
             approved = approved_fragments(t, [source], cards=cards)
             if approved is None:
                 return False
@@ -633,6 +640,7 @@ def check_claims(t, conditions, candidates, matrix, earliest=None, *, partial=Fa
     if earliest:
         verification["earliest_departure"] = earliest
     verification["claims"] = [{"evidence": c["evidence"],
+                               "review_unknown": any(row.status == "unknown" for row in matrix[c["ref"]].values()),
                                "statements": [row.model_dump() for row in matrix[c["ref"]].values()]}
                               for c in candidates]
     if partial:

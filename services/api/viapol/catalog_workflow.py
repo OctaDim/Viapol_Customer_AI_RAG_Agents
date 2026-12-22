@@ -133,7 +133,8 @@ def resolve_question(t, db):
         known = [t["profile"].get("chosen") or {}, *t["profile"].get("options", [])]
         official = [url for url in links if programs.program_url(url)]
         if (any(not any(c.get("url") == url and c.get("date") for c in known) for url in official)
-                or (t.get("program_name") and not t.get("referenced_cards") and not links and not questions.named_cards(t))
+                or (t.get("program_name") and not t.get("referenced_cards") and not links
+                    and (t.get("program_destination") or not questions.named_cards(t)))
                 or t.get("program_context") or t["profile"].get("program_question", {}).get("unknown")):
             related_tasks.bind(t, "read_catalog", {})
         for url in links:

@@ -24,9 +24,12 @@ def graph(monkeypatch, profile, question, proposal, sources, generate, check, **
     monkeypatch.setattr(privacy, "entity_spans", lambda *_: [])
     monkeypatch.setattr(source_mcp, "enabled", lambda: True)
     monkeypatch.setattr(catalog_workflow, "definitions", lambda _: [])
+    catalogue = extra.pop('catalogue', None)
     reads = []
     def read(t, name, args):
         reads.append((name, args))
+        if name == "read_catalog" and catalogue is not None:
+            return catalogue
         assert name == "read_program"
         url = args["url"]
         lines = sources.get(url)
@@ -221,3 +224,69 @@ def test_discussed_departure_keeps_its_identity_in_a_new_selection(monkeypatch):
     graph(monkeypatch, profile, "What about lunch?", {"intent": "program", "program_refs": [2]},
           {URL: [WALK]}, lambda _: {}, lambda _: {})
     assert seen == [[False, True]]
+
+
+def test_compared_links_remain_visible_without_replacing_the_selection(monkeypatch):
+    from services.api.viapol import questions
+
+    prior = observation().rows[0].model_dump()
+    profile = {"options": [prior], "chosen": prior}
+    links = ["https://viapol.by/lake.htm", "https://viapol.by/park.htm"]
+    monkeypatch.setattr(questions, "stored_cards", lambda db, t, url: [{"title": "Park", "url": url}])
+    monkeypatch.setattr(questions, "published_details", lambda *args: {})
+    monkeypatch.setattr(questions.company_facts, "read", lambda t: [])
+    t = {"lang": "en", "text": "Compare these trips", "linked_comparison": True}
+    result = questions.compare_links(None, t, profile, links)
+    updated = result.get("profile", profile)
+    assert [c["url"] for c in updated.get("discussed_programs", [])] == links
+    assert updated["options"] == [prior] and updated["chosen"] == prior
+
+
+@pytest.mark.parametrize("intent", ["compare", "program"])
+def test_explicit_destination_overrides_unrelated_visible_references(monkeypatch, intent):
+    old = observation().rows[0].model_dump()
+    profile = {"options": [old], "chosen": old, "route": old["route"]}
+    catalogue = observation()
+    urls = ["https://viapol.by/lake.htm", "https://viapol.by/park.htm"]
+    catalogue.rows.extend([catalogue.rows[0].model_copy(update={
+        "title": title, "route": "Витебск", "url": url, "key": str(i)})
+        for i, (title, url) in enumerate(zip(["Lake", "Park"], urls, strict=True))])
+    def generate(data):
+        return {"results": [statement(c["ref"], LOOM) for c in data["candidates"]]}
+    result, reads = graph(monkeypatch, profile, "What about the loom in Vitebsk?",
+        {"intent": intent, "program_destination": "Витебск", "topics": ["loom in Vitebsk"], "program_refs": [1]},
+        {url: [LOOM] for url in urls}, generate, lambda _: {"supported": True}, catalogue=catalogue)
+    assert {args["url"] for name, args in reads if name == "read_program"} == set(urls)
+    assert "Lake" in result["reply"] and "Park" in result["reply"]
+    assert result["profile"]["route"] == old["route"] and result["profile"]["chosen"] == old
+    assert {c["url"] for c in result["profile"]["discussed_programs"]} == set(urls)
+
+
+def test_named_comparison_does_not_discard_the_new_subject():
+    from services.api.viapol import telegram_intent
+
+    parsed = telegram_intent.apply(json.dumps({"intent": "compare", "program_name": "Город над рекой"}),
+                                   {"route": "Брест"}, datetime.now(UTC).date(), {})
+    assert parsed["program_name"] == "Город над рекой" and parsed["profile"]["route"] == "Брест"
+
+
+def test_new_destination_requires_a_current_topic(monkeypatch):
+    card = observation().rows[0].model_dump()
+    result, reads = graph(monkeypatch, {"options": [card]}, "What about admission?",
+        {"intent": "program", "program_destination": card["route"]},
+        {URL: [LOOM]}, lambda _: {}, lambda _: {})
+    assert not reads and result.get("unavailable")
+
+
+def test_comparing_a_different_pair_does_not_query_the_chosen_trip(monkeypatch):
+    from services.api.viapol import agenda, related_tasks
+
+    state = turn("en")
+    prior = observation().rows[0].model_dump()
+    pair = [prior | {"url": f"https://viapol.by/trip{i}.htm"} for i in range(2)]
+    state.update(intent="compare", referenced_cards=pair, profile={"chosen": prior},
+                 agenda=agenda.Agenda.start(state))
+    reads = []
+    monkeypatch.setattr(related_tasks, "request_knowledge", lambda t, card: reads.append(card))
+    related_tasks.prepare(state)
+    assert state["agenda"].evidence["cards"] == pair and not reads

@@ -38,6 +38,11 @@ answered without editing the registry. Check the current text independently for
 explicit changes, including ones the proposed action might have missed.
 Filters lists the structured search fields the API separately handles. Do not require
 dates, route, cost, duration, headcount or departure time to be duplicated as wishes.
+For a search check locations against the current message. A travel interest
+qualified by a place must retain that destination in route or in an equivalent
+condition. A departure city does not establish a destination. Reject a dropped
+destination with omitted_need, even if the activity itself was retained.
+For a question about a program the original search may remain unchanged.
 The registry is not a proposed itinerary. An unconfirmed activity can be a valid wish.
 For a rejected edit give the reason code. Use altered_meaning for a lost distinction,
 omitted_need for missing independent wishes, unsupported_change for invented edits.
@@ -82,6 +87,8 @@ def review(turn, result, prepared, approved_fragments):
                                 if name in ("description", "public_description")))
     if not all(passes_public_text_filter(text) for text in fields):
         return "unsafe_wording"
+    locations = {key: profile.get(key) for key in ("route", "departure_city")}
+    fields.extend(value for value in locations.values() if value and value not in fields)
     lang = result.get("lang", turn["lang"])
     safe = approved_fragments(turn | {"lang": lang}, fields, parallel=True)
     if safe is None:
@@ -96,7 +103,7 @@ def review(turn, result, prepared, approved_fragments):
     retained = [row.id for row in rows if row.active and row.id not in changed]
     content = json.dumps({"registry": registry, "task": result["intent"], "changed": changed, "retained": retained,
                           "current": prepared[:count], "context": prepared[count:],
-                          "filters": filters, "language": lang}, ensure_ascii=False)
+                          "filters": filters, "locations": locations, "language": lang}, ensure_ascii=False)
 
     def validate(raw):
         verdict = Review.model_validate_json(raw, strict=True)

@@ -45,6 +45,7 @@ class Interpretation(BaseModel):
     intent: Literal["plan", "staff", "compare", "program", "program_availability", "company", "move", "clarify"]
     route: str | None = None
     program_name: TravelPreference | None = None
+    program_destination: TravelPreference | None = None
     program_detail: TravelPreference | None = None
     topics: list[TravelPreference] = Field(default_factory=list, max_length=12)
     program_refs: list[PositiveInt] = Field(default_factory=list, max_length=12)
@@ -104,6 +105,12 @@ Use an older subject only upon an explicit return or indirect reference to it.
 Use program_refs for the full set of applicable entries in visible_programs. Entries
 are numbered from 1. Resolve names, aliases, translations and indirect references
 by meaning. A landmark in the question can be a detail of an itinerary, not its title.
+For program or compare, when the traveller specifies a destination for the trips
+themselves, set program_destination to that place in its local catalogue spelling
+(nominative) and include the literal location phrase among topics. Never infer
+a destination from the previous trip or use it for a feature within an itinerary.
+A new destination takes precedence over unrelated visible cards. For a comparison
+of previously discussed programs use their refs, even when neither is selected.
 For an ordinal reference return ordinal (1-based), even if positions changed.
 For several plausible trips request program and include every relevant ref. The API
 will read each published program before clarifying. Do not ask for a name or URL
@@ -172,6 +179,9 @@ If a previous search is waiting for publication, set same_search to true if this
 message refines that request or false if this is a separate request.
 Include only supported information explicitly supplied by the tourist in these messages:
 route (the place or program name, or an empty string for any route), people (total),
+For a search for an activity or feature in a specific destination, preserve BOTH
+the activity as a wish and the destination as route. Distinguish departure_city.
+Other structured fields are
 adults, children, party_sizes (alternative headcounts), party_decision_date, date_options,
 budget, budget_basis, duration_days (when it is the required tour duration, not the traveller's
 stay), interests (an array of places or activities), accommodation, departure_city, and
@@ -347,7 +357,10 @@ def apply(reply, profile, today, routes, *, independent_profile=None, contact=No
         result["requested_results"] = goals
     if data.declined_clarification:
         result["declined_clarification"] = True
-    if intent == "program" and (subject := data.program_name or data.route):
+    if intent in ("program", "compare") and data.program_destination:
+        result["program_destination"] = data.program_destination
+    if intent in ("program", "compare") and (subject := data.program_name or data.program_destination
+                                             or (data.route if intent == "program" else None)):
         result["program_name"] = subject
         if data.route is not None:
             p.pop("route", None)

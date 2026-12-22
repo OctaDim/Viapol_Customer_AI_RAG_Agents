@@ -348,13 +348,17 @@ def question(db, turn):
     ordinal = turn.get("ordinal")
     if not ordinal and (position := ORDINAL.search(text)):
         ordinal = ordinal_index(position.group()) + 1
-    if not pending and not ordinal and (named := named_cards(turn)):
+    if turn.get("program_destination") and not ordinal:
+        pending = {}
+        profile.pop("program_question", None)
+    if not pending and not ordinal and not turn.get("program_destination") and (named := named_cards(turn)):
         return applicable(db, turn, profile, named, text)
     if not pending and not ordinal and (refs := turn.get("referenced_cards")):
         return applicable(db, turn, profile, refs, text)
     if not pending and not ordinal and (subject := turn.get("program_name")) and question_state(turn):
         catalogue = stored_cards(db, turn, None)
-        matching = [card for card in catalogue if programs.matches_route(card, subject)]
+        matching = [card for card in catalogue if programs.matches_route(card, subject)
+                    and programs.matches_route(card, turn.get("program_destination"))]
         exact = [card for card in matching
                  if programs.normalized_name(card["title"]) == programs.normalized_name(subject)]
         matching = exact or matching
@@ -555,7 +559,11 @@ def compare_links(db, turn, profile, links):
     if cards:
         context = profile | {"options": cards}
         context.pop("chosen", None)
-        return compare(db, turn | {"profile": context}, offer)
+        result = compare(db, turn | {"profile": context}, offer)
+        if "reply" in result:
+            remember_discussion(profile, cards)
+            result["profile"] = profile
+        return result
     return follow_link(db, turn, profile, links[0])
 
 

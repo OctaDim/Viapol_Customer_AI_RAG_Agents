@@ -368,3 +368,58 @@ def test_absent_claims_are_open_without_inventing_a_factual_error():
         obs = row(result=result, claims=[], times={"processing": 25})
         check = quality.automatic(expected(), obs)["facts"]
         assert check.status == "open" and check.reason == "missing_evidence"
+
+
+def test_distinct_cards_may_share_facts_but_not_repeat_a_card_or_line():
+    cards = ["Поездка А\nОбед включён.", "Поездка Б\nОбед включён."]
+    for messages, status in [(cards, "pass"), (cards + [cards[0]], "fail"),
+                             (["Маршрут А\nОбед включён.\n обед ВКЛЮЧЁН."], "fail")]:
+        checks = quality.automatic(expected(), row(messages=messages))
+        assert checks["duplicates"].status == status
+
+
+def test_non_substantive_publication_is_excluded_from_answer_time():
+    obs = row(result="clarification", trace={"publication": {
+        "time": 3.0, "result": "answered", "substantive": False}})
+    totals = quality.metrics([quality.compare(expected(complex=True), obs, judge())])
+    assert totals["answer"]["n"] == 0 and totals["answer"]["median"] is None
+    assert totals["complex"]["numerator"] == totals["within_45"]["numerator"] == 0
+    assert totals["delivery"]["n"] == totals["processing"]["n"] == 1
+
+
+def test_technical_stop_counts_toward_tourist_failures():
+    obs = row(result="status", times={}, trace={"publication": {"result": "stopped", "time": 10.0}})
+    totals = quality.metrics([quality.compare(expected(), obs, None)])
+    assert totals["unavailable"] == {"numerator": 1, "denominator": 1, "passed": False}
+
+
+def test_export_distinguishes_question_latency_from_answer_time(tmp_path):
+    import json
+
+    from tests import synthetic_report
+
+    obs = row(result="clarification", trace={"publication": {
+        "time": 3.0, "result": "answered", "substantive": False}})
+    synthetic_report.write_quality_report(tmp_path, [quality.compare(expected(), obs, judge())])
+    record = json.loads((tmp_path / "quality.json").read_text())["reviews"][0]["observed"]
+    assert record["trace"]["substantive"] is False and record["times"]["answer"] is None
+    assert obs.times.answer == 11.1
+
+
+def test_expert_can_record_a_missed_failure_without_reversing_a_rejection():
+    report = quality.compare(expected(), row(), judge())
+    assert report.success
+    found = quality.resolve(report, quality.Decision(dimension="intent", status="fail",
+                            reason="wrong_subject", sources=[1]))
+    assert report.success and not found.success and found.automatic == report.automatic
+    assert found.semantic == report.semantic and found.expert[0].sources == [1]
+    with pytest.raises(ValueError):
+        quality.resolve(found, quality.Decision(dimension="intent", status="pass",
+                        reason="verified", sources=[1]))
+
+
+def test_missing_independent_review_is_not_an_expert_pass():
+    report = quality.compare(expected(), row(), None)
+    with pytest.raises(ValueError):
+        quality.resolve(report, quality.Decision(dimension="intent", status="pass",
+                        reason="verified", sources=[1]))
