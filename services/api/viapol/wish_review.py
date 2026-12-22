@@ -20,6 +20,11 @@ tourist messages in chronological order). Context contains earlier preferences, 
 and earlier tourist messages. It is background only. A prior assistant suggestion
 does not establish a wish. Keep unchanged earlier wishes unless explicitly revised.
 Task is the proposed action. Changed lists just the registry IDs edited by this turn.
+Retained lists earlier active IDs. Evaluate their meaning against the earlier
+context. The tourist need not restate these wishes in the current message.
+Translation of a retained wish for a different reply language is allowed and
+requires no new request if the meaning, priority and force stay identical.
+Omitting a translation is wrong_language, not a change in practical meaning.
 Distinguish a question about what a specific program offers from a new constraint.
 For instance, asking whether a demonstration includes personal participation is
 an inquiry, not a wish to watch or permission to relax a requirement. It can be
@@ -77,7 +82,8 @@ def review(turn, result, prepared, approved_fragments):
                                "date_options", "route", "budget", "duration_days", "earliest_departure",
                                "departure_city", "priority") if key in profile]
     changed = [row.id for row in rows if message and message in (row.created_by, row.changed_by)]
-    content = json.dumps({"registry": registry, "task": result["intent"], "changed": changed,
+    retained = [row.id for row in rows if row.active and row.id not in changed]
+    content = json.dumps({"registry": registry, "task": result["intent"], "changed": changed, "retained": retained,
                           "current": prepared[:count], "context": prepared[count:],
                           "filters": filters, "language": lang}, ensure_ascii=False)
 

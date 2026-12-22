@@ -678,6 +678,9 @@ const diagnosticLabels = {
   controller_refused: 'Запрет контроллера', controller_timeout: 'Тайм-аут контроллера',
   local_failure: 'Ошибка обезличивания', unsupported_claim: 'Нет подтверждения', source_conflict: 'Противоречие источнику',
   incomplete_answer: 'Неполный ответ', promise: 'Необоснованное обещание', lost_condition: 'Потеря условия',
+  altered_meaning: 'Изменён смысл пожелания', omitted_need: 'Пропущено пожелание',
+  unsafe_wording: 'Небезопасная формулировка', wrong_language: 'Неверный язык формулировки',
+  ambiguous_polarity: 'Неясное требование или исключение', unsupported_change: 'Необоснованное изменение',
   wrong_program: 'Ошибочный выбор программы', unknown: 'Неизвестная причина', delivery_failed: 'Сбой доставки',
 };
 

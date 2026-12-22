@@ -192,6 +192,10 @@ Keep valid independent changes. Express structured search fields only once in th
 dedicated fields unless the traveller expresses an additional practical requirement.
 Use repeat with target for paraphrases or translations of an existing condition.
 Use replace on the same target for a refinement or translated public wording.
+When the reply language changes, translate every active public label into that
+language. Use replace with the same target, kind, priority and practical meaning
+even if the traveller did not mention the earlier condition again. A repeat edit
+does not change wording. Correct wrong_language on retained items as well.
 Provide a concise practical public_description in the reply language. Preserve force
 and polarity. For forbidden conditions the API will add the exclusion prefix.
 Never include medical reasons, placeholders or identifying details in either description.

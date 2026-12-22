@@ -734,6 +734,27 @@ def clarify(t):
     return {'asks_tourist': True, 'reply':reply,'profile':p,'actions':actions,'reply_source':source}
 
 
+def clarify_wish(t):
+    profile = t["profile"]
+    result = clarifications.ask(
+        t, "Resolve only the disputed practical need in the latest request. Ask about a specific "
+        "choice affecting the trip. Do not ask the traveller to list all their wishes again.",
+    )
+    if result.get("asks_tourist") or t["agenda"].budget.privacy_blocked:
+        return result
+    # Never reopen the same unanswered clarification when generation failed.
+    if profile.get("pending_clarification"):
+        return {"primary_answer": False, "substantive": False,
+                "reply": tr(t, "Я сохранил ваш вопрос, но не смог проверить все условия. Могу передать его сотруднику.",
+                            "I saved your question but couldn't check every requirement. I can pass it to a staff member."),
+                "actions": [{"text": tr(t, "Поговорить с сотрудником", "Talk to Viapol staff"), "action": "/staff"}]}
+    question = tr(t, "Что для вас важно предусмотреть или исключить во время поездки?",
+                  "What should we make sure to include or avoid on the trip?")
+    pending = {"missing": ["practical need"], "question": question, "task": t["intent"]}
+    return {"asks_tourist": True, "substantive": False, "reply": question,
+            "profile": profile | {"pending_clarification": pending}}
+
+
 def model_clarification(t):
     return clarifications.ask(t, "Resolve the outstanding travel preferences")
 
@@ -1266,10 +1287,7 @@ def build_graph(db, *, on_interpretation=None, on_reply=None):
     graph.add_node('resume_assistant', lambda t: {
         "asks_tourist": True, "reply": tr(t, "Какую поездку хотите подобрать или обсудить?", "Which trip would you like to plan or discuss?")})
     graph.add_node('model_clarification',model_clarification)
-    graph.add_node("practical_need", lambda t: {
-        "asks_tourist": True, "substantive": False,
-        "reply": tr(t, "Что для вас важно предусмотреть или исключить во время поездки?",
-                    "What should we make sure to include or avoid on the trip?")})
+    graph.add_node("practical_need", clarify_wish)
     graph.add_node('model_unavailable', unavailable_reply)
     graph.add_node('staff_question', staff_question)
     graph.add_node('staff',lambda t:{'handoff':True,'reply':tr(t,'Передаю вашу просьбу сотруднику Виаполя.','I’m passing your request to Viapol staff.')})

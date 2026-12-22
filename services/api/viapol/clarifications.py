@@ -107,7 +107,7 @@ def relevant(turn, proposal):
     from .dialogue import approved_fragments
 
     p = turn["profile"]
-    if not p.get("departure_city") and not p.get("pending_clarification"):
+    if turn.get("intent") != "practical_need" and not p.get("departure_city") and not p.get("pending_clarification"):
         return True
     known = current_preferences(p)
     history = [row.body for row in turn.get("conversation") or []

@@ -240,7 +240,18 @@ def automatic(expected, obs):
     mark("program", current if selection else False, "wrong_program")
 
     def supported(claim):
-        return claim.source <= len(obs.sources) and claim.text in obs.sources[claim.source - 1]
+        if claim.source > len(obs.sources):
+            return False
+        source = obs.sources[claim.source - 1]
+        if not source.lstrip().startswith("{"):
+            return claim.text in source
+        # The catalogue snapshot is a flat JSON record. Match decoded values
+        # (including quoted names), never the keys or the serialization.
+        try:
+            record = json.loads(source)
+        except (ValueError, RecursionError):
+            return False
+        return any(claim.text == str(value) for value in record.values() if type(value) in (str, int, float))
 
     required = {(c, d) for c in expected.conditions + expected.optional_conditions for d in obs.departures}
     matrix = Counter((p.condition, p.departure) for p in obs.matrix)
@@ -252,7 +263,7 @@ def automatic(expected, obs):
     mark("matrix", valid and confirmed, "missing_pair" if not valid else "lost_condition",
          applies=bool(required or obs.matrix))
     facts = bool(obs.claims) and all(supported(c) and any(c.text in m for m in obs.messages) for c in obs.claims)
-    mark("facts", facts if obs.sources else None, "unsupported_claim", applies=expected.requires_facts or bool(obs.claims))
+    mark("facts", facts if obs.claims and obs.sources else None, "unsupported_claim", applies=expected.requires_facts or bool(obs.claims))
     mark("coverage", answer, "unavailable" if obs.result == "unavailable" else "incomplete",
          applies=expected.needs_answer)
     mark("clarification", expected.clarification, "unnecessary", applies=obs.result == "clarification")

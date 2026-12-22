@@ -117,7 +117,7 @@ class UnsupportedClaim(ValueError):
 
 
 def propose(t, instruction, content, validate):
-    from . import dialogue, model_transport
+    from . import dialogue, model_transport, wish_review
 
     issues = []
     for candidate in turn_limits.candidates(dialogue._call_model, t["cfg"], "semantic", instruction, content,
@@ -140,6 +140,8 @@ def propose(t, instruction, content, validate):
             if isinstance(result, Verdict) and not result.supported:
                 outcome = "no_novelty" if instruction == CHECK_QUESTION else (
                     result.issues[0].reason if result.issues else "unsupported_claim")
+            elif isinstance(result, wish_review.Review) and (not result.supported or result.clarify):
+                outcome = result.reason or "lost_condition"
             elif result is None:
                 outcome = "invalid_output"
             dialogue._record("semantic", t["cfg"]["models"][role]["name"], start, outcome, role=role)

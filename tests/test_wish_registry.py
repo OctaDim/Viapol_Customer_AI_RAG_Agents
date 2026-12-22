@@ -349,3 +349,77 @@ def test_correction_distinguishes_locally_masked_wish_from_a_missing_need(monkey
     outcome = wish_review.review(data, proposal, ["Нужен стул"],
                                  lambda _, fields, **kw: [fields[0], "<данные>"])
     assert outcome == "unsafe_wording"
+
+
+def test_bilingual_wish_correction_distinguishes_unchanged_and_new_terms(monkeypatch):
+    from services.api.viapol import wish_review
+
+    old = apply({}, 8, {"op": "add", "kind": "required", "description": "indoor visit"})["profile"]
+    current = apply(old, 9, {"op": "add", "kind": "preferred", "description": "старинные интерьеры"})
+    question = "А старинные интерьеры есть?"
+    turn = {"lang": "en", "message_id": 9, "model_messages": [(question, None)], "profile": old}
+    captured = []
+
+    def review(t, instruction, content, validate):
+        captured.append(json.loads(content))
+        return validate('{"supported":false,"duplicates":[],"reason":"wrong_language"}')
+
+    monkeypatch.setattr(assessment, "propose", review)
+    issue = wish_review.review(turn, current | {"lang": "ru"}, [question], lambda _, fields, **kw: fields)
+    assert issue == "wrong_language"
+    assert captured[0]["retained"] == [1] and captured[0]["changed"] == [2]
+    assert captured[0]["language"] == "ru"
+
+
+def test_unresolved_wish_asks_for_the_actual_missing_distinction(client, tools, monkeypatch):
+    ident, send = channel_session(client, "pwa", "ru")
+    seen = []
+    specific = "Нужен полностью крытый маршрут или подойдут короткие переходы по улице?"
+
+    def respond(role, payload):
+        if isinstance(payload, list):
+            seen.append("checked")
+            return {"supported": True, "issues": []}
+        if "registry" in payload:
+            return {"supported": False, "duplicates": [], "clarify": True}
+        if "task" in payload:
+            seen.append("asked")
+            return {"missing": ["допустимость переходов на улице"], "question": specific}
+        return {"intent": "plan", "condition_edits": [
+            {"op": "add", "kind": "required", "description": "маршрут в помещении"}]}
+
+    install(monkeypatch, respond)
+    send(1, "Интересуют здания, если выходить, то ненадолго, но лучше совсем не выходить")
+    profile, replies = state(ident)
+    assert seen == ["asked", "checked"]
+    assert replies == [specific]
+    assert profile["pending_clarification"]["question"] == specific
+    assert profile["unresolved_condition"] and not profile.get("conditions")
+
+
+def test_negative_wish_review_records_only_the_validated_reason(monkeypatch):
+    from services.api.viapol import diagnostics, dialogue, wish_review
+
+    events = []
+    rejection = {"supported": False, "duplicates": [], "reason": "wrong_language"}
+    monkeypatch.setattr(dialogue, "_call_model", lambda *_: json.dumps(rejection))
+    monkeypatch.setattr(dialogue, "_record", lambda *args, **kwargs: events.append(args[3]))
+    turn = {"cfg": store.local_defaults(include_local=False), "lang": "ru", "message_id": 10,
+            "model_messages": [("в помещении", None)]}
+    proposal = apply({}, 10, {"op": "add", "kind": "required", "description": "indoors"})
+    assert wish_review.review(turn, proposal, ["в помещении"], lambda _, fields, **kw: fields) == "wrong_language"
+    assert events == ["wrong_language"]
+    assert diagnostics.Step(kind="check", stage="semantic", result=events[0], duration=0, started=0).result == events[0]
+
+
+def test_no_second_generic_question_when_the_first_did_not_resolve_the_need(monkeypatch):
+    from services.api.viapol import agenda, clarifications, dialogue
+
+    turn = {"cfg": {}, "profile": {"unresolved_condition": 1}, "lang": "ru", "intent": "practical_need"}
+    turn["agenda"] = agenda.Agenda.start(turn)
+    monkeypatch.setattr(clarifications, "ask", lambda t, _: dialogue.unavailable_reply(t))
+    first = dialogue.clarify_wish(turn)
+    assert first["asks_tourist"]
+    second = dialogue.clarify_wish(turn | {"profile": first["profile"]})
+    assert not second.get("asks_tourist") and second["reply"] != first["reply"]
+    assert second["actions"][0]["action"] == "/staff"

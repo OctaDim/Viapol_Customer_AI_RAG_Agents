@@ -32,6 +32,7 @@ Result = Literal[
     "extra_field", "wrong_type", "invalid_value", "question_repeated", "known_parameter", "no_novelty",
     "unnecessary_question", "local_failure", "controller_timeout", "mandatory_conflict", "unconfirmed",
     "source_conflict", "unsupported_claim", "incomplete_answer", "promise", "lost_condition",
+    "altered_meaning", "omitted_need", "unsafe_wording", "wrong_language", "ambiguous_polarity",
     "unsupported_change", "wrong_program", "wrong_subject", "model_limit", "tool_limit", "repair_limit", "repeat_limit",
     "deadline", "insufficient_time", "limit_reached", "both_failed", "dependency_rejected",
     "argument_rejected", "unknown", "retry", "exhausted", "recalculate", "repair", "delivered",

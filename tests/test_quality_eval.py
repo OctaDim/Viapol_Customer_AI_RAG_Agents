@@ -351,3 +351,20 @@ def test_absolute_metric_uses_the_observed_policy(limit, elapsed, passes):
     assert (report.checks["delivery"].status == "pass") is passes
     assert metrics["absolute"]["passed"] is passes
     assert metrics["complex"]["passed"] is False
+
+
+def test_catalogue_claim_matches_decoded_title_without_trusting_json_field_names():
+    import json
+
+    title = 'Дом "Старинные игрушки"'
+    for text, valid in ((title, True), ("title", False), ('Дом "Игрушки"', False)):
+        obs = row(sources=[json.dumps({"title": title})], messages=[text],
+                  claims=[{"text": text, "source": 1}])
+        assert (quality.automatic(expected(), obs)["facts"].status == "pass") is valid
+
+
+def test_absent_claims_are_open_without_inventing_a_factual_error():
+    for result in ("answer", "unavailable", "clarification"):
+        obs = row(result=result, claims=[], times={"processing": 25})
+        check = quality.automatic(expected(), obs)["facts"]
+        assert check.status == "open" and check.reason == "missing_evidence"
