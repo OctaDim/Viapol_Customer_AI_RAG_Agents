@@ -1,0 +1,55 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#173c34">
+  <link rel="stylesheet" href="/style.css">
+  <title>Подбор поездки · Виаполь</title>
+</head>
+<body>
+  <header class="topbar">
+    <strong data-copy="brand">ВИАПОЛЬ</strong>
+    <div class="top-actions">
+      <label class="sr-only" for="case-switch" data-copy="cases">Подборы</label>
+      <select id="case-switch" hidden></select>
+      <label class="sr-only" for="lang" data-copy="language">Язык</label>
+      <select id="lang" disabled><option value="ru">Русский</option><option value="en">English</option></select>
+      <button id="minimize" type="button" class="icon-button" data-copy="minimize" hidden>Свернуть</button>
+    </div>
+  </header>
+  <main id="content">
+    <div id="intro">
+      <h1 data-copy="title">Куда поедем?</h1>
+      <p data-copy="description">Подберём экскурсию или тур по Беларуси.</p>
+      <p class="example" data-copy="example">Например: «Нас четверо, хотим в Несвиж в субботу».</p>
+    </div>
+    <section id="notices" aria-live="polite" aria-label="Уведомления"></section>
+    <section id="history" role="log" aria-label="Переписка">
+      <p id="status" role="status"></p>
+    </section>
+    <section id="choices" hidden>
+      <div class="section-heading">
+        <h2 data-copy="options">Варианты поездки</h2>
+        <button id="comparison-toggle" type="button" class="secondary" data-copy="compare" aria-pressed="false">Сравнить</button>
+      </div>
+      <div id="comparison" hidden></div>
+      <div id="options"></div>
+    </section>
+    <div id="suggested-actions" class="controls"></div>
+    <section id="pending" aria-live="polite"></section>
+  </main>
+  <footer>
+    <div class="controls">
+      <small id="mode" aria-live="polite" hidden></small>
+      <button id="call" type="button" class="secondary" data-copy="call">Связаться с сотрудником</button>
+    </div>
+    <form id="compose">
+      <label class="sr-only" for="text" data-copy="textLabel">Ваше сообщение</label>
+      <textarea rows="2" required id="text" maxlength="4000" placeholder="Что вы хотели бы увидеть?"></textarea>
+      <button id="send" data-copy="send">Отправить</button>
+    </form>
+  </footer>
+  <script type="module" src="/app.js"></script>
+</body>
+</html>

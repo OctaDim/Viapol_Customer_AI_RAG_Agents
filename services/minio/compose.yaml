@@ -1,0 +1,33 @@
+name: viapol-minio
+x-minio: &image
+  image: ${VIAPOL_MINIO_IMAGE:-viapol-minio:community-2025-10-15}
+  build:
+    context: .
+services:
+  minio:
+    <<: *image
+    command: ["server", "/data", "--address", ":9000", "--console-address", ":9001"]
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER:?Provide the administrator login}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:?Provide the administrator password}
+    ports:
+      - "${VIAPOL_MINIO_BIND:-127.0.0.1}:${VIAPOL_MINIO_PORT:-9000}:9000"
+    volumes: ["objects:/data"]
+    restart: unless-stopped
+  provision:
+    <<: *image
+    depends_on: [minio]
+    entrypoint: ["/usr/local/bin/viapol-provision"]
+    environment:
+      MINIO_ROOT_USER: ${MINIO_ROOT_USER:?Provide the administrator login}
+      MINIO_ROOT_PASSWORD: ${MINIO_ROOT_PASSWORD:?Provide the administrator password}
+      VIAPOL_MINIO_READY_TIMEOUT_SECONDS: ${VIAPOL_MINIO_READY_TIMEOUT_SECONDS:-90}
+      VIAPOL_BACKUP_ACCESS_KEY: ${VIAPOL_BACKUP_ACCESS_KEY:?Set application backup access key}
+      VIAPOL_BACKUP_SECRET_KEY: ${VIAPOL_BACKUP_SECRET_KEY:?Set application backup secret key}
+      AIRFLOW_BACKUP_ACCESS_KEY: ${AIRFLOW_BACKUP_ACCESS_KEY:?Set Airflow backup access key}
+      AIRFLOW_BACKUP_SECRET_KEY: ${AIRFLOW_BACKUP_SECRET_KEY:?Set Airflow backup secret key}
+      VIAPOL_BACKUP_BUCKET: ${VIAPOL_BACKUP_BUCKET:-viapol-postgres}
+      AIRFLOW_BACKUP_BUCKET: ${AIRFLOW_BACKUP_BUCKET:-airflow-postgres}
+    restart: "no"
+volumes:
+  objects:

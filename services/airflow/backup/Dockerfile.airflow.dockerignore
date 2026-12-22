@@ -1,0 +1,7 @@
+*
+!backup/
+backup/*
+!backup/archive.py
+!backup/backup.toml
+!backup/pyproject.toml
+!backup/uv.lock

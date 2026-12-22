@@ -9,6 +9,8 @@ ROOT = Path(__file__).resolve().parents[4]
 
 
 spec = importlib.util.spec_from_file_location('common_rule_copy_checks', ROOT / 'harness/common/checks/ensure_entrypoint_links.py')
+if spec is None or spec.loader is None:
+    raise ImportError('Cannot load the common rule-copy checker')
 checker = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(checker)
 check_rule_copies = checker.check_rule_copies

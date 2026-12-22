@@ -1,0 +1,19 @@
+#!/bin/sh
+set -eu
+cd "$(dirname "$0")"
+if [ -f .env ]; then
+    set -a
+    . ./.env
+    set +a
+fi
+mode=${1:-serve}
+if [ -n "${VIAPOL_BUNDLED_PYTHON:-}" ]; then
+    set -- "$VIAPOL_BUNDLED_PYTHON"
+else
+    set -- uv run --locked python
+fi
+case "$mode" in
+    check) exec "$@" -m viapol_public_bot.health ;;
+    serve) exec "$@" main.py ;;
+    *) echo "Usage: ./run [check]" >&2; exit 2 ;;
+esac

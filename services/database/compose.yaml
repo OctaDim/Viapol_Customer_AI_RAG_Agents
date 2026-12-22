@@ -1,0 +1,19 @@
+name: viapol-postgres
+services:
+  db:
+    image: postgres:16
+    environment:
+      POSTGRES_DB: viapol
+      POSTGRES_USER: viapol
+      POSTGRES_PASSWORD: ${VIAPOL_DB_PASSWORD:?Set VIAPOL_DB_PASSWORD}
+    ports:
+      - "${VIAPOL_DB_BIND:-127.0.0.1}:${VIAPOL_DB_PORT:-5432}:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U viapol -d viapol"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+    volumes:
+      - data:/var/lib/postgresql/data
+volumes:
+  data:

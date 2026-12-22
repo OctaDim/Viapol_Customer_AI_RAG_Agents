@@ -4,3 +4,8 @@
 /.idea/
 __pycache__/
 *.py[cod]
+.env
+.env.local
+*.local.toml
+services/api/config/local/
+/.viapol-run/

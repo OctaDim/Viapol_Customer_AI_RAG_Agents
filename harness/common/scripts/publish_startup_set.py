@@ -10,23 +10,28 @@ and writers: the legacy startup checker does not know the journal or the lock.
 After an interruption, reuse exactly the same request, digest and reference.
 """
 
+from __future__ import annotations
+
 import argparse
+from collections.abc import Callable, Iterable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 import hashlib
 import json
 import os
 from pathlib import Path
-from typing import Optional
+from posixpath import basename, dirname, join, normpath
 import re
 import stat
 import sys
+from typing import Optional
+from urllib.parse import unquote
 
 
 try:
     import fcntl
 except ImportError:
-    fcntl = None
+    fcntl = None  # type: ignore[assignment]  # POSIX support is checked before use.
 
 DIRECTORY = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
 JOURNAL = ".harness-publication.json"
@@ -57,6 +62,25 @@ MIGRATION_DOCUMENTS = {
     "harness/common/specs/2026-10-06-structure-and-creation-dates.md",
 }
 DIGEST = re.compile(r"[a-f0-9]{64}")
+FENCE = re.compile(r"^ {0,3}(?P<marker>`{3,}|~{3,})(?P<tail>.*)$")
+LINK_LABEL = r"(?:\\.|[^\[\]\\\n]|\[[^\[\]\n]*\])*"
+LINK_TARGET = r"(?:<[^<>\n]*>|(?:\\.|[^\s()\\]|\((?:\\.|[^\s()\\])*\))*)"
+LINK_TITLE = r'''(?:"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|\((?:\\.|[^)\\])*\))'''
+LINK_DEFINITION = re.compile(
+    rf"^ {{0,3}}\[({LINK_LABEL})\]:[ \t]*({LINK_TARGET})(?:[ \t]+({LINK_TITLE}))?[ \t]*$",
+    re.MULTILINE,
+)
+MARKDOWN_LINK = re.compile(
+    rf"(?<!\\)(?:(?<!`)(?P<ticks>`+)(?!`)(?P<code>[^\n]*?)(?<!`)(?P=ticks)(?!`)"
+    rf"|\[(?P<label>{LINK_LABEL})\](?:\(\s*(?P<target>{LINK_TARGET})"
+    rf"(?:\s+(?P<title>{LINK_TITLE}))?\s*\)|\[(?P<ref>{LINK_LABEL})\])?)",
+)
+EXTERNAL_TARGET = re.compile(r"(?:[A-Za-z][A-Za-z0-9+.-]*:|//[^/])")
+REPOSITORY_PATH = re.compile(
+    r"(?:(?:\.\.?/|/)?(?:harness|\.agents|\.claude|references|scripts|assets)/[^`{}*\n]*"
+    r"|(?:\.\.?/|/)?(?:AGENTS|CLAUDE)\.md)"
+)
+MARKDOWN_ESCAPE = re.compile(r"\\([^\w\s])")
 
 
 def require(condition, message):
@@ -159,6 +183,154 @@ def descendants(root, path):
         yield child, kind
         if kind == "directory":
             yield from descendants(root, child)
+
+
+def managed_instructions(root) -> Iterator[str]:
+    """Enumerate the published instruction sources, excluding human guides."""
+    for path in TEMPLATES:
+        if entry_kind(root, path) == "file":
+            yield path
+    for package, prefix in (("common", "comm-"), ("project", "proj-")):
+        base = f"harness/{package}"
+        for path, kind in descendants(root, base + "/rules"):
+            if kind == "file" and basename(path).startswith(prefix) and path.endswith(".md"):
+                yield path
+        skills = base + "/skills"
+        for name in children(root, skills):
+            if name.startswith(prefix):
+                for path, kind in descendants(root, skills + "/" + name):
+                    if kind == "file" and is_link_document(path):
+                        yield path
+
+
+def is_link_document(path: str) -> bool:
+    return basename(path) != "README.human.md" and (path.endswith(".md") or path in TEMPLATES)
+
+
+def without_fences(text: str) -> str:
+    """Keep line positions while hiding literal Markdown examples."""
+    marker = ""
+    lines = []
+    for line in text.splitlines(keepends=True):
+        fence = FENCE.match(line)
+        if marker:
+            lines.append("\n")
+            if fence and fence["marker"].startswith(marker) and not fence["tail"].strip():
+                marker = ""
+        elif fence:
+            marker = fence["marker"]
+            lines.append("\n")
+        else:
+            lines.append(line)
+    return "".join(lines)
+
+
+def reference_key(label: str) -> str:
+    return " ".join(label.split()).casefold()
+
+
+def link_errors(
+    path: str, data: bytes, mirrored: bool, kind_at: Callable[[str], str | None],
+) -> list[str]:
+    """Check local links in a canonical document against the supplied tree."""
+    try:
+        text = without_fences(data.decode("utf-8-sig"))
+    except UnicodeDecodeError:
+        return [f"{path}: expected a UTF-8 instruction or document"]
+
+    definitions: dict[str, tuple[str, str | None]] = {}
+    for definition in LINK_DEFINITION.finditer(text):
+        label, target, title = definition.groups()
+        definitions.setdefault(reference_key(label), (target, title))
+    text = LINK_DEFINITION.sub(lambda match: " " * len(match[0]), text)
+
+    errors = []
+    for match in MARKDOWN_LINK.finditer(text):
+        code = match["code"]
+        reason = None
+        if code is not None:
+            if not mirrored or not REPOSITORY_PATH.fullmatch(code):
+                continue
+            target = code
+            if match["ticks"] != "`" or target.startswith(("/", "./", "../", "references/", "scripts/", "assets/")):
+                reason = "expected one backtick on each side of a repository-relative path"
+            resolved = normpath(target)
+        else:
+            label, target, title = match["label"], match["target"], match["title"]
+            if target is None:
+                reference = match["ref"] or label
+                if reference_key(reference) not in definitions:
+                    continue
+                target, title = definitions[reference_key(reference)]
+            if target.startswith("<") and target.endswith(">"):
+                target = target[1:-1]
+            target = MARKDOWN_ESCAPE.sub(r"\1", target)
+            if target.startswith("#") or EXTERNAL_TARGET.match(target):
+                continue
+            target = target.split("#", 1)[0].split("?", 1)[0]
+            target = unquote(target)
+            resolved = normpath(join(dirname(path), target))
+            if mirrored:
+                reason = "expected a repository-relative path in single backticks"
+            elif not target or target.startswith("/") or "\\" in target:
+                reason = "expected a Markdown link relative to the document's directory"
+            elif title is not None or MARKDOWN_ESCAPE.sub(r"\1", label) != basename(resolved):
+                reason = f"expected the exact label {basename(resolved)!r} with no Markdown title"
+
+        if reason is None:
+            if resolved.startswith(("/", "../")) or resolved == ".." or any(not ch.isprintable() for ch in resolved):
+                reason = "target is outside the repository or contains invalid characters"
+            else:
+                try:
+                    kind = kind_at(resolved)
+                except (OSError, ValueError):
+                    reason = f"local target {resolved!r} cannot be accessed as a regular file or directory"
+                else:
+                    if kind is None or (target.endswith("/") and kind != "directory"):
+                        reason = f"local target {resolved!r} is missing from the future tree"
+        if reason:
+            line = text.count("\n", 0, match.start()) + 1
+            errors.append(f"{path}:{line}: {target!r}: {reason}")
+    return errors
+
+
+def changes_with_parents(changes: Iterable[Change]) -> dict[str, str | None]:
+    kinds = {change.path: "file" if change.after is not None else None for change in changes}
+    for path, kind in list(kinds.items()):
+        if kind == "file":
+            parent = dirname(path)
+            while parent:
+                require(kinds.setdefault(parent, "directory") == "directory",
+                        f"conflicting paths in publication plan: {parent} and {path}")
+                parent = dirname(parent)
+    return kinds
+
+
+def check_future_links(root, canonical, changes, candidate_data, retired_skills):
+    kinds = changes_with_parents(changes)
+    for copies in retired_skills.values():
+        for folder in copies:
+            kinds[folder] = None
+    absent = {path for path, kind in kinds.items() if kind is None}
+
+    def future_kind(path):
+        if path == ".":
+            return "directory"
+        parent = dirname(path)
+        while parent:
+            if parent in absent or kinds.get(parent) == "file":
+                return None
+            parent = dirname(parent)
+        return kinds[path] if path in kinds else entry_kind(root, path)
+
+    documents = set(managed_instructions(root))
+    documents.update(change.path for change in canonical if is_link_document(change.path))
+    errors = []
+    for path in sorted(documents - absent):
+        data = candidate_data[path] if path in candidate_data else read(root, path)
+        require(data is not None, f"instruction or document disappeared: {path}")
+        errors.extend(link_errors(path, data, bool(working_paths(path)), future_kind))
+    require(not errors, "link preflight failed:\n" + "\n".join(errors))
 
 
 def check_native_inventory(root, working, temporary_paths):
@@ -442,10 +614,14 @@ def publish(root, request, approved_hash, approval_id, initial=False):
     marker = (json.dumps(record, sort_keys=True) + "\n").encode()
     previous = read(root, JOURNAL)
     require(previous is None or previous == marker, "another or changed publication journal")
+    candidate_data = {}
     for change in canonical:
         if change.after is not None:
-            require(sha(read(root, change.source)) == change.after,
+            data = read(root, change.source)
+            require(sha(data) == change.after,
                     f"approved candidate missing or changed: {change.path}")
+            if is_link_document(change.path):
+                candidate_data[change.path] = data
     changes = canonical + working + retire
     # A kill between creating a temp and rename can leave an approved partial file.
     # On a fresh run every operation's deterministic scratch name must be free.
@@ -467,6 +643,7 @@ def publish(root, request, approved_hash, approval_id, initial=False):
             stale[path] = sha(partial)
     check_native_inventory(root, working, stale)
     retire_skills = skill_retirements(root, canonical, working)
+    check_future_links(root, canonical, changes, candidate_data, retire_skills)
     states = {c.path: sha(read(root, c.path)) for c in changes}
     if all(states[c.path] == c.after for c in changes) and previous is None and not stale:
         return

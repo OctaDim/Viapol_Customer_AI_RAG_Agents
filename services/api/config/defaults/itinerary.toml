@@ -1,6 +1,8 @@
 [itinerary]
 recommended_options = 3
-allow_same_day = false
-# Предложения для тестирования после включения режима поездок в один день.
-minimum_connection_minutes = 60
-allow_change_of_location = false
+# На реплику, включая чтение контекста и запись результата.
+dialogue_mcp_calls = 12
+dialogue_model_calls = 16
+dialogue_parallel_reads = 4
+dialogue_repeats = 1
+dialogue_repairs = 3

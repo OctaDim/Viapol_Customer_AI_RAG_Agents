@@ -1,25 +1,25 @@
 ---
 name: comm-confirm-database-design
-description: Use when designing SQL schemas, startup, migrations, queries, transactions or sessions, or agreeing field storage and empty-value searches in any database.
+description: Use when designing SQL schemas, startup, migrations, queries, transactions or sessions, agreeing field storage or empty-value searches, or choosing how to implement automatic changes to application data, including requested DB triggers.
 ---
 
 # Agree database design
 
-1. Inspect the stack, schema, migration history, startup, ownership and prior
-   approvals read-only. Respect read-only references.
-2. Прочитай файл `harness/common/skills/comm-confirm-database-design/references/choices.md` для применимой задачи. For SQL,
-   check schema/initialization, queries and resource ownership independently.
-   For any database, check applicable field-storage and empty-value decisions.
-   Identify each specific approval and its source, or mark the choice OPEN.
-   Preserve scoped approvals and delegated details.
+1. Inspect stack, schema, migration history, startup, owners and approvals
+   read-only. Respect read-only references.
+2. Прочитай файл `harness/common/skills/comm-confirm-database-design/references/choices.md`.
+   Use the automatic changes section when choosing how to automate data changes.
+   Check applicable SQL schema/initialization, query and resource choices
+   independently. For any DB, check field storage and empty-value decisions
+   when relevant. Record each approval and source or mark OPEN. Preserve
+   approval scopes and delegated details.
 3. For an OPEN choice recommend an approach and obtain explicit agreement.
    Compare all three alternatives for each applicable OPEN SQL block. A request
    to choose autonomously calls for a recommendation. Until approval, keep work
    read-only and defer dependent plans, specifications, code and decision records.
-4. Follow the applicable checks in the resource. Save decisions, scope, reasons,
-   exceptions, delegations and open questions in the project harness where
-   authorized. If recording is blocked, flag it as pending and honor approvals
-   for other authorized work.
+4. Run applicable checks. Save decisions, scope, reasons, exceptions, delegations
+   and questions where authorized. Flag blocked recording; honor approvals for
+   other work.
 5. Reopen material changes or new decisions only. Clarify ambiguous answers.
    Elapsed time, urgency, UI defaults and code do not establish approval.
 

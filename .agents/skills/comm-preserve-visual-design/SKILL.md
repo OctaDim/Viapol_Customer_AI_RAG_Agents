@@ -1,35 +1,17 @@
 ---
 name: comm-preserve-visual-design
-description: Use when creating or substantially redesigning a user interface, implementing an approved visual reference, or verifying visual conformance before completion.
+description: Use when creating or redesigning a user interface, changing an action’s position or visibility, implementing an approved visual reference, or verifying visual conformance before completion.
 ---
 
 # Visual conformance
 
-Inputs: actual reference/version, approvals, delegated decisions.
+Inputs: versioned reference, approvals, delegated decisions.
 
-1. Inspect the reference. Preserve its location/version, layout, action hierarchy,
-   visibility, responsiveness and essential states in an authorized permanent
-   project record. Apply latest explicit changes; never mix versions. Missing
-   reference: request it; pause dependent work only.
-2. Separate requirements, structure, appearance and technical approvals.
-   Wireframes approve shown structure, not unseen styling. Before implementing
-   unapproved appearance, present an accessible concrete design covering key
-   states and responsiveness; obtain approval unless delegated. Opening queued
-   proves neither viewing nor approval.
-3. Preserve authorizations. Obtain approval for material deviations before
-   implementation. Direct instructions authorize named changes; conformance fixes
-   and delegated details need no repeated approval.
-4. Compare actual renders with the reference at relevant sizes/states. Verify
-   behavior, structure and appearance separately; functional tests or screenshots
-   alone do not prove conformance.
-5. Report evidence, approved deviations and unverified aspects. Unapproved
-   material mismatches prevent full-completion claims.
+Перед фиксацией исходных состояний при точечной правке действия прочитай файл `harness/common/skills/comm-preserve-visual-design/references/action-transitions.md`.
+Перед выбором токена или буквального значения прочитай файл `harness/common/skills/comm-preserve-visual-design/references/value-semantics.md`.
 
-Перед выбором дизайн-токена или буквального значения прочитай файл `harness/common/skills/comm-preserve-visual-design/references/value-semantics.md`.
+1. Record reference location/version, layout, action hierarchy, visibility, responsive and essential states in an authorized permanent project record. Apply latest explicit changes consistently. Request a missing reference and pause dependent work.
+2. Track requirements, structure, appearance and technical approvals separately. Wireframes approve shown structure. Before implementing unapproved appearance, show an accessible concrete design across key states and sizes. Obtain approval for it and material deviations unless already authorized or delegated. Conformance fixes need no new approval. A queued preview proves neither viewing nor approval.
+3. Compare actual renders at relevant sizes and states. Verify behavior, structure and appearance separately with interaction and render evidence. Report evidence, approved deviations and gaps. Unapproved material mismatches prevent completion.
 
-Before preserving records follow
-`harness/common/skills/comm-preserve-harness-knowledge/SKILL.md`; evidence also
-follows `harness/common/skills/comm-protect-harness-evidence/SKILL.md`.
-
-Done: conformance or explicit gaps.
-Preserve workflow; keep product-specific business rules in project.
+Use `harness/common/skills/comm-preserve-harness-knowledge/SKILL.md` before saving records and `harness/common/skills/comm-protect-harness-evidence/SKILL.md` before saving evidence. Keep product-specific rules in project and follow the selected workflow.

@@ -1,0 +1,12 @@
+# Начальные значения API. Последующие изменения сохраняются в БД через панель.
+[generation]
+controller_max_tokens = 32
+intent_max_tokens = 1536
+semantic_max_tokens = 512
+reply_max_tokens = 4096
+# model сохраняет профиль модели и при смысловой проверке.
+semantic_effort = "low"
+# Профили Chat Completions для прямого подключения к API OpenAI.
+openai_primary_effort = "medium"
+openai_fallback_effort = "medium"
+openai_controller_effort = "high"

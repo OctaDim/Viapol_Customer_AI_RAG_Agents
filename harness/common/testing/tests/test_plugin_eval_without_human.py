@@ -5,7 +5,6 @@ from pathlib import Path
 import shutil
 import subprocess
 import tempfile
-import pytest
 
 
 LAUNCHER = Path(__file__).resolve().parents[2] / 'scripts/plugin_eval_without_human.mjs'
@@ -18,7 +17,10 @@ class TestHumanFilter:
         assert executable is not None, 'Install plugin-eval before this integration check'
         cli = Path(executable).resolve()
         plugin_files = [cli, *cli.parent.parent.joinpath('src').rglob('*.js')]
-        digest = lambda files: {str(p): hashlib.sha256(p.read_bytes()).hexdigest() for p in files}
+
+        def digest(files):
+            return {str(path): hashlib.sha256(path.read_bytes()).hexdigest() for path in files}
+
         plugin_before = digest(plugin_files)
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)

@@ -43,23 +43,21 @@ identifiers separately from bound values.
 
 ## Migration and transaction checks
 
-- Verify the affected contract on a temporary database built by the project's
-  migrations. For existing data start at a supported earlier version with
-  representative records. Test permitted and prohibited operations for affected
-  constraints or triggers. Cover applicable startup and recovery paths.
+- Когда разрабатываешь, проверяешь или применяешь миграцию, прочитай файл
+  `harness/common/skills/comm-verify-database-migrations/SKILL.md`.
 - When the caller owns commit, test on an isolated database with the production
   database system and driver. After caller `ROLLBACK`, verify the original
   affected data in a new session.
 - For supported schema rollback agree data compatibility. Incompatible data
   must stop rollback before schema or data changes. Test success and rejection
   in isolation. After rejection check unchanged schema, data and revision.
-- Before applying migrations verify the command's actual target using the
-  tool's configuration precedence. Match the designated test or agreed working
-  database. If unclear, stop before applying. Explain in detail which settings
-  determine the target, what is unknown, and which data or schema objects the
-  command could change on a wrong target. Ask for an explicit decision and wait.
-  Recheck the resolved target before applying. Respect access permissions.
-- After integrating branches that both changed migrations, check order,
-  dependencies and expected target revisions with project tooling. In isolation run
-  the normal upgrade from the integration branch's schema to the agreed target
-  and verify all expected steps applied.
+
+## Automatic application data changes
+
+Implement and test automatic changes in application code by default. For an
+explicit request for a database trigger, explain that triggers make data changes
+harder to trace and recommend application code. Obtain an unambiguous choice
+before implementation and then implement the agreed approach.
+
+When verifying recovery of a database with agreed triggers, прочитай файл
+`harness/common/skills/comm-restore-application-data/references/restore-checks.md`.

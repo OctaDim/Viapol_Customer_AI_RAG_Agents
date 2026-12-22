@@ -2,3 +2,5 @@
 departures_refresh_minutes = 60
 programs_refresh_local_time = "03:00"
 timezone = "Europe/Minsk"
+# Переход с карточки программы на официальный сайт в MVP выключен.
+show_website_link = false

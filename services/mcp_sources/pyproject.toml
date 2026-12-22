@@ -1,0 +1,8 @@
+[project]
+name = "viapol-mcp-sources"
+version = "0.1.0"
+requires-python = ">=3.12,<3.14"
+dependencies = ["viapol-mcp", "uvicorn>=0.30,<1"]
+
+[tool.uv.sources]
+viapol-mcp = { path = "../../packages/viapol_mcp" }

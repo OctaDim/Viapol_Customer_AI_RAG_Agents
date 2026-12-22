@@ -1,0 +1,26 @@
+# Частичный импорт через панель управления или начальный файл config/local/openai.toml.
+# Ключи VIAPOL_LLM_PRIMARY_KEY и VIAPOL_LLM_FALLBACK_KEY задаются в .env сервиса API.
+
+[models.primary]
+url = "https://api.openai.com/v1"
+name = "gpt-6.3-astra"
+
+[models.fallback]
+url = "https://api.openai.com/v1"
+name = "gpt-6.2-sol"
+
+# Контроллер использует URL и ключ основного подключения.
+[models.controller]
+name = "gpt-6-luna"
+
+[generation]
+openai_primary_effort = "medium"
+openai_fallback_effort = "medium"
+openai_controller_effort = "high"
+semantic_effort = "model"
+
+# Лимит на один вызов соответствующего типа включает токены рассуждений.
+controller_max_tokens = 512
+intent_max_tokens = 1536
+semantic_max_tokens = 512
+reply_max_tokens = 4096

@@ -1,0 +1,57 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Администрирование Виаполя</title>
+  <link rel="stylesheet" href="/admin/assets/panel.css">
+</head>
+<body>
+  <header><strong>ВИАПОЛЬ</strong><span>Администрирование</span>
+    <button id="sign-out" type="button" hidden>Выйти</button>
+  </header>
+  <form id="sign-in" class="card sign-in" hidden>
+    <h1>Вход в панель</h1>
+    <label>Логин <input name="login" autocomplete="username" required></label>
+    <label>Пароль <input name="password" type="password" autocomplete="current-password" required></label>
+    <button type="submit">Войти</button>
+    <p id="sign-in-status" role="status"></p>
+  </form>
+  <div class="shell" id="panel-shell" hidden>
+    <nav aria-label="Разделы">
+      <button data-section="settings" aria-current="page">Настройки</button>
+      <button data-section="calendar">Рабочий график</button>
+      <button data-section="facts">Факты и преимущества</button>
+      <button data-section="imports">Импорт и экспорт</button>
+      <button data-section="history">История версий</button>
+      <button data-section="diagnostics">Диагностика ИИ-помощника</button>
+      <button data-section="cases">Обращения</button>
+      <button data-section="jobs">Задания Airflow</button>
+      <button data-section="telegram">Telegram</button>
+      <button data-section="failures">События Telegram</button>
+      <button data-section="accounts" hidden>Учётные записи</button>
+    </nav>
+    <main id="main" tabindex="-1">
+      <div id="status" role="status" aria-live="polite"></div>
+      <section id="content" aria-labelledby="section-title"></section>
+    </main>
+  </div>
+  <dialog id="preview" aria-labelledby="preview-title">
+    <form id="confirm">
+      <h2 id="preview-title">Сравнение настроек</h2>
+      <p id="preview-mode"></p>
+      <div class="scroll"><table>
+        <thead><tr><th>Параметр</th><th>Действие</th><th>В базе</th><th>В файле</th><th>Причина</th></tr></thead>
+        <tbody id="changes"></tbody>
+      </table></div>
+      <p id="preview-status" role="status"></p>
+      <label id="password-field">Подтвердите пароль
+        <input name="password" type="password" autocomplete="current-password">
+      </label>
+      <div class="actions"><button id="apply" type="submit">Применить</button>
+        <button id="close-preview" type="button" class="secondary">Закрыть</button></div>
+    </form>
+  </dialog>
+  <script type="module" src="/admin/assets/panel.js"></script>
+</body>
+</html>

@@ -1,0 +1,45 @@
+# Начальные факты для карточки «Факты и преимущества». Ключ записи постоянный.
+# source — официальная публикация или ссылка на подтверждённый внутренний источник.
+# Для ответа туристу используются только записи с approved_for_tourists = true.
+
+[company_facts.operator_history]
+text_ru = "Виаполь организует поездки с 1992 года."
+text_en = "Viapol has been organising trips since 1992."
+source = "https://viapol.by/about.htm"
+scope = "company"
+approved_for_tourists = true
+
+[company_facts.own_programmes]
+text_ru = "Виаполь разрабатывает собственные познавательные туры по Беларуси."
+text_en = "Viapol designs its own cultural tours of Belarus."
+source = "https://viapol.by/about.htm"
+scope = "company"
+approved_for_tourists = true
+
+[company_facts.guides]
+text_ru = "Среди экскурсоводов Виаполя есть сотрудники музеев и научных учреждений. Состав команды для конкретного выезда уточнит сотрудник."
+text_en = "Viapol’s guides include museum staff and researchers. A member of staff can confirm who will guide a particular departure."
+source = "https://viapol.by/guides.htm"
+scope = "company"
+approved_for_tourists = true
+
+[company_facts.awards]
+text_ru = "В 2009 году Виаполь получил награду за экскурсионное обслуживание, а в 2010 году — дипломы за предпринимательство в туризме."
+text_en = "Viapol received an award for excursion services in 2009 and awards for entrepreneurship in tourism in 2010."
+source = "https://viapol.by/about.htm"
+scope = "company"
+approved_for_tourists = true
+
+[company_facts.club_discounts]
+text_ru = "Участникам клуба Виаполя доступны скидки, зависящие от числа экскурсий в клубной карточке. Сотрудник уточнит скидку для вашей поездки."
+text_en = "Viapol club members can receive discounts based on the excursions recorded on their membership card. A member of staff can confirm the discount for your trip."
+source = "https://viapol.by/discounts.htm"
+scope = "club"
+approved_for_tourists = true
+
+[company_facts.gift_certificates]
+text_ru = "Можно подарить сертификат на выбранную сумму или конкретную экскурсию. Для экскурсии можно оставить дату открытой."
+text_en = "You can give a voucher for a chosen amount or a particular excursion. An excursion voucher can have an open date."
+source = "https://viapol.by/discounts.htm"
+scope = "gift_certificates"
+approved_for_tourists = true

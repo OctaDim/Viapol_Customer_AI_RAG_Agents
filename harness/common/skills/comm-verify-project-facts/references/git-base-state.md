@@ -9,3 +9,8 @@ missing integration changes; an agreed feature dependency does not waive this.
 For target advancement assess impact and required updates/checks. Record
 checked SHAs: no promise of perpetual latest code. Inspection does not require
 changing the local branch; PR read-only limits remain.
+
+Перед первой задачей на новой рабочей ветке, даже сразу после её создания,
+и при первой разрешённой работе после слияния PR в `main` вне сеанса прочитай
+файл `harness/common/skills/comm-update-git-branch/references/checked-main.md`
+и выполни применимый шаг до зависимой работы.

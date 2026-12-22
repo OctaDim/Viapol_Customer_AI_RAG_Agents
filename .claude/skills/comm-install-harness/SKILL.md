@@ -1,23 +1,32 @@
 ---
 name: comm-install-harness
-description: Use when installing or moving harness packages, changing their installation, or proposing changes to the shared project skeleton.
+description: Use when installing or moving harness packages, updating a receiving project's harness, or proposing changes to the shared project skeleton.
 ---
 
 # Install the chosen package mode
 
-Identify intended target and existing files; cwd is not proof. Перед установкой или правкой шаблона прочитай файл `harness/common/skills/comm-install-harness/references/checks.md`. Common is mandatory;
-project-only is unsupported.
+Confirm target and existing files. Перед установкой или правкой шаблона прочитай
+файл `harness/common/skills/comm-install-harness/references/checks.md`.
+Common is mandatory. Refuse project-only.
 
-1. Choose common-only (create absent neutral project) or combined (preserve
-   existing project byte-for-byte). Never replace/extend it from a changed template.
-2. Establish authorized transfer scope/current instruction gate. На стадии публикации рабочих копий прочитай файл `harness/common/skills/comm-publish-harness-instructions/SKILL.md` только на этой стадии.
-3. Install ordinary full sources/native copies and required resources; run the
-   target-root startup check and two isolated-mode/negative checks.
-4. Перед установкой или запуском тестов прочитай файл `harness/common/skills/comm-install-harness/references/testing.md`;
-   preserve differing target configuration and use uv for Python dependencies.
+1. Check authorization and scope. Use common-only for an absent project or
+   combined for an existing project, which must stay byte-for-byte identical.
+   На стадии публикации рабочих копий прочитай файл
+   `harness/common/skills/comm-publish-harness-instructions/SKILL.md`.
+2. Перед установкой или запуском тестов прочитай файл
+   `harness/common/skills/comm-install-harness/references/testing.md`.
+   For transfer or update from this source harness, run only harness tests
+   with an explicit pytest target and installation checks.
+3. Install full canonical sources, native copies and resources. Check clean
+   and existing-project installations, repeat startup in both and run the
+   negative checks. Preserve target test configuration and use uv for Python dependencies.
+4. При подключении Common Harness к новому проекту прочитай файл
+   `harness/common/skills/comm-agree-github-actions-workflow/SKILL.md` для оценки CI.
+   Continue the authorized install while the CI decision is pending.
 
-Done: chosen mode works without source-project/global-author dependencies,
-existing project preserved, repeat startup unchanged, resources/links and actual
-agent/mode/version results recorded. Structural/copy equality is not native proof.
-For startup warnings/errors select the separate diagnosis skill; use the agreed images for protected inputs and the portable common startup command. Template changes require the
-separate request/decision/confirmation described in checks.
+Done: isolated installations work without source-project or author-global
+dependencies. Use the portable startup check and approved entrypoints. Verify
+resources, links and copy equality, and report Codex and Claude Code discovery
+and loading independently for both modes. For startup warnings/errors
+use the diagnosis skill. Template changes follow the separate approvals in
+`checks.md`.

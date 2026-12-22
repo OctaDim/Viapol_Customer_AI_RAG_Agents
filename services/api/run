@@ -1,0 +1,23 @@
+#!/bin/sh
+set -eu
+cd "$(dirname "$0")"
+if [ -f .env ]; then
+    set -a
+    . ./.env
+    set +a
+fi
+export VIAPOL_INSTALLATION_FILE=${VIAPOL_INSTALLATION_FILE:-"$PWD/config/local/installation/identity.json"}
+mode=${1:-serve}
+case "$mode" in
+    init|recovery|superadmin|config|check-mcp) shift; set -- -m viapol.cli "$mode" "$@" ;;
+    check|check-airflow|refresh-catalog) set -- -m viapol.cli "$mode" ;;
+    domain-mcp) export VIAPOL_MCP_REQUIRED=1; set -- -m viapol.domain_mcp ;;
+    serve) export VIAPOL_MCP_REQUIRED=1; set -- -m uvicorn viapol.app:app --host "${VIAPOL_API_BIND:-127.0.0.1}" --port "${VIAPOL_API_PORT:-8100}" ;;
+    *) echo "Usage: ./run [init [--adopt-existing]|check|check-airflow|check-mcp|refresh-catalog|domain-mcp|recovery|superadmin|config]" >&2; exit 2 ;;
+esac
+if [ -n "${VIAPOL_BUNDLED_PYTHON:-}" ]; then
+    exec "$VIAPOL_BUNDLED_PYTHON" "$@"
+else
+    uv sync --locked --project backup
+    exec uv run --locked --extra nlp python "$@"
+fi

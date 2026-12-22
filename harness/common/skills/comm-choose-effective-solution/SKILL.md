@@ -1,17 +1,16 @@
 ---
 name: comm-choose-effective-solution
-description: Use when selecting an implementation approach, tool or dependency, or evaluating improvements to an existing solution.
+description: Use when choosing architecture, stack, infrastructure, a dependency, or an implementation approach, including improvements.
 ---
 
 # Choose an effective solution
 
-Inputs: required outcome, constraints, existing solution, evidence and prior decisions.
+Inputs: outcome, constraints, baseline, evidence and prior decisions.
 
-1. Inspect relevant code, knowledge and available capabilities. Research existing
-   and current alternatives; prefer suitable project mechanisms, standard/platform
-   features and installed dependencies when they meet the need.
-2. Identify a demonstrated gap or bottleneck. Propose installation, replacement,
-   modification or new code only for a justified improvement or unmet need.
+До сравнения архитектуры, стека, инфраструктуры и существенных решений прочитай файл `harness/common/skills/comm-choose-effective-solution/references/project-decisions.md`.
+
+1. Inspect applicable code, knowledge and capabilities. Research current alternatives. Prefer existing project mechanisms, standard/platform features and installed dependencies when suitable.
+2. Identify a demonstrated gap or bottleneck. Propose installation, changes or new code for a justified improvement or unmet need.
 3. Compare a few best materially different options, including the existing baseline
    where present and suitable modern alternatives. Verify versions and claims
    against current primary sources. Compare effectiveness, compatibility, cost,

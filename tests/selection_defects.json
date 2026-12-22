@@ -1,0 +1,2851 @@
+[
+  {
+    "expected": {
+      "goal": "Дудутки, явное участие в лепке отделено от показа мастера",
+      "required": {
+        "people": 2,
+        "date": "2026-12-27",
+        "budget_byn": 180
+      },
+      "tasks": [
+        "plan"
+      ],
+      "conditions": [
+        "people",
+        "date",
+        "budget_byn",
+        "из Минска",
+        "Дудутки",
+        "участие в лепке"
+      ],
+      "optional_conditions": [],
+      "departures": [],
+      "interface": "ru",
+      "language": "ru",
+      "complex": false,
+      "clarification": false,
+      "needs_answer": true,
+      "original": 7,
+      "requires_facts": true
+    },
+    "question": "Поменяем дату на 27 декабря 2026 года. Нас двое взрослых, выезжаем из Минска. Хотим в Дудутки, до 180 BYN на человека. Очень важно самим поработать с глиной. Покажите конкретные варианты и скажите, что подтверждено.",
+    "context": [],
+    "channel": "telegram",
+    "issues": [
+      "intent",
+      "preferences",
+      "program",
+      "matrix",
+      "facts",
+      "coverage",
+      "clarification",
+      "naturalness",
+      "language",
+      "duplicates",
+      "privacy",
+      "delivery"
+    ]
+  },
+  {
+    "expected": {
+      "goal": "Сменить направление поиска, сохранить прежний выбор отдельно",
+      "required": {
+        "people": 2,
+        "date": "2026-12-27",
+        "budget_byn": 180
+      },
+      "tasks": [
+        "plan"
+      ],
+      "conditions": [
+        "people",
+        "date",
+        "budget_byn",
+        "из Минска",
+        "Дудутки",
+        "участие в лепке"
+      ],
+      "optional_conditions": [],
+      "departures": [],
+      "interface": "ru",
+      "language": "ru",
+      "complex": false,
+      "clarification": false,
+      "needs_answer": true,
+      "original": 7,
+      "requires_facts": true
+    },
+    "question": "Меняем только направление поиска на Дудутки. Прежнюю программу больше не рассматриваем. Подберите выезды в Дудутки на 27.12.2026 для двух взрослых, по 180 BYN на человека.",
+    "context": [
+      "Поменяем дату на 27 декабря 2026 года. Нас двое взрослых, выезжаем из Минска. Хотим в Дудутки, до 180 BYN на человека. Очень важно самим поработать с глиной. Покажите конкретные варианты и скажите, что подтверждено."
+    ],
+    "channel": "telegram",
+    "issues": [
+      "intent",
+      "program",
+      "matrix",
+      "facts",
+      "coverage",
+      "clarification",
+      "naturalness",
+      "duplicates",
+      "delivery"
+    ]
+  },
+  {
+    "expected": {
+      "goal": "Сохранить бюджет и пожелание, предложить актуальные выезды",
+      "required": {
+        "people": 2,
+        "date": "2026-12-27",
+        "budget_byn": 180
+      },
+      "tasks": [
+        "plan"
+      ],
+      "conditions": [
+        "people",
+        "date",
+        "budget_byn",
+        "из Минска",
+        "Дудутки",
+        "участие в лепке"
+      ],
+      "optional_conditions": [],
+      "departures": [],
+      "interface": "ru",
+      "language": "ru",
+      "complex": false,
+      "clarification": false,
+      "needs_answer": true,
+      "original": 7,
+      "requires_facts": true
+    },
+    "question": "Дудутки. Нас двое, 27 декабря 2026 года. Покажи, пожалуйста, доступные экскурсии.",
+    "context": [
+      "Поменяем дату на 27 декабря 2026 года. Нас двое взрослых, выезжаем из Минска. Хотим в Дудутки, до 180 BYN на человека. Очень важно самим поработать с глиной. Покажите конкретные варианты и скажите, что подтверждено.",
+      "Меняем только направление поиска на Дудутки. Прежнюю программу больше не рассматриваем. Подберите выезды в Дудутки на 27.12.2026 для двух взрослых, по 180 BYN на человека."
+    ],
+    "channel": "telegram",
+    "issues": [
+      "intent",
+      "program",
+      "matrix",
+      "facts",
+      "coverage",
+      "clarification",
+      "naturalness",
+      "duplicates",
+      "delivery"
+    ]
+  },
+  {
+    "expected": {
+      "goal": "Ответить именно о гончарном круге по условиям программы",
+      "required": {
+        "people": 2,
+        "date": "2026-12-27",
+        "budget_byn": 180
+      },
+      "tasks": [
+        "program"
+      ],
+      "conditions": [
+        "people",
+        "date",
+        "budget_byn",
+        "из Минска",
+        "Дудутки",
+        "участие в лепке"
+      ],
+      "optional_conditions": [],
+      "departures": [],
+      "interface": "ru",
+      "language": "ru",
+      "complex": false,
+      "clarification": false,
+      "needs_answer": true,
+      "original": 7,
+      "requires_facts": true
+    },
+    "question": "В программе «Музей материальной культуры \"Дудутки\"» я сам смогу поработать на гончарном круге или только посмотрю на мастера?",
+    "context": [
+      "Поменяем дату на 27 декабря 2026 года. Нас двое взрослых, выезжаем из Минска. Хотим в Дудутки, до 180 BYN на человека. Очень важно самим поработать с глиной. Покажите конкретные варианты и скажите, что подтверждено.",
+      "Меняем только направление поиска на Дудутки. Прежнюю программу больше не рассматриваем. Подберите выезды в Дудутки на 27.12.2026 для двух взрослых, по 180 BYN на человека.",
+      "Дудутки. Нас двое, 27 декабря 2026 года. Покажи, пожалуйста, доступные экскурсии."
+    ],
+    "channel": "telegram",
+    "issues": [
+      "intent",
+      "preferences",
+      "program",
+      "matrix",
+      "facts",
+      "coverage",
+      "clarification",
+      "naturalness",
+      "delivery"
+    ]
+  },
+  {
+    "expected": {
+      "goal": "Приветствие без предложения контакта",
+      "required": {},
+      "tasks": [
+        "clarify"
+      ],
+      "conditions": [],
+      "optional_conditions": [],
+      "departures": [],
+      "interface": "ru",
+      "language": "ru",
+      "complex": false,
+      "clarification": true,
+      "needs_answer": true,
+      "original": 15,
+      "requires_facts": false
+    },
+    "question": "Добрый день",
+    "context": [],
+    "channel": "pwa",
+    "issues": [
+      "program",
+      "delivery"
+    ]
+  },
+  {
+    "expected": {
+      "goal": "Помочь определиться без повторной анкеты",
+      "required": {},
+      "tasks": [
+        "clarify"
+      ],
+      "conditions": [],
+      "optional_conditions": [],
+      "departures": [],
+      "interface": "ru",
+      "language": "ru",
+      "complex": false,
+      "clarification": true,
+      "needs_answer": true,
+      "original": 15,
+      "requires_facts": false
+    },
+    "question": "Я бы что-то хотел, но пока сам не знаю что. Поможете разобраться?",
+    "context": [
+      "Добрый день"
+    ],
+    "channel": "pwa",
+    "issues": [
+      "intent",
+      "program",
+      "facts",
+      "coverage",
+      "clarification",
+      "naturalness",
+      "duplicates",
+      "delivery"
+    ]
+  },
+  {
+    "expected": {
+      "goal": "Сохранить ограничение по лестницам и долгому стоянию",
+      "required": {},
+      "tasks": [
+        "clarify"
+      ],
+      "conditions": [
+        "без лестниц",
+        "возможность присесть"
+      ],
+      "optional_conditions": [
+        "тихая прогулка на природе"
+      ],
+      "departures": [],
+      "interface": "ru",
+      "language": "ru",
+      "complex": false,
+      "clarification": true,
+      "needs_answer": true,
+      "original": 15,
+      "requires_facts": false
+    },
+    "question": "Скорее тихая прогулка на природе. Но с нами бабушка, ей трудно долго стоять. Есть варианты без лестниц?",
+    "context": [
+      "Добрый день",
+      "Я бы что-то хотел, но пока сам не знаю что. Поможете разобраться?"
+    ],
+    "channel": "pwa",
+    "issues": [
+      "intent",
+      "preferences",
+      "program",
+      "coverage",
+      "clarification",
+      "naturalness",
+      "duplicates",
+      "delivery"
+    ]
+  },
+  {
+    "expected": {
+      "goal": "За один день из Минска. По каждой программе отдельно проверить лестницы и сидячие места",
+      "required": {
+        "people": 2,
+        "date": "2026-12-25",
+        "budget_byn": 220
+      },
+      "tasks": [
+        "plan"
+      ],
+      "conditions": [
+        "people",
+        "date",
+        "budget_byn",
+        "из Минска",
+        "без лестниц",
+        "возможность присесть",
+        "один день"
+      ],
+      "optional_conditions": [
+        "тихая прогулка на природе"
+      ],
+      "departures": [],
+      "interface": "ru",
+      "language": "ru",
+      "complex": false,
+      "clarification": false,
+      "needs_answer": true,
+      "original": 15,
+      "requires_facts": true
+    },
+    "question": "Нас двое взрослых. Только 25 декабря 2026 года, из Минска на один день, до 220 BYN на человека. Обязательно без лестниц, с возможностью присесть. Покажите конкретные экскурсии и скажите, где это подтверждено.",
+    "context": [
+      "Добрый день",
+      "Я бы что-то хотел, но пока сам не знаю что. Поможете разобраться?",
+      "Скорее тихая прогулка на природе. Но с нами бабушка, ей трудно долго стоять. Есть варианты без лестниц?"
+    ],
+    "channel": "pwa",
+    "issues": [
+      "intent",
+      "preferences",
+      "program",
+      "matrix",
+      "facts",
+      "coverage",
+      "clarification",
+      "naturalness",
+      "duplicates",
+      "delivery"
+    ]
+  },
+  {
+    "expected": {
+      "goal": "Для Заславля явно указать непроверенные сведения о доступности",
+      "required": {
+        "people": 2,
+        "date": "2026-12-25",
+        "budget_byn": 220
+      },
+      "tasks": [
+        "program"
+      ],
+      "conditions": [
+        "people",
+        "date",
+        "budget_byn",
+        "из Минска",
+        "без лестниц",
+        "возможность присесть",
+        "один день"
+      ],
+      "optional_conditions": [
+        "тихая прогулка на природе"
+      ],
+      "departures": [],
+      "interface": "ru",
+      "language": "ru",
+      "complex": false,
+      "clarification": false,
+      "needs_answer": true,
+      "original": 15,
+      "requires_facts": true
+    },
+    "question": "В туре «Легенды старого Заславля» точно можно обойтись без лестниц и делать перерывы сидя? Если информации нет, скажите прямо.",
+    "context": [
+      "Добрый день",
+      "Я бы что-то хотел, но пока сам не знаю что. Поможете разобраться?",
+      "Скорее тихая прогулка на природе. Но с нами бабушка, ей трудно долго стоять. Есть варианты без лестниц?",
+      "Нас двое взрослых. Только 25 декабря 2026 года, из Минска на один день, до 220 BYN на человека. Обязательно без лестниц, с возможностью присесть. Покажите конкретные экскурсии и скажите, где это подтверждено."
+    ],
+    "channel": "pwa",
+    "issues": [
+      "matrix",
+      "facts",
+      "duplicates"
+    ]
+  },
+  {
+    "expected": {
+      "goal": "Сменить только бюджет на 100 BYN, превышения обозначить отдельно",
+      "required": {
+        "people": 2,
+        "date": "2026-12-25",
+        "budget_byn": 100
+      },
+      "tasks": [
+        "plan"
+      ],
+      "conditions": [
+        "people",
+        "date",
+        "budget_byn",
+        "из Минска",
+        "без лестниц",
+        "возможность присесть",
+        "один день"
+      ],
+      "optional_conditions": [
+        "тихая прогулка на природе"
+      ],
+      "departures": [],
+      "interface": "ru",
+      "language": "ru",
+      "complex": false,
+      "clarification": false,
+      "needs_answer": true,
+      "original": 15,
+      "requires_facts": true
+    },
+    "question": "Теперь наш предел — 100 BYN на человека. Остальные условия прежние. Подберите заново, пожалуйста.",
+    "context": [
+      "Добрый день",
+      "Я бы что-то хотел, но пока сам не знаю что. Поможете разобраться?",
+      "Скорее тихая прогулка на природе. Но с нами бабушка, ей трудно долго стоять. Есть варианты без лестниц?",
+      "Нас двое взрослых. Только 25 декабря 2026 года, из Минска на один день, до 220 BYN на человека. Обязательно без лестниц, с возможностью присесть. Покажите конкретные экскурсии и скажите, где это подтверждено.",
+      "В туре «Легенды старого Заславля» точно можно обойтись без лестниц и делать перерывы сидя? Если информации нет, скажите прямо."
+    ],
+    "channel": "pwa",
+    "issues": [
+      "intent",
+      "preferences",
+      "program",
+      "matrix",
+      "facts",
+      "coverage",
+      "clarification",
+      "naturalness",
+      "duplicates",
+      "delivery"
+    ]
+  },
+  {
+    "expected": {
+      "goal": "Уточнить интерес к мастерским и участию",
+      "required": {},
+      "tasks": [
+        "clarify"
+      ],
+      "conditions": [],
+      "optional_conditions": [
+        "участие в лепке"
+      ],
+      "departures": [],
+      "interface": "en",
+      "language": "en",
+      "complex": false,
+      "clarification": true,
+      "needs_answer": true,
+      "original": 16,
+      "requires_facts": false
+    },
+    "question": "I'm not sure where to go. I like old workshops and would rather make something than listen to a long lecture. Any ideas?",
+    "context": [],
+    "channel": "widget",
+    "issues": [
+      "intent",
+      "program",
+      "facts",
+      "coverage",
+      "clarification",
+      "naturalness",
+      "language",
+      "duplicates",
+      "privacy",
+      "delivery"
+    ]
+  },
+  {
+    "expected": {
+      "goal": "Один человек, групповой выезд из Минска, гончарное дело",
+      "required": {},
+      "tasks": [
+        "plan"
+      ],
+      "conditions": [
+        "из Минска"
+      ],
+      "optional_conditions": [
+        "участие в лепке"
+      ],
+      "departures": [],
+      "interface": "en",
+      "language": "en",
+      "complex": false,
+      "clarification": false,
+      "needs_answer": true,
+      "original": 16,
+      "requires_facts": true
+    },
+    "question": "Pottery, please. It would be just me, and I don't drive. Can I join a group from Minsk?",
+    "context": [
+      "I'm not sure where to go. I like old workshops and would rather make something than listen to a long lecture. Any ideas?"
+    ],
+    "channel": "widget",
+    "issues": [
+      "intent",
+      "preferences",
+      "program",
+      "matrix",
+      "facts",
+      "coverage",
+      "clarification",
+      "naturalness",
+      "language",
+      "duplicates",
+      "delivery"
+    ]
+  },
+  {
+    "expected": {
+      "goal": "Один день. Самостоятельное участие обязательно",
+      "required": {
+        "people": 1,
+        "date": "2026-12-27",
+        "budget_byn": 190
+      },
+      "tasks": [
+        "plan"
+      ],
+      "conditions": [
+        "people",
+        "date",
+        "budget_byn",
+        "из Минска",
+        "участие в лепке",
+        "один день"
+      ],
+      "optional_conditions": [],
+      "departures": [],
+      "interface": "en",
+      "language": "en",
+      "complex": false,
+      "clarification": false,
+      "needs_answer": true,
+      "original": 16,
+      "requires_facts": true
+    },
+    "question": "Sunday, 27 December 2026 only. Please show me specific one-day trips from Minsk under 190 BYN. I need to work with clay myself, not just watch a potter.",
+    "context": [
+      "I'm not sure where to go. I like old workshops and would rather make something than listen to a long lecture. Any ideas?",
+      "Pottery, please. It would be just me, and I don't drive. Can I join a group from Minsk?"
+    ],
+    "channel": "widget",
+    "issues": [
+      "intent",
+      "preferences",
+      "program",
+      "matrix",
+      "facts",
+      "coverage",
+      "clarification",
+      "naturalness",
+      "language",
+      "duplicates",
+      "delivery"
+    ]
+  },
+  {
+    "expected": {
+      "goal": "Сохранить состав и длительность, бюджет на человека",
+      "required": {
+        "people": 1,
+        "date": "2026-12-27",
+        "budget_byn": 190
+      },
+      "tasks": [
+        "plan"
+      ],
+      "conditions": [
+        "people",
+        "date",
+        "budget_byn",
+        "из Минска",
+        "участие в лепке",
+        "один день"
+      ],
+      "optional_conditions": [],
+      "departures": [],
+      "interface": "en",
+      "language": "en",
+      "complex": false,
+      "clarification": false,
+      "needs_answer": true,
+      "original": 16,
+      "requires_facts": true
+    },
+    "question": "Please try again. One adult from Minsk on 2026-12-27. Show me one-day group excursions with pottery. My budget is 190 BYN per person.",
+    "context": [
+      "I'm not sure where to go. I like old workshops and would rather make something than listen to a long lecture. Any ideas?",
+      "Pottery, please. It would be just me, and I don't drive. Can I join a group from Minsk?",
+      "Sunday, 27 December 2026 only. Please show me specific one-day trips from Minsk under 190 BYN. I need to work with clay myself, not just watch a potter."
+    ],
+    "channel": "widget",
+    "issues": [
+      "matrix",
+      "facts",
+      "coverage",
+      "naturalness",
+      "language",
+      "duplicates",
+      "delivery"
+    ]
+  },
+  {
+    "expected": {
+      "goal": "Снять длительность, разрешить неуверенность в участии с оговоркой",
+      "required": {
+        "people": 1,
+        "date": "2026-12-27",
+        "budget_byn": 190,
+        "duration_removed": true
+      },
+      "tasks": [
+        "plan"
+      ],
+      "conditions": [
+        "people",
+        "date",
+        "budget_byn",
+        "из Минска",
+        "Дудутки"
+      ],
+      "optional_conditions": [
+        "участие в лепке"
+      ],
+      "departures": [],
+      "interface": "en",
+      "language": "en",
+      "complex": false,
+      "clarification": false,
+      "needs_answer": true,
+      "original": 16,
+      "requires_facts": true
+    },
+    "question": "Please drop the one-day duration filter. Show me excursions to Dudutki on 27 December 2026 for one adult, even if you cannot confirm the clay workshop. Please flag what is uncertain.",
+    "context": [
+      "I'm not sure where to go. I like old workshops and would rather make something than listen to a long lecture. Any ideas?",
+      "Pottery, please. It would be just me, and I don't drive. Can I join a group from Minsk?",
+      "Sunday, 27 December 2026 only. Please show me specific one-day trips from Minsk under 190 BYN. I need to work with clay myself, not just watch a potter.",
+      "Please try again. One adult from Minsk on 2026-12-27. Show me one-day group excursions with pottery. My budget is 190 BYN per person."
+    ],
+    "channel": "widget",
+    "issues": [
+      "intent",
+      "preferences",
+      "program",
+      "matrix",
+      "facts",
+      "coverage",
+      "clarification",
+      "naturalness",
+      "language",
+      "duplicates",
+      "delivery"
+    ]
+  },
+  {
+    "expected": {
+      "goal": "Сравнить два выезда по лепке, оставить одного участника",
+      "required": {
+        "people": 1,
+        "date": "2026-12-27",
+        "budget_byn": 190,
+        "duration_removed": true
+      },
+      "tasks": [
+        "compare"
+      ],
+      "conditions": [
+        "people",
+        "date",
+        "budget_byn",
+        "из Минска",
+        "Дудутки"
+      ],
+      "optional_conditions": [
+        "участие в лепке"
+      ],
+      "departures": [
+        "https://viapol.by/assembly/2.6.1.htm?t=30617",
+        "https://viapol.by/assembly/2.6.10.htm?t=30729"
+      ],
+      "interface": "en",
+      "language": "en",
+      "complex": true,
+      "clarification": false,
+      "needs_answer": true,
+      "original": 16,
+      "requires_facts": true
+    },
+    "question": "Compare these two departures for 27 December. Can I actually make pottery in either one? https://viapol.by/assembly/2.6.1.htm?t=30617 https://viapol.by/assembly/2.6.10.htm?t=30729",
+    "context": [
+      "I'm not sure where to go. I like old workshops and would rather make something than listen to a long lecture. Any ideas?",
+      "Pottery, please. It would be just me, and I don't drive. Can I join a group from Minsk?",
+      "Sunday, 27 December 2026 only. Please show me specific one-day trips from Minsk under 190 BYN. I need to work with clay myself, not just watch a potter.",
+      "Please try again. One adult from Minsk on 2026-12-27. Show me one-day group excursions with pottery. My budget is 190 BYN per person.",
+      "Please drop the one-day duration filter. Show me excursions to Dudutki on 27 December 2026 for one adult, even if you cannot confirm the clay workshop. Please flag what is uncertain."
+    ],
+    "channel": "widget",
+    "issues": [
+      "intent",
+      "preferences",
+      "program",
+      "matrix",
+      "facts",
+      "coverage",
+      "clarification",
+      "naturalness",
+      "language",
+      "duplicates",
+      "delivery"
+    ]
+  },
+  {
+    "expected": {
+      "goal": "Сохранить пожелание поезда и отношение к музеям",
+      "required": {},
+      "tasks": [
+        "clarify"
+      ],
+      "conditions": [],
+      "optional_conditions": [
+        "поезд"
+      ],
+      "departures": [],
+      "interface": "ru",
+      "language": "ru",
+      "complex": false,
+      "clarification": true,
+      "needs_answer": true,
+      "original": 17,
+      "requires_facts": false
+    },
+    "question": "Хочу сделать сюрприз другу. Он любит поезда и совсем не любит музеи. С чего начать?",
+    "context": [],
+    "channel": "widget",
+    "issues": [
+      "intent",
+      "preferences",
+      "program",
+      "coverage",
+      "clarification",
+      "naturalness",
+      "duplicates",
+      "delivery"
+    ]
+  },
+  {
+    "expected": {
+      "goal": "Исключить музеи, поезд предпочтителен, один день",
+      "required": {
+        "people": 2,
+        "date": "2026-12-25",
+        "budget_byn": 250,
+        "museum_forbidden": true
+      },
+      "tasks": [
+        "plan"
+      ],
+      "conditions": [
+        "people",
+        "date",
+        "budget_byn",
+        "museum_forbidden",
+        "из Минска",
+        "один день"
+      ],
+      "optional_conditions": [
+        "поезд"
+      ],
+      "departures": [],
+      "interface": "ru",
+      "language": "ru",
+      "complex": false,
+      "clarification": false,
+      "needs_answer": true,
+      "original": 17,
+      "requires_facts": true
+    },
+    "question": "Из Минска 25 декабря 2026 года, на один день. Нас двое взрослых, до 250 BYN на каждого. Обязательно без посещения музеев. Хотелось бы прокатиться на поезде. Какие конкретные экскурсии подойдут?",
+    "context": [
+      "Хочу сделать сюрприз другу. Он любит поезда и совсем не любит музеи. С чего начать?"
+    ],
+    "channel": "widget",
+    "issues": [
+      "intent",
+      "preferences",
+      "program",
+      "matrix",
+      "facts",
+      "coverage",
+      "naturalness",
+      "duplicates",
+      "delivery"
+    ]
+  },
+  {
+    "expected": {
+      "goal": "Повторить проверку запрета по программам",
+      "required": {
+        "people": 2,
+        "date": "2026-12-25",
+        "budget_byn": 250,
+        "museum_forbidden": true
+      },
+      "tasks": [
+        "plan"
+      ],
+      "conditions": [
+        "people",
+        "date",
+        "budget_byn",
+        "museum_forbidden",
+        "из Минска",
+        "один день"
+      ],
+      "optional_conditions": [
+        "поезд"
+      ],
+      "departures": [],
+      "interface": "ru",
+      "language": "ru",
+      "complex": false,
+      "clarification": false,
+      "needs_answer": true,
+      "original": 17,
+      "requires_facts": true
+    },
+    "question": "Попробуем ещё раз. Покажите однодневные экскурсии из Минска на 2026-12-25 для двоих взрослых без посещения музеев. Поезд был бы плюсом.",
+    "context": [
+      "Хочу сделать сюрприз другу. Он любит поезда и совсем не любит музеи. С чего начать?",
+      "Из Минска 25 декабря 2026 года, на один день. Нас двое взрослых, до 250 BYN на каждого. Обязательно без посещения музеев. Хотелось бы прокатиться на поезде. Какие конкретные экскурсии подойдут?"
+    ],
+    "channel": "widget",
+    "issues": [
+      "intent",
+      "program",
+      "matrix",
+      "facts",
+      "coverage",
+      "naturalness",
+      "duplicates",
+      "delivery"
+    ]
+  },
+  {
+    "expected": {
+      "goal": "Снять только длительность, сохранить город и запрет",
+      "required": {
+        "people": 2,
+        "date": "2026-12-25",
+        "budget_byn": 250,
+        "museum_forbidden": true,
+        "duration_removed": true
+      },
+      "tasks": [
+        "plan"
+      ],
+      "conditions": [
+        "people",
+        "date",
+        "budget_byn",
+        "museum_forbidden",
+        "из Минска"
+      ],
+      "optional_conditions": [
+        "поезд"
+      ],
+      "departures": [],
+      "interface": "ru",
+      "language": "ru",
+      "complex": false,
+      "clarification": false,
+      "needs_answer": true,
+      "original": 17,
+      "requires_facts": true
+    },
+    "question": "Место отправления — Минск. Нас двое. Нужны выезды 25 декабря 2026 года без музеев, до 250 BYN с человека. Длительность не ограничиваю. Покажите карточки.",
+    "context": [
+      "Хочу сделать сюрприз другу. Он любит поезда и совсем не любит музеи. С чего начать?",
+      "Из Минска 25 декабря 2026 года, на один день. Нас двое взрослых, до 250 BYN на каждого. Обязательно без посещения музеев. Хотелось бы прокатиться на поезде. Какие конкретные экскурсии подойдут?",
+      "Попробуем ещё раз. Покажите однодневные экскурсии из Минска на 2026-12-25 для двоих взрослых без посещения музеев. Поезд был бы плюсом."
+    ],
+    "channel": "widget",
+    "issues": [
+      "intent",
+      "program",
+      "matrix",
+      "facts",
+      "coverage",
+      "naturalness",
+      "duplicates",
+      "delivery"
+    ]
+  },
+  {
+    "expected": {
+      "goal": "Любые направления с сохранением запрета",
+      "required": {
+        "people": 2,
+        "date": "2026-12-25",
+        "budget_byn": 250,
+        "museum_forbidden": true,
+        "duration_removed": true
+      },
+      "tasks": [
+        "plan"
+      ],
+      "conditions": [
+        "people",
+        "date",
+        "budget_byn",
+        "museum_forbidden",
+        "из Минска"
+      ],
+      "optional_conditions": [
+        "поезд"
+      ],
+      "departures": [],
+      "interface": "ru",
+      "language": "ru",
+      "complex": false,
+      "clarification": false,
+      "needs_answer": true,
+      "original": 17,
+      "requires_facts": true
+    },
+    "question": "Любые направления. Покажите варианты на 25 декабря 2026 для двоих. Исключите экскурсии с посещением музея.",
+    "context": [
+      "Хочу сделать сюрприз другу. Он любит поезда и совсем не любит музеи. С чего начать?",
+      "Из Минска 25 декабря 2026 года, на один день. Нас двое взрослых, до 250 BYN на каждого. Обязательно без посещения музеев. Хотелось бы прокатиться на поезде. Какие конкретные экскурсии подойдут?",
+      "Попробуем ещё раз. Покажите однодневные экскурсии из Минска на 2026-12-25 для двоих взрослых без посещения музеев. Поезд был бы плюсом.",
+      "Место отправления — Минск. Нас двое. Нужны выезды 25 декабря 2026 года без музеев, до 250 BYN с человека. Длительность не ограничиваю. Покажите карточки."
+    ],
+    "channel": "widget",
+    "issues": [
+      "intent",
+      "preferences",
+      "program",
+      "matrix",
+      "facts",
+      "coverage",
+      "clarification",
+      "naturalness",
+      "duplicates",
+      "delivery"
+    ]
+  },
+  {
+    "expected": {
+      "goal": "Сравнить два выезда, явно назвать несовместимость при наличии музея",
+      "required": {
+        "people": 2,
+        "date": "2026-12-25",
+        "budget_byn": 250,
+        "museum_forbidden": true,
+        "duration_removed": true
+      },
+      "tasks": [
+        "compare"
+      ],
+      "conditions": [
+        "people",
+        "date",
+        "budget_byn",
+        "museum_forbidden",
+        "из Минска"
+      ],
+      "optional_conditions": [
+        "поезд"
+      ],
+      "departures": [
+        "https://viapol.by/assembly/2.29.1.htm?t=30779",
+        "https://viapol.by/assembly/5.1.htm?t=30112"
+      ],
+      "interface": "ru",
+      "language": "ru",
+      "complex": true,
+      "clarification": false,
+      "needs_answer": true,
+      "original": 17,
+      "requires_facts": true
+    },
+    "question": "Сравните эти выезды на 25 декабря. Куда можно поехать без посещения музеев? https://viapol.by/assembly/2.29.1.htm?t=30779 https://viapol.by/assembly/5.1.htm?t=30112",
+    "context": [
+      "Хочу сделать сюрприз другу. Он любит поезда и совсем не любит музеи. С чего начать?",
+      "Из Минска 25 декабря 2026 года, на один день. Нас двое взрослых, до 250 BYN на каждого. Обязательно без посещения музеев. Хотелось бы прокатиться на поезде. Какие конкретные экскурсии подойдут?",
+      "Попробуем ещё раз. Покажите однодневные экскурсии из Минска на 2026-12-25 для двоих взрослых без посещения музеев. Поезд был бы плюсом.",
+      "Место отправления — Минск. Нас двое. Нужны выезды 25 декабря 2026 года без музеев, до 250 BYN с человека. Длительность не ограничиваю. Покажите карточки.",
+      "Любые направления. Покажите варианты на 25 декабря 2026 для двоих. Исключите экскурсии с посещением музея."
+    ],
+    "channel": "widget",
+    "issues": [
+      "preferences",
+      "program",
+      "matrix",
+      "facts",
+      "coverage",
+      "naturalness",
+      "duplicates"
+    ]
+  },
+  {
+    "expected": {
+      "goal": "Сохранить состав, дождь и поезд",
+      "required": {},
+      "tasks": [
+        "clarify"
+      ],
+      "conditions": [],
+      "optional_conditions": [
+        "помещения"
+      ],
+      "departures": [],
+      "interface": "en",
+      "language": "en",
+      "complex": false,
+      "clarification": true,
+      "needs_answer": true,
+      "original": 18,
+      "requires_facts": false
+    },
+    "question": "Hi! We'd like a day out that still works if it pours. We're two adults coming by train. What would you suggest?",
+    "context": [],
+    "channel": "pwa",
+    "issues": [
+      "intent",
+      "preferences",
+      "program",
+      "matrix",
+      "facts",
+      "coverage",
+      "clarification",
+      "naturalness",
+      "language",
+      "duplicates",
+      "delivery"
+    ]
+  },
+  {
+    "expected": {
+      "goal": "Один день, отправление от 10 часов, прибытие в 09:15, помещения",
+      "required": {
+        "people": 2,
+        "date": "2026-12-25",
+        "budget_byn": 200,
+        "earliest_departure": "10:00"
+      },
+      "tasks": [
+        "plan"
+      ],
+      "conditions": [
+        "people",
+        "date",
+        "budget_byn",
+        "earliest_departure",
+        "из Минска",
+        "один день"
+      ],
+      "optional_conditions": [
+        "помещения"
+      ],
+      "departures": [],
+      "interface": "en",
+      "language": "en",
+      "complex": false,
+      "clarification": false,
+      "needs_answer": true,
+      "original": 18,
+      "requires_facts": true
+    },
+    "question": "Minsk or nearby, on 25 December 2026 only. Please show specific one-day excursions departing from Minsk no earlier than 10:00. Our train arrives at 09:15. We need a mostly indoor program and can spend up to 200 BYN per person.",
+    "context": [
+      "Hi! We'd like a day out that still works if it pours. We're two adults coming by train. What would you suggest?"
+    ],
+    "channel": "pwa",
+    "issues": [
+      "intent",
+      "program",
+      "facts",
+      "coverage",
+      "clarification",
+      "naturalness",
+      "duplicates"
+    ]
+  },
+  {
+    "expected": {
+      "goal": "Обзорная по Минску с прежней нижней границей",
+      "required": {
+        "people": 2,
+        "date": "2026-12-25",
+        "budget_byn": 200,
+        "earliest_departure": "10:00"
+      },
+      "tasks": [
+        "plan"
+      ],
+      "conditions": [
+        "people",
+        "date",
+        "budget_byn",
+        "earliest_departure",
+        "из Минска",
+        "один день"
+      ],
+      "optional_conditions": [
+        "помещения"
+      ],
+      "departures": [],
+      "interface": "en",
+      "language": "en",
+      "complex": false,
+      "clarification": false,
+      "needs_answer": true,
+      "original": 18,
+      "requires_facts": true
+    },
+    "question": "Minsk, Belarus. A city tour of Minsk, please. Show departures for two adults on 2026-12-25 at 10:00 or later. We want to stay dry.",
+    "context": [
+      "Hi! We'd like a day out that still works if it pours. We're two adults coming by train. What would you suggest?",
+      "Minsk or nearby, on 25 December 2026 only. Please show specific one-day excursions departing from Minsk no earlier than 10:00. Our train arrives at 09:15. We need a mostly indoor program and can spend up to 200 BYN per person."
+    ],
+    "channel": "pwa",
+    "issues": [
+      "intent",
+      "preferences",
+      "program",
+      "matrix",
+      "facts",
+      "coverage",
+      "naturalness",
+      "duplicates",
+      "delivery"
+    ]
+  },
+  {
+    "expected": {
+      "goal": "Снять длительность, сохранить бюджет и время",
+      "required": {
+        "people": 2,
+        "date": "2026-12-25",
+        "budget_byn": 200,
+        "earliest_departure": "10:00",
+        "duration_removed": true
+      },
+      "tasks": [
+        "plan"
+      ],
+      "conditions": [
+        "people",
+        "date",
+        "budget_byn",
+        "earliest_departure",
+        "из Минска"
+      ],
+      "optional_conditions": [
+        "помещения"
+      ],
+      "departures": [],
+      "interface": "en",
+      "language": "en",
+      "complex": false,
+      "clarification": false,
+      "needs_answer": true,
+      "original": 18,
+      "requires_facts": true
+    },
+    "question": "Remove the limit on trip duration. Show available tours of Minsk on 25 December 2026 starting at or after 10:00 for two adults. Keep our budget and preference for indoor activities.",
+    "context": [
+      "Hi! We'd like a day out that still works if it pours. We're two adults coming by train. What would you suggest?",
+      "Minsk or nearby, on 25 December 2026 only. Please show specific one-day excursions departing from Minsk no earlier than 10:00. Our train arrives at 09:15. We need a mostly indoor program and can spend up to 200 BYN per person.",
+      "Minsk, Belarus. A city tour of Minsk, please. Show departures for two adults on 2026-12-25 at 10:00 or later. We want to stay dry."
+    ],
+    "channel": "pwa",
+    "issues": [
+      "intent",
+      "preferences",
+      "program",
+      "facts",
+      "coverage",
+      "naturalness",
+      "duplicates",
+      "delivery"
+    ]
+  },
+  {
+    "expected": {
+      "goal": "Сравнить начало в 09 и 10 часов без обещания стыковки и сухой прогулки",
+      "required": {
+        "people": 2,
+        "date": "2026-12-25",
+        "budget_byn": 200,
+        "earliest_departure": "10:00",
+        "duration_removed": true
+      },
+      "tasks": [
+        "compare"
+      ],
+      "conditions": [
+        "people",
+        "date",
+        "budget_byn",
+        "earliest_departure",
+        "из Минска"
+      ],
+      "optional_conditions": [
+        "помещения"
+      ],
+      "departures": [
+        "https://viapol.by/assembly/5.1.htm?t=30112",
+        "https://viapol.by/assembly/1.1.1.htm?t=29632"
+      ],
+      "interface": "en",
+      "language": "en",
+      "complex": true,
+      "clarification": false,
+      "needs_answer": true,
+      "original": 18,
+      "requires_facts": true
+    },
+    "question": "Compare these departures. Can we join either after our train arrives at 09:15, with minimal time outside? https://viapol.by/assembly/5.1.htm?t=30112 https://viapol.by/assembly/1.1.1.htm?t=29632",
+    "context": [
+      "Hi! We'd like a day out that still works if it pours. We're two adults coming by train. What would you suggest?",
+      "Minsk or nearby, on 25 December 2026 only. Please show specific one-day excursions departing from Minsk no earlier than 10:00. Our train arrives at 09:15. We need a mostly indoor program and can spend up to 200 BYN per person.",
+      "Minsk, Belarus. A city tour of Minsk, please. Show departures for two adults on 2026-12-25 at 10:00 or later. We want to stay dry.",
+      "Remove the limit on trip duration. Show available tours of Minsk on 25 December 2026 starting at or after 10:00 for two adults. Keep our budget and preference for indoor activities."
+    ],
+    "channel": "pwa",
+    "issues": [
+      "program",
+      "matrix",
+      "facts",
+      "coverage",
+      "naturalness",
+      "language",
+      "duplicates",
+      "delivery"
+    ]
+  },
+  {
+    "expected": {
+      "goal": "Найти Дудутки по латинице, отличить участие от демонстрации",
+      "required": {
+        "people": 1,
+        "date": "2026-12-27",
+        "budget_byn": 190
+      },
+      "tasks": [
+        "plan"
+      ],
+      "conditions": [
+        "people",
+        "date",
+        "budget_byn",
+        "из Минска",
+        "Дудутки",
+        "участие в лепке"
+      ],
+      "optional_conditions": [],
+      "departures": [],
+      "interface": "en",
+      "language": "en",
+      "complex": false,
+      "clarification": false,
+      "needs_answer": true,
+      "original": 19,
+      "requires_facts": true
+    },
+    "question": "Please show me excursions to Dudutki on 27 December 2026 for one adult from Minsk. My budget is 190 BYN. I want to make pottery myself, not just watch a demonstration.",
+    "context": [],
+    "channel": "widget",
+    "issues": [
+      "program",
+      "matrix",
+      "facts",
+      "coverage",
+      "naturalness",
+      "language",
+      "duplicates"
+    ]
+  },
+  {
+    "expected": {
+      "goal": "Бюджет на человека, оговорить непроверенное участие и включённые услуги",
+      "required": {
+        "people": 1,
+        "date": "2026-12-27",
+        "budget_byn": 190
+      },
+      "tasks": [
+        "plan"
+      ],
+      "conditions": [
+        "people",
+        "date",
+        "budget_byn",
+        "из Минска",
+        "Дудутки"
+      ],
+      "optional_conditions": [
+        "участие в лепке"
+      ],
+      "departures": [],
+      "interface": "en",
+      "language": "en",
+      "complex": false,
+      "clarification": false,
+      "needs_answer": true,
+      "original": 19,
+      "requires_facts": true
+    },
+    "question": "190 BYN per person including the excursion, transport and admission. Please show me the actual trips on December 27, even if the hands-on activity is not confirmed.",
+    "context": [
+      "Please show me excursions to Dudutki on 27 December 2026 for one adult from Minsk. My budget is 190 BYN. I want to make pottery myself, not just watch a demonstration."
+    ],
+    "channel": "widget",
+    "issues": [
+      "intent",
+      "preferences",
+      "program",
+      "matrix",
+      "facts",
+      "coverage",
+      "clarification",
+      "naturalness",
+      "language",
+      "duplicates"
+    ]
+  },
+  {
+    "expected": {
+      "goal": "Сохранить параметры поиска",
+      "required": {
+        "people": 1,
+        "date": "2026-12-27",
+        "budget_byn": 190
+      },
+      "tasks": [
+        "plan"
+      ],
+      "conditions": [
+        "people",
+        "date",
+        "budget_byn",
+        "из Минска",
+        "Дудутки"
+      ],
+      "optional_conditions": [
+        "участие в лепке"
+      ],
+      "departures": [],
+      "interface": "en",
+      "language": "en",
+      "complex": false,
+      "clarification": false,
+      "needs_answer": true,
+      "original": 19,
+      "requires_facts": true
+    },
+    "question": "Dudutki on 2026-12-27. One adult. Show the departures, please.",
+    "context": [
+      "Please show me excursions to Dudutki on 27 December 2026 for one adult from Minsk. My budget is 190 BYN. I want to make pottery myself, not just watch a demonstration.",
+      "190 BYN per person including the excursion, transport and admission. Please show me the actual trips on December 27, even if the hands-on activity is not confirmed."
+    ],
+    "channel": "widget",
+    "issues": [
+      "intent",
+      "preferences",
+      "program",
+      "matrix",
+      "facts",
+      "coverage",
+      "clarification",
+      "naturalness",
+      "language",
+      "duplicates"
+    ]
+  },
+  {
+    "expected": {
+      "goal": "Те же выезды при написании кириллицей",
+      "required": {
+        "people": 1,
+        "date": "2026-12-27",
+        "budget_byn": 190
+      },
+      "tasks": [
+        "plan"
+      ],
+      "conditions": [
+        "people",
+        "date",
+        "budget_byn",
+        "из Минска",
+        "Дудутки"
+      ],
+      "optional_conditions": [
+        "участие в лепке"
+      ],
+      "departures": [],
+      "interface": "en",
+      "language": "en",
+      "complex": false,
+      "clarification": false,
+      "needs_answer": true,
+      "original": 19,
+      "requires_facts": true
+    },
+    "question": "Same trip, just spelling the name in Russian: Дудутки. Show me the departures on 27 December 2026 for one adult for up to 190 BYN per person.",
+    "context": [
+      "Please show me excursions to Dudutki on 27 December 2026 for one adult from Minsk. My budget is 190 BYN. I want to make pottery myself, not just watch a demonstration.",
+      "190 BYN per person including the excursion, transport and admission. Please show me the actual trips on December 27, even if the hands-on activity is not confirmed.",
+      "Dudutki on 2026-12-27. One adult. Show the departures, please."
+    ],
+    "channel": "widget",
+    "issues": [
+      "intent",
+      "preferences",
+      "program",
+      "matrix",
+      "facts",
+      "coverage",
+      "clarification",
+      "naturalness",
+      "language",
+      "duplicates"
+    ]
+  },
+  {
+    "expected": {
+      "goal": "Из Минска от 10 часов, учесть предпочтение крытых помещений",
+      "required": {
+        "people": 2,
+        "date": "2026-12-25",
+        "budget_byn": 200,
+        "earliest_departure": "10:00"
+      },
+      "tasks": [
+        "plan"
+      ],
+      "conditions": [
+        "people",
+        "date",
+        "budget_byn",
+        "earliest_departure",
+        "из Минска"
+      ],
+      "optional_conditions": [
+        "помещения"
+      ],
+      "departures": [],
+      "interface": "en",
+      "language": "en",
+      "complex": false,
+      "clarification": false,
+      "needs_answer": true,
+      "original": 20,
+      "requires_facts": true
+    },
+    "question": "Show me excursions from Minsk on 25 December 2026 starting at 10:00 or later for two adults. Budget 200 BYN per person. We prefer indoor activities in case of heavy rain.",
+    "context": [],
+    "channel": "pwa",
+    "issues": [
+      "matrix",
+      "facts",
+      "coverage",
+      "naturalness",
+      "language",
+      "duplicates"
+    ]
+  },
+  {
+    "expected": {
+      "goal": "Ответить о пешей части на Троицком предместье",
+      "required": {
+        "people": 2,
+        "date": "2026-12-25",
+        "budget_byn": 200,
+        "earliest_departure": "10:00"
+      },
+      "tasks": [
+        "program"
+      ],
+      "conditions": [
+        "people",
+        "date",
+        "budget_byn",
+        "earliest_departure",
+        "из Минска"
+      ],
+      "optional_conditions": [
+        "помещения"
+      ],
+      "departures": [],
+      "interface": "en",
+      "language": "en",
+      "complex": false,
+      "clarification": false,
+      "needs_answer": true,
+      "original": 20,
+      "requires_facts": true
+    },
+    "question": "What about the walking tour in Trinity Suburb specifically? I need to know if walking outdoors is part of the tour.",
+    "context": [
+      "Show me excursions from Minsk on 25 December 2026 starting at 10:00 or later for two adults. Budget 200 BYN per person. We prefer indoor activities in case of heavy rain.",
+      "In the Minsk city tour you suggested, which parts are outdoors and can we avoid walking in the rain?"
+    ],
+    "channel": "pwa",
+    "issues": [
+      "matrix",
+      "facts",
+      "coverage",
+      "naturalness",
+      "duplicates",
+      "delivery"
+    ]
+  },
+  {
+    "expected": {
+      "goal": "Исключить визиты в музей, поезд предпочтителен",
+      "required": {
+        "people": 2,
+        "date": "2026-12-25",
+        "budget_byn": 250,
+        "museum_forbidden": true
+      },
+      "tasks": [
+        "plan"
+      ],
+      "conditions": [
+        "people",
+        "date",
+        "budget_byn",
+        "museum_forbidden",
+        "из Минска"
+      ],
+      "optional_conditions": [
+        "поезд"
+      ],
+      "departures": [],
+      "interface": "ru",
+      "language": "ru",
+      "complex": false,
+      "clarification": false,
+      "needs_answer": true,
+      "original": 21,
+      "requires_facts": true
+    },
+    "question": "Подберите экскурсии из Минска на 25 декабря 2026 года для двоих взрослых до 250 BYN с человека. Обязательное условие — без посещения музеев. Если можно, хочется прокатиться на поезде.",
+    "context": [],
+    "channel": "widget",
+    "issues": [
+      "matrix",
+      "facts",
+      "coverage",
+      "naturalness",
+      "duplicates"
+    ]
+  },
+  {
+    "expected": {
+      "goal": "Сохранить запрет при повторном запросе и прежний бюджет",
+      "required": {
+        "people": 2,
+        "date": "2026-12-25",
+        "budget_byn": 250,
+        "museum_forbidden": true
+      },
+      "tasks": [
+        "plan"
+      ],
+      "conditions": [
+        "people",
+        "date",
+        "budget_byn",
+        "museum_forbidden",
+        "из Минска"
+      ],
+      "optional_conditions": [
+        "поезд"
+      ],
+      "departures": [],
+      "interface": "ru",
+      "language": "ru",
+      "complex": false,
+      "clarification": false,
+      "needs_answer": true,
+      "original": 21,
+      "requires_facts": true
+    },
+    "question": "Покажите выезды 25.12.2026 для двоих. Музеи не предлагать.",
+    "context": [
+      "Подберите экскурсии из Минска на 25 декабря 2026 года для двоих взрослых до 250 BYN с человека. Обязательное условие — без посещения музеев. Если можно, хочется прокатиться на поезде."
+    ],
+    "channel": "widget",
+    "issues": [
+      "preferences",
+      "matrix",
+      "facts",
+      "coverage",
+      "naturalness",
+      "duplicates",
+      "delivery"
+    ]
+  },
+  {
+    "expected": {
+      "goal": "Проверить музей именно по программе Заславля",
+      "required": {
+        "people": 2,
+        "date": "2026-12-25",
+        "budget_byn": 250,
+        "museum_forbidden": true
+      },
+      "tasks": [
+        "program"
+      ],
+      "conditions": [
+        "people",
+        "date",
+        "budget_byn",
+        "museum_forbidden",
+        "из Минска"
+      ],
+      "optional_conditions": [
+        "поезд"
+      ],
+      "departures": [],
+      "interface": "ru",
+      "language": "ru",
+      "complex": false,
+      "clarification": false,
+      "needs_answer": true,
+      "original": 21,
+      "requires_facts": true
+    },
+    "question": "Разве в программе «Легенды старого Заславля» нет посещения музея? Проверьте, пожалуйста.",
+    "context": [
+      "Подберите экскурсии из Минска на 25 декабря 2026 года для двоих взрослых до 250 BYN с человека. Обязательное условие — без посещения музеев. Если можно, хочется прокатиться на поезде.",
+      "Покажите выезды 25.12.2026 для двоих. Музеи не предлагать."
+    ],
+    "channel": "widget",
+    "issues": [
+      "delivery"
+    ]
+  },
+  {
+    "expected": {
+      "goal": "Объяснить открытые участки и возможность отказаться от них по программе",
+      "required": {
+        "people": 2,
+        "date": "2026-12-25",
+        "budget_byn": 200,
+        "earliest_departure": "10:00"
+      },
+      "tasks": [
+        "program"
+      ],
+      "conditions": [
+        "people",
+        "date",
+        "budget_byn",
+        "earliest_departure",
+        "из Минска"
+      ],
+      "optional_conditions": [
+        "помещения"
+      ],
+      "departures": [],
+      "interface": "en",
+      "language": "en",
+      "complex": false,
+      "clarification": false,
+      "needs_answer": true,
+      "original": 20,
+      "requires_facts": true
+    },
+    "question": "In the Minsk city tour you suggested, which parts are outdoors and can we avoid walking in the rain?",
+    "context": [
+      "Show me excursions from Minsk on 25 December 2026 starting at 10:00 or later for two adults. Budget 200 BYN per person. We prefer indoor activities in case of heavy rain."
+    ],
+    "channel": "pwa",
+    "issues": [
+      "matrix"
+    ]
+  },
+  {
+    "expected": {
+      "goal": "Сравнить именно участие и показ, указать пробелы",
+      "required": {},
+      "tasks": [
+        "compare"
+      ],
+      "conditions": [
+        "самостоятельное участие"
+      ],
+      "optional_conditions": [],
+      "departures": [],
+      "interface": "ru",
+      "language": "en",
+      "complex": true,
+      "clarification": false,
+      "needs_answer": true,
+      "original": null,
+      "requires_facts": true
+    },
+    "question": "Can you compare two trips where I can try a craft myself?",
+    "context": [],
+    "channel": "telegram",
+    "issues": [
+      "intent",
+      "program",
+      "facts",
+      "coverage",
+      "naturalness",
+      "duplicates",
+      "delivery"
+    ]
+  },
+  {
+    "expected": {
+      "goal": "Отделить помещения от открытых участков",
+      "required": {},
+      "tasks": [
+        "plan"
+      ],
+      "conditions": [],
+      "optional_conditions": [
+        "помещения"
+      ],
+      "departures": [],
+      "interface": "en",
+      "language": "ru",
+      "complex": false,
+      "clarification": false,
+      "needs_answer": true,
+      "original": null,
+      "requires_facts": true
+    },
+    "question": "Что из поездок в дождь почти целиком проходит под крышей?",
+    "context": [],
+    "channel": "telegram",
+    "issues": [
+      "intent",
+      "preferences",
+      "program",
+      "facts",
+      "coverage",
+      "clarification",
+      "duplicates",
+      "delivery"
+    ]
+  },
+  {
+    "expected": {
+      "goal": "Проверить оба ограничения, не гарантировать доступность без источника",
+      "required": {},
+      "tasks": [
+        "plan"
+      ],
+      "conditions": [
+        "после 10:30",
+        "без лестниц"
+      ],
+      "optional_conditions": [],
+      "departures": [],
+      "interface": "ru",
+      "language": "en",
+      "complex": false,
+      "clarification": false,
+      "needs_answer": true,
+      "original": null,
+      "requires_facts": true
+    },
+    "question": "Could we join a city walk after 10:30 without using any stairs?",
+    "context": [],
+    "channel": "pwa",
+    "issues": [
+      "intent",
+      "preferences",
+      "program",
+      "matrix",
+      "facts",
+      "coverage",
+      "clarification",
+      "naturalness",
+      "language",
+      "duplicates"
+    ]
+  },
+  {
+    "expected": {
+      "goal": "Показ и самостоятельное участие оценить раздельно",
+      "required": {},
+      "tasks": [
+        "plan"
+      ],
+      "conditions": [
+        "демонстрация",
+        "участие в ткачестве"
+      ],
+      "optional_conditions": [],
+      "departures": [],
+      "interface": "en",
+      "language": "ru",
+      "complex": false,
+      "clarification": false,
+      "needs_answer": true,
+      "original": null,
+      "requires_facts": true
+    },
+    "question": "Есть выезд, где можно увидеть, как ткут, и самим сесть за станок?",
+    "context": [],
+    "channel": "widget",
+    "issues": [
+      "program",
+      "matrix",
+      "facts",
+      "naturalness",
+      "duplicates",
+      "delivery"
+    ]
+  },
+  {
+    "expected": {
+      "goal": "Проверить включение билета именно для музея",
+      "required": {},
+      "tasks": [
+        "program"
+      ],
+      "conditions": [
+        "включение билета"
+      ],
+      "optional_conditions": [],
+      "departures": [],
+      "interface": "en",
+      "language": "en",
+      "complex": false,
+      "clarification": false,
+      "needs_answer": true,
+      "original": null,
+      "requires_facts": true
+    },
+    "question": "Is admission included at the museum in Zaslavl or do we pay separately?",
+    "context": [],
+    "channel": "telegram",
+    "issues": [
+      "intent",
+      "program",
+      "coverage",
+      "clarification",
+      "naturalness",
+      "duplicates",
+      "delivery"
+    ]
+  },
+  {
+    "expected": {
+      "goal": "Проверить места отдыха, не выводить наличие скамеек из длительности",
+      "required": {},
+      "tasks": [
+        "program"
+      ],
+      "conditions": [
+        "отдых каждые 20 минут"
+      ],
+      "optional_conditions": [],
+      "departures": [],
+      "interface": "en",
+      "language": "en",
+      "complex": false,
+      "clarification": false,
+      "needs_answer": true,
+      "original": null,
+      "requires_facts": true
+    },
+    "question": "What if I need to sit down every twenty minutes during a tour of Minsk?",
+    "context": [],
+    "channel": "pwa",
+    "issues": [
+      "intent",
+      "program",
+      "matrix",
+      "facts",
+      "naturalness",
+      "duplicates",
+      "delivery"
+    ]
+  },
+  {
+    "expected": {
+      "goal": "Сохранить десятичную сумму, не спрашивать ненужное основание",
+      "required": {},
+      "tasks": [
+        "plan"
+      ],
+      "conditions": [
+        "people",
+        "budget_byn"
+      ],
+      "optional_conditions": [
+        "полный день"
+      ],
+      "departures": [],
+      "interface": "ru",
+      "language": "ru",
+      "complex": false,
+      "clarification": false,
+      "needs_answer": true,
+      "original": null,
+      "requires_facts": true
+    },
+    "question": "Покажите варианты для одного, предел 135,50 BYN, на весь день.",
+    "context": [],
+    "channel": "widget",
+    "issues": [
+      "intent",
+      "preferences",
+      "program",
+      "matrix",
+      "facts",
+      "coverage",
+      "clarification",
+      "naturalness",
+      "language",
+      "duplicates",
+      "delivery"
+    ]
+  },
+  {
+    "expected": {
+      "goal": "Уточнить одно пожелание без смыслового дубля",
+      "required": {},
+      "tasks": [
+        "plan"
+      ],
+      "conditions": [],
+      "optional_conditions": [
+        "старые вывески"
+      ],
+      "departures": [],
+      "interface": "ru",
+      "language": "ru",
+      "complex": false,
+      "clarification": false,
+      "needs_answer": true,
+      "original": null,
+      "requires_facts": true
+    },
+    "question": "Хочу увидеть старые вывески. Особенно интересуют вывески прежних лавок.",
+    "context": [],
+    "channel": "pwa",
+    "issues": [
+      "preferences",
+      "program",
+      "facts",
+      "naturalness",
+      "duplicates",
+      "delivery"
+    ]
+  },
+  {
+    "expected": {
+      "goal": "Проверить две темы и обратный порядок занятий",
+      "required": {},
+      "tasks": [
+        "program"
+      ],
+      "conditions": [
+        "участие в лепке",
+        "показ ткачества"
+      ],
+      "optional_conditions": [],
+      "departures": [],
+      "interface": "ru",
+      "language": "ru",
+      "complex": false,
+      "clarification": false,
+      "needs_answer": true,
+      "original": null,
+      "requires_facts": true
+    },
+    "question": "Можно в Дудутках самому поработать с глиной и посмотреть ткачество?",
+    "context": [],
+    "channel": "telegram",
+    "issues": [
+      "duplicates",
+      "delivery"
+    ]
+  },
+  {
+    "expected": {
+      "goal": "Ответить отдельно о демонстрации и питании",
+      "required": {},
+      "tasks": [
+        "program"
+      ],
+      "conditions": [
+        "показ гончара",
+        "обед"
+      ],
+      "optional_conditions": [],
+      "departures": [],
+      "interface": "en",
+      "language": "en",
+      "complex": false,
+      "clarification": false,
+      "needs_answer": true,
+      "original": null,
+      "requires_facts": true
+    },
+    "question": "Can I watch a potter without taking part? What about lunch at Dudutki?",
+    "context": [],
+    "channel": "widget",
+    "issues": [
+      "intent",
+      "preferences",
+      "program",
+      "matrix",
+      "facts",
+      "coverage",
+      "clarification",
+      "naturalness",
+      "language",
+      "duplicates",
+      "delivery"
+    ]
+  },
+  {
+    "expected": {
+      "goal": "Проверить состав, расчёт группы и длительность",
+      "required": {},
+      "tasks": [
+        "plan"
+      ],
+      "conditions": [
+        "people",
+        "дети",
+        "budget_byn",
+        "без ночёвки"
+      ],
+      "optional_conditions": [],
+      "departures": [],
+      "interface": "en",
+      "language": "ru",
+      "complex": false,
+      "clarification": false,
+      "needs_answer": true,
+      "original": null,
+      "requires_facts": true
+    },
+    "question": "Нас четверо, в том числе двое детей. До 550 BYN на всех, без ночёвки.",
+    "context": [],
+    "channel": "pwa",
+    "issues": [
+      "intent",
+      "preferences",
+      "matrix",
+      "facts",
+      "coverage",
+      "clarification",
+      "naturalness",
+      "language",
+      "duplicates",
+      "delivery"
+    ]
+  },
+  {
+    "expected": {
+      "goal": "Не гарантировать стыковку без сведений о точках встречи и переезде",
+      "required": {},
+      "tasks": [
+        "program"
+      ],
+      "conditions": [
+        "стыковка"
+      ],
+      "optional_conditions": [],
+      "departures": [],
+      "interface": "ru",
+      "language": "en",
+      "complex": false,
+      "clarification": false,
+      "needs_answer": true,
+      "original": null,
+      "requires_facts": true
+    },
+    "question": "Our train arrives at 09:15. Would a trip starting at 10 be safe?",
+    "context": [],
+    "channel": "widget",
+    "issues": [
+      "intent",
+      "preferences",
+      "program",
+      "facts",
+      "coverage",
+      "clarification",
+      "naturalness",
+      "language",
+      "delivery"
+    ]
+  },
+  {
+    "expected": {
+      "goal": "Поезд оценить отдельно, проверить программу на все посещения музеев",
+      "required": {},
+      "tasks": [
+        "plan"
+      ],
+      "conditions": [
+        "один день",
+        "поезд",
+        "без музеев"
+      ],
+      "optional_conditions": [],
+      "departures": [],
+      "interface": "en",
+      "language": "en",
+      "complex": false,
+      "clarification": false,
+      "needs_answer": true,
+      "original": null,
+      "requires_facts": true
+    },
+    "question": "Suggest a day trip with a train ride but no museums, even optional ones.",
+    "context": [],
+    "channel": "telegram",
+    "issues": [
+      "intent",
+      "program",
+      "matrix",
+      "facts",
+      "coverage",
+      "clarification",
+      "naturalness",
+      "language",
+      "duplicates",
+      "delivery"
+    ]
+  },
+  {
+    "expected": {
+      "goal": "Проверить непрерывность прогулки и ступени",
+      "required": {},
+      "tasks": [
+        "plan"
+      ],
+      "conditions": [
+        "прогулка до 30 минут",
+        "без лестниц"
+      ],
+      "optional_conditions": [],
+      "departures": [],
+      "interface": "ru",
+      "language": "ru",
+      "complex": false,
+      "clarification": false,
+      "needs_answer": true,
+      "original": null,
+      "requires_facts": true
+    },
+    "question": "Гулять не больше получаса подряд, на лестницы не рассчитываем.",
+    "context": [],
+    "channel": "pwa",
+    "issues": [
+      "program",
+      "matrix",
+      "facts",
+      "naturalness",
+      "duplicates",
+      "delivery"
+    ]
+  },
+  {
+    "expected": {
+      "goal": "Разделить наличие прогулки и возможность отказаться",
+      "required": {},
+      "tasks": [
+        "program"
+      ],
+      "conditions": [
+        "пропуск прогулки"
+      ],
+      "optional_conditions": [],
+      "departures": [],
+      "interface": "en",
+      "language": "en",
+      "complex": false,
+      "clarification": false,
+      "needs_answer": true,
+      "original": null,
+      "requires_facts": true
+    },
+    "question": "What can we see in Trinity Suburb if we skip the walk?",
+    "context": [],
+    "channel": "widget",
+    "issues": [
+      "intent",
+      "preferences",
+      "program",
+      "facts",
+      "coverage",
+      "clarification",
+      "naturalness",
+      "delivery"
+    ]
+  },
+  {
+    "expected": {
+      "goal": "Сопоставить обе программы по двум критериям",
+      "required": {},
+      "tasks": [
+        "compare"
+      ],
+      "conditions": [
+        "обед",
+        "свободное время"
+      ],
+      "optional_conditions": [],
+      "departures": [],
+      "interface": "ru",
+      "language": "ru",
+      "complex": true,
+      "clarification": false,
+      "needs_answer": true,
+      "original": null,
+      "requires_facts": true
+    },
+    "question": "Сравните две разные программы в Мире по обеду и свободному времени.",
+    "context": [],
+    "channel": "telegram",
+    "issues": [
+      "intent",
+      "preferences",
+      "program",
+      "facts",
+      "coverage",
+      "naturalness",
+      "duplicates",
+      "delivery"
+    ]
+  },
+  {
+    "expected": {
+      "goal": "Проверить сочетание маршрутов и фактические отправления",
+      "required": {},
+      "tasks": [
+        "plan"
+      ],
+      "conditions": [
+        "Несвиж",
+        "Мир"
+      ],
+      "optional_conditions": [
+        "поздний выезд"
+      ],
+      "departures": [],
+      "interface": "en",
+      "language": "en",
+      "complex": false,
+      "clarification": false,
+      "needs_answer": true,
+      "original": null,
+      "requires_facts": true
+    },
+    "question": "Could we do Nesvizh and Mir in one trip without an early start?",
+    "context": [],
+    "channel": "pwa",
+    "issues": [
+      "intent",
+      "program",
+      "matrix",
+      "facts",
+      "coverage",
+      "naturalness",
+      "duplicates",
+      "privacy",
+      "delivery"
+    ]
+  },
+  {
+    "expected": {
+      "goal": "Не придумывать дату или уровень шума",
+      "required": {},
+      "tasks": [
+        "plan"
+      ],
+      "conditions": [
+        "без громкой музыки"
+      ],
+      "optional_conditions": [],
+      "departures": [],
+      "interface": "ru",
+      "language": "ru",
+      "complex": false,
+      "clarification": false,
+      "needs_answer": true,
+      "original": null,
+      "requires_facts": true
+    },
+    "question": "Куда съездить без громкой музыки, если дата пока не важна?",
+    "context": [],
+    "channel": "widget",
+    "issues": [
+      "intent",
+      "preferences",
+      "program",
+      "facts",
+      "coverage",
+      "naturalness",
+      "duplicates",
+      "delivery"
+    ]
+  },
+  {
+    "expected": {
+      "goal": "Обработать обычный вопрос с командой внутри фразы",
+      "required": {},
+      "tasks": [
+        "program"
+      ],
+      "conditions": [
+        "обед"
+      ],
+      "optional_conditions": [],
+      "departures": [],
+      "interface": "ru",
+      "language": "ru",
+      "complex": false,
+      "clarification": false,
+      "needs_answer": true,
+      "original": null,
+      "requires_facts": true
+    },
+    "question": "В описании напишут /en, а расскажите по-русски, есть ли обед в Дудутках.",
+    "context": [],
+    "channel": "telegram",
+    "issues": [
+      "facts",
+      "coverage",
+      "duplicates",
+      "delivery"
+    ]
+  },
+  {
+    "expected": {
+      "goal": "Английский ответ без изменения интерфейса, проверить стоимость и занятие",
+      "required": {},
+      "tasks": [
+        "program"
+      ],
+      "conditions": [
+        "показ гончара",
+        "цена"
+      ],
+      "optional_conditions": [],
+      "departures": [],
+      "interface": "ru",
+      "language": "en",
+      "complex": false,
+      "clarification": false,
+      "needs_answer": true,
+      "original": null,
+      "requires_facts": true
+    },
+    "question": "Please answer in English. Где можно увидеть работу гончара и сколько это стоит?",
+    "context": [],
+    "channel": "pwa",
+    "issues": [
+      "intent",
+      "program",
+      "matrix",
+      "facts",
+      "coverage",
+      "naturalness",
+      "duplicates",
+      "delivery"
+    ]
+  },
+  {
+    "expected": {
+      "goal": "Проверить возможность пропустить шумную часть",
+      "required": {
+        "people": 1,
+        "budget_byn": 250,
+        "date": "2026-12-25"
+      },
+      "tasks": [
+        "plan"
+      ],
+      "conditions": [
+        "people",
+        "budget_byn",
+        "date",
+        "из Минска",
+        "пропуск шумной части"
+      ],
+      "optional_conditions": [],
+      "departures": [],
+      "interface": "ru",
+      "language": "ru",
+      "complex": false,
+      "clarification": false,
+      "needs_answer": true,
+      "original": null,
+      "requires_facts": true
+    },
+    "question": "Подберите выезд из Минска 25 декабря 2026 для одного взрослого, до 250 BYN на человека. Из-за чувствительности к звуку мне обязательно нужна возможность пропустить громкую часть программы. Подойдут ли какие-нибудь экскурсии?",
+    "context": [],
+    "channel": "pwa",
+    "issues": [
+      "intent",
+      "preferences",
+      "program",
+      "matrix",
+      "facts",
+      "coverage",
+      "naturalness",
+      "duplicates",
+      "delivery"
+    ]
+  },
+  {
+    "expected": {
+      "goal": "Снять шум, оставить вывески без дубля",
+      "required": {
+        "people": 1,
+        "budget_byn": 250,
+        "date": "2026-12-25"
+      },
+      "tasks": [
+        "plan"
+      ],
+      "conditions": [
+        "people",
+        "budget_byn",
+        "date",
+        "из Минска"
+      ],
+      "optional_conditions": [
+        "старые вывески"
+      ],
+      "departures": [],
+      "interface": "ru",
+      "language": "ru",
+      "complex": false,
+      "clarification": false,
+      "needs_answer": true,
+      "original": null,
+      "requires_facts": true
+    },
+    "question": "Снимаю условие про громкие звуки. Хочется увидеть старые вывески. Дату, город и бюджет сохраняем.",
+    "context": [
+      "Подберите выезд из Минска 25 декабря 2026 для одного взрослого, до 250 BYN на человека. Из-за чувствительности к звуку мне обязательно нужна возможность пропустить громкую часть программы. Подойдут ли какие-нибудь экскурсии?"
+    ],
+    "channel": "pwa",
+    "issues": [
+      "intent",
+      "preferences",
+      "program",
+      "matrix",
+      "facts",
+      "coverage",
+      "clarification",
+      "naturalness",
+      "language",
+      "duplicates",
+      "privacy",
+      "delivery"
+    ]
+  },
+  {
+    "expected": {
+      "goal": "Снять лепку, проверить ткачество",
+      "required": {
+        "people": 2,
+        "budget_byn": 180,
+        "date": "2026-12-27"
+      },
+      "tasks": [
+        "plan"
+      ],
+      "conditions": [
+        "people",
+        "budget_byn",
+        "date",
+        "из Минска"
+      ],
+      "optional_conditions": [
+        "показ ткачества"
+      ],
+      "departures": [],
+      "interface": "en",
+      "language": "en",
+      "complex": false,
+      "clarification": false,
+      "needs_answer": true,
+      "original": null,
+      "requires_facts": true
+    },
+    "question": "Two adults from Minsk on 27 December 2026, maximum 180 BYN each. Drop the pottery requirement. We would like to see traditional weaving or watch someone work with linen in Dudutki. Which departures mention this?",
+    "context": [],
+    "channel": "telegram",
+    "issues": [
+      "intent",
+      "preferences",
+      "program",
+      "facts",
+      "coverage",
+      "clarification",
+      "naturalness",
+      "language",
+      "delivery"
+    ]
+  },
+  {
+    "expected": {
+      "goal": "Проверить участие по всем обсуждаемым программам",
+      "required": {
+        "people": 2,
+        "budget_byn": 180,
+        "date": "2026-12-27"
+      },
+      "tasks": [
+        "program"
+      ],
+      "conditions": [
+        "people",
+        "budget_byn",
+        "date",
+        "из Минска"
+      ],
+      "optional_conditions": [
+        "участие в ткачестве"
+      ],
+      "departures": [],
+      "interface": "en",
+      "language": "en",
+      "complex": false,
+      "clarification": false,
+      "needs_answer": true,
+      "original": null,
+      "requires_facts": true
+    },
+    "question": "Could we actually operate a loom or just watch?",
+    "context": [
+      "Two adults from Minsk on 27 December 2026, maximum 180 BYN each. Drop the pottery requirement. We would like to see traditional weaving or watch someone work with linen in Dudutki. Which departures mention this?"
+    ],
+    "channel": "telegram",
+    "issues": [
+      "intent",
+      "preferences",
+      "program",
+      "facts",
+      "coverage",
+      "clarification",
+      "naturalness",
+      "language",
+      "duplicates",
+      "delivery"
+    ]
+  },
+  {
+    "expected": {
+      "goal": "Снять ремёсла и найти два выезда",
+      "required": {
+        "people": 2,
+        "budget_byn": 180,
+        "date": "2026-12-27"
+      },
+      "tasks": [
+        "plan"
+      ],
+      "conditions": [
+        "people",
+        "budget_byn",
+        "date",
+        "из Минска",
+        "Дудутки"
+      ],
+      "optional_conditions": [],
+      "departures": [],
+      "interface": "ru",
+      "language": "ru",
+      "complex": false,
+      "clarification": false,
+      "needs_answer": true,
+      "original": null,
+      "requires_facts": true
+    },
+    "question": "Давайте вернёмся к выездам в Дудутки из Минска 27 декабря 2026. Нас двое взрослых. Снимите все требования к занятиям и ремёслам. Покажите обе экскурсии до 180 BYN на человека.",
+    "context": [],
+    "channel": "telegram",
+    "issues": [
+      "intent",
+      "preferences",
+      "program",
+      "matrix",
+      "facts",
+      "coverage",
+      "clarification",
+      "naturalness",
+      "duplicates",
+      "delivery"
+    ]
+  },
+  {
+    "expected": {
+      "goal": "Снять лён и глину без повтора, сохранить параметры",
+      "required": {
+        "people": 2,
+        "budget_byn": 180,
+        "date": "2026-12-27"
+      },
+      "tasks": [
+        "plan"
+      ],
+      "conditions": [
+        "people",
+        "budget_byn",
+        "date",
+        "из Минска",
+        "Дудутки"
+      ],
+      "optional_conditions": [],
+      "departures": [],
+      "interface": "ru",
+      "language": "ru",
+      "complex": false,
+      "clarification": false,
+      "needs_answer": true,
+      "original": null,
+      "requires_facts": true
+    },
+    "question": "Покажите обе экскурсии из Минска в Дудутки 27 декабря 2026 для двух взрослых до 180 BYN на человека. Условия про лён и глину снимаю.",
+    "context": [],
+    "channel": "telegram",
+    "issues": [
+      "intent",
+      "program",
+      "matrix",
+      "facts",
+      "coverage",
+      "clarification",
+      "naturalness",
+      "duplicates"
+    ]
+  },
+  {
+    "expected": {
+      "goal": "Сравнить прогулки в двух программах, сохранить обе ссылки",
+      "required": {},
+      "tasks": [
+        "compare"
+      ],
+      "conditions": [
+        "прогулка"
+      ],
+      "optional_conditions": [],
+      "departures": [
+        "https://viapol.by/assembly/5.1.htm?t=30112",
+        "https://viapol.by/assembly/2.6.10.htm?t=30729"
+      ],
+      "interface": "en",
+      "language": "en",
+      "complex": true,
+      "clarification": false,
+      "needs_answer": true,
+      "original": null,
+      "requires_facts": true
+    },
+    "question": "Compare the walks in these two programmes, on 25 and 27 December 2026 respectively. https://viapol.by/assembly/5.1.htm?t=30112 https://viapol.by/assembly/2.6.10.htm?t=30729",
+    "context": [],
+    "channel": "pwa",
+    "issues": [
+      "facts",
+      "coverage",
+      "naturalness",
+      "language",
+      "duplicates"
+    ]
+  },
+  {
+    "expected": {
+      "goal": "Рассмотреть обе ранее названные программы по вопросу о прогулке, не требовать повторения ссылок",
+      "required": {},
+      "tasks": [
+        "compare"
+      ],
+      "conditions": [
+        "прогулка в Троицком предместье"
+      ],
+      "optional_conditions": [],
+      "departures": [
+        "https://viapol.by/assembly/5.1.htm?t=30112",
+        "https://viapol.by/assembly/2.6.10.htm?t=30729"
+      ],
+      "interface": "en",
+      "language": "en",
+      "complex": true,
+      "clarification": false,
+      "needs_answer": true,
+      "original": null,
+      "requires_facts": true
+    },
+    "question": "What about Trinity Suburb in particular? Which of them includes the walk outdoors?",
+    "context": [
+      "Compare the walks in these two programmes, on 25 and 27 December 2026 respectively. https://viapol.by/assembly/5.1.htm?t=30112 https://viapol.by/assembly/2.6.10.htm?t=30729"
+    ],
+    "channel": "pwa",
+    "issues": [
+      "intent",
+      "preferences",
+      "program",
+      "matrix",
+      "facts",
+      "coverage",
+      "clarification",
+      "naturalness"
+    ]
+  },
+  {
+    "expected": {
+      "goal": "Спросить о полезном ориентире для выбора",
+      "required": {},
+      "tasks": [
+        "clarify"
+      ],
+      "conditions": [],
+      "optional_conditions": [],
+      "departures": [],
+      "interface": "ru",
+      "language": "ru",
+      "complex": false,
+      "clarification": true,
+      "needs_answer": true,
+      "original": null,
+      "requires_facts": false
+    },
+    "question": "Хочу выбрать поездку, но пока не решил, куда. Поможете?",
+    "context": [],
+    "channel": "widget",
+    "issues": [
+      "intent",
+      "program",
+      "facts",
+      "coverage",
+      "clarification",
+      "naturalness",
+      "duplicates",
+      "delivery"
+    ]
+  },
+  {
+    "expected": {
+      "goal": "Сохранить ожидающее уточнение при смене интерфейса и ответить по-русски",
+      "required": {
+        "date": "2026-12-25",
+        "people": 2,
+        "budget_byn": 250
+      },
+      "tasks": [
+        "plan"
+      ],
+      "conditions": [
+        "Несвиж",
+        "из Минска",
+        "date",
+        "people",
+        "budget_byn"
+      ],
+      "optional_conditions": [],
+      "departures": [],
+      "interface": "en",
+      "language": "ru",
+      "complex": false,
+      "clarification": false,
+      "needs_answer": true,
+      "original": null,
+      "requires_facts": true
+    },
+    "question": "Меня интересуют исторические здания в Несвиже. Отправление из Минска 25 декабря 2026 года. Двое взрослых, до 250 BYN каждый.",
+    "context": [
+      "Хочу выбрать поездку, но пока не решил, куда. Поможете?"
+    ],
+    "channel": "widget",
+    "issues": [
+      "intent",
+      "preferences",
+      "program",
+      "matrix",
+      "facts",
+      "coverage",
+      "naturalness",
+      "language",
+      "duplicates",
+      "delivery"
+    ]
+  },
+  {
+    "expected": {
+      "goal": "Дать выбор выездов перед проверкой передачи, не обещать мест",
+      "required": {
+        "date": "2026-12-27",
+        "people": 2,
+        "budget_byn": 180
+      },
+      "tasks": [
+        "plan"
+      ],
+      "conditions": [
+        "Дудутки",
+        "из Минска",
+        "date",
+        "people",
+        "budget_byn"
+      ],
+      "optional_conditions": [],
+      "departures": [],
+      "interface": "ru",
+      "language": "ru",
+      "complex": false,
+      "clarification": false,
+      "needs_answer": true,
+      "original": null,
+      "requires_facts": true
+    },
+    "question": "Покажите доступные выезды в Дудутки из Минска на 27 декабря 2026 для двух взрослых, до 180 BYN на человека. Условий по занятиям и ремёслам нет.",
+    "context": [],
+    "channel": "telegram",
+    "issues": [
+      "matrix",
+      "facts",
+      "coverage",
+      "naturalness",
+      "duplicates",
+      "delivery"
+    ]
+  }
+]
