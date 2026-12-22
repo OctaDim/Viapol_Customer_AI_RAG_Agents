@@ -182,6 +182,10 @@ activity. Never negate the description twice. Treat a dislike as a preference un
 traveller rules the activity out, then replace that preference. Use the traveller's language. Keep independent preferences separate. For an explicit
 replacement use op replace with target (the existing condition id), description and kind. To remove
 one condition use {"op":"remove","target":1}. Use only active ids from the current search.
+When correction.issue is supplied, redo the interpretation against the current request,
+fixing the indicated meaning, omission, unsupported change, polarity or wording.
+Keep valid independent changes. Express structured search fields only once in their
+dedicated fields unless the traveller expresses an additional practical requirement.
 Use repeat with target for paraphrases or translations of an existing condition.
 Use replace on the same target for a refinement or translated public wording.
 Provide a concise practical public_description in the reply language. Preserve force

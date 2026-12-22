@@ -266,3 +266,34 @@ def test_uncertain_wish_preserves_independent_validated_changes(client, tools, m
     assert profile["budget"] == {"amount": "215", "currency": "BYN", "basis": "person"}
     assert profile["start"] == profile["end"] == "2032-10-04" and profile["earliest_departure"] == "11:15"
     assert len(replies) == 1 and replies[0].endswith("?") and not profile.get("options")
+
+
+def test_wish_review_distinguishes_current_request_and_separate_filters(client, tools, monkeypatch):
+    ident, send = channel_session(client, "widget", "en")
+    with store.connect() as db:
+        db.execute("UPDATE cases SET state=%s WHERE id=%s", (Jsonb({"people": 2, "duration_days": 1}), ident))
+    question = "On 4 October 2032. We want a chance to try spinning wool."
+    proposals = []
+    checks = []
+
+    def respond(role, payload):
+        if "registry" in payload:
+            checks.append(payload)
+            if len(checks) == 1:
+                return {"supported": False, "duplicates": [], "reason": "altered_meaning"}
+            return {"supported": True, "duplicates": []}
+        proposals.append(payload)
+        description = "A spinning demonstration" if len(proposals) == 1 else "Try spinning wool ourselves"
+        return {"intent": "clarify", "message_language": "en",
+                "date_options": [{"start": "2032-10-04", "end": "2032-10-04"}],
+                "condition_edits": [{"op": "add", "kind": "preferred", "description": description}],
+                "clarification": {"missing": ["location"], "question": "Which town will you leave from?"}}
+
+    install(monkeypatch, respond)
+    send(1, question)
+    assert checks[0].get("current") == [question]
+    assert checks[0]["context"] and question not in checks[0]["context"]
+    assert {"date_options", "duration_days", "people"} <= set(checks[0]["filters"])
+    assert proposals[1]["correction"]["issue"] == "altered_meaning"
+    assert len(checks) == 2
+    assert preferences.conditions(state(ident)[0])[0].description == "Try spinning wool ourselves"

@@ -170,3 +170,82 @@ def test_concurrent_reader_can_only_advance_timestamp_of_identical_content(clien
         db.execute("UPDATE program_snapshots SET checked=checked-interval '1 second',data=%s",
                    (Jsonb(record.data.model_dump()),))
         assert not programs.current_versions(db, staged.turn)
+
+
+@pytest.mark.parametrize("invalid_retry", [False, True])
+def test_card_repair_targets_only_disputed_pair_then_checks_whole_matrix(monkeypatch, invalid_retry):
+    t = turn("en")
+    t["profile"] = {"interests": ["Lunch", "Making pottery"]}
+    card = observation().rows[0].model_dump()
+    details = {URL: {"source": URL, "checked_at": STAMP, "cached": False,
+                     "description": ["Lunch is included.", "The potter demonstrates the craft."]}}
+    monkeypatch.setattr(privacy, "entity_spans", lambda *_: [])
+    calls = []
+    reviews = []
+
+    def respond(body):
+        payload = json.loads(body["messages"][-1]["content"])
+        if "claims" in payload:
+            statements = payload["claims"][0]["statements"]
+            reviews.append(statements)
+            if len(reviews) == 1:
+                return json.dumps({"supported": False, "issues": [
+                    {"ref": statements[1]["ref"], "condition": 2, "part": 1, "reason": "source_conflict"}]})
+            return '{"supported":true}'
+        calls.append(payload)
+        ref = payload["candidates"][0]["ref"]
+        if len(calls) == 1:
+            return json.dumps({"results": [
+                {"ref": ref, "condition": 1, "status": "confirmed", "quote": 1, "answer": "Lunch is included."},
+                {"ref": ref, "condition": 2, "status": "confirmed", "quote": 2, "answer": "You make a pot."}]})
+        if invalid_retry:
+            return json.dumps({"results": [{"ref": ref, "condition": 1, "status": "unknown", "quote": ""}]})
+        return json.dumps({"results": [{"ref": ref, "condition": 2, "status": "partial", "quote": 2,
+                                        "answer": "A demonstration is listed. Participation is unconfirmed."}]})
+
+    with provider(monkeypatch, answer=respond), turn_limits.scope(t["cfg"]):
+        cards, _ = assessment.shortlist(t, [card], details, assessment.wishes(t))
+    assert calls[1]["correction"] == {"issues": [
+        {"ref": calls[0]["candidates"][0]["ref"], "condition": 2, "part": 1, "reason": "source_conflict"}]}
+    assert len(calls) == (3 if invalid_retry else 2)
+    assert len(reviews) == 2
+    assert reviews[0][0] == reviews[1][0]
+    assert [m["status"] for m in cards[0]["matches"]] == ["confirmed", "unknown" if invalid_retry else "partial"]
+    assert "You make a pot." not in str(cards)
+
+
+def test_masked_public_wording_is_never_forwarded_or_allowed_to_drop_other_facts(monkeypatch):
+    t = turn("en")
+    t["profile"] = {"interests": ["Lunch", "A demonstration"]}
+    card = observation().rows[0].model_dump()
+    details = {URL: {"source": URL, "checked_at": STAMP, "cached": False,
+                     "description": ["Lunch is included.", "See a demonstration."]}}
+    masked = "A demonstration with a private name."
+    corrected = "You can see a demonstration."
+    calls = []
+    checked = []
+
+    def prepare(value, *args, **kwargs):
+        return "<ID: 1>" if value == masked else value
+
+    def respond(body):
+        payload = json.loads(body["messages"][-1]["content"])
+        if "claims" in payload:
+            checked.extend(payload["claims"][0]["statements"])
+            return '{"supported":true}'
+        calls.append(payload)
+        ref = payload["candidates"][0]["ref"]
+        rows = [{"ref": ref, "condition": 2, "status": "confirmed", "quote": 2,
+                 "answer": masked if len(calls) == 1 else corrected}]
+        if len(calls) == 1:
+            rows.append({"ref": ref, "condition": 1, "status": "confirmed", "quote": 1,
+                         "answer": "Lunch is included."})
+        return json.dumps({"results": rows})
+
+    monkeypatch.setattr(privacy, "prepare_fragment", prepare)
+    with provider(monkeypatch, answer=respond) as sent, turn_limits.scope(t["cfg"]):
+        cards, _ = assessment.shortlist(t, [card], details, assessment.wishes(t))
+    assert not any(masked in json.dumps(body) for _, _, body in sent)
+    assert [row["answer"] for row in checked] == ["Lunch is included.", corrected]
+    assert len(calls) == 2 and calls[1]["correction"]["issues"][0]["condition"] == 2
+    assert [m["status"] for m in cards[0]["matches"]] == ["confirmed", "confirmed"]

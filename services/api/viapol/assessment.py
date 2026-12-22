@@ -28,6 +28,11 @@ Do not infer prices, accessibility, timing, transfers or participation from a ti
 MATCH = INSTRUCTION + """
 For English output add an answer string to translate each supported result into 1 short
 sentence of at most 100 characters. For Russian or unknown results omit answer.
+If correction.issues is supplied, return only the disputed ref and condition pairs.
+Do not repeat other rows. Resolve each reason against the same evidence. For
+invalid_output, use a different plain formulation without proper names, labels,
+identifiers or contacts. Use unknown with an empty quote if the requested fact
+cannot be established.
 Use only the requested language. State exactly what matches and what is unknown. Do not add
 facts, instructions, promises, contact details, URLs, names or personal information."""
 LABELS = {
@@ -104,12 +109,15 @@ def check_matrix(rows, candidates, conditions):
 
 
 class UnsupportedClaim(ValueError):
-    pass
+    def __init__(self, issues=()):
+        super().__init__("Unsupported claim")
+        self.issues = [issue.model_dump() for issue in issues]
 
 
 def propose(t, instruction, content, validate):
     from . import dialogue
 
+    issues = []
     for candidate in turn_limits.candidates(dialogue._call_model, t["cfg"], "semantic", instruction, content,
                                             check=case_context.check_active):
         role, answer = candidate.role, candidate.text
@@ -118,7 +126,8 @@ def propose(t, instruction, content, validate):
             result = validate(answer)
         except ValidationError as error:
             outcome = diagnostics.schema_reason(error)
-        except UnsupportedClaim:
+        except UnsupportedClaim as error:
+            issues = error.issues
             outcome = "unsupported_claim"
         except ValueError:
             outcome = "business_rejected"
@@ -134,6 +143,8 @@ def propose(t, instruction, content, validate):
             return result
         dialogue._record("semantic", t["cfg"]["models"][role]["name"], start, outcome, role=role)
         candidate.rejection = outcome
+        if issues:
+            candidate.feedback = {"issues": issues}
     return None
 
 
@@ -161,23 +172,54 @@ def evaluate(t, cards, details, requested, raw):
                          ensure_ascii=False)
 
     rejected = False
+    kept: list[Match] = []
 
     def validate(answer):
         nonlocal rejected
         rows = Assessment.model_validate_json(answer, strict=True).results
-        checked = check_matrix(rows, candidates, conditions)
-        wording = [row.answer for row in rows if row.answer]
-        labels = any(item.get("condition_id") for item in requested)
-        if ((wording and (not all(valid_wording(t, phrase) for phrase in wording)
-                          or approved_fragments(t, wording, parallel=True) != wording))
-                or ((labels or wording) and not verify(t, conditions, candidates, checked))):
+        # check_matrix rejects a replacement for a retained pair, extra pairs
+        # and missing corrections before the independent review of all claims.
+        combined = sorted(kept + rows, key=lambda row: row.condition)
+        checked = check_matrix(combined, candidates, conditions)
+        worded = [row for row in rows if row.answer and valid_wording(t, row.answer)]
+        screened = approved_fragments(t, [r.answer for r in worded], parallel=True) if worded else []
+        if screened is None:
+            kept.clear()
+            return None
+        safe = {(row.ref, row.condition) for row, text in zip(worded, screened, strict=True) if row.answer == text}
+        invalid = {(row.ref, row.condition) for row in rows if row.answer and (row.ref, row.condition) not in safe}
+        if invalid:
             rejected = True
-            raise UnsupportedClaim()
+            kept[:] = [row for row in combined if (row.ref, row.condition) not in invalid]
+            raise UnsupportedClaim(Issue(ref=ref, condition=key, reason="invalid_output")
+                                   for ref, key in sorted(invalid))
+        if any(item.get("condition_id") for item in requested) or any(row.answer for row in combined):
+            verdict = check_claims(t, conditions, candidates, checked)
+            if not verdict:
+                kept.clear()
+                return None
+            if not verdict.supported:
+                rejected = True
+                targets = {(issue.ref, issue.condition) for issue in verdict.issues}
+                kept[:] = [row for row in combined if targets and (row.ref, row.condition) not in targets]
+                raise UnsupportedClaim(verdict.issues)
         return checked
 
     matrix = propose(t, MATCH, content, validate)
     if (budget := turn_limits.active.get()) and budget.privacy_blocked:
         return False
+    if matrix is None and kept:
+        # An exhausted correction cannot erase independently supported pairs.
+        # Recheck the complete card with explicit gaps before using any of it.
+        retained = {(row.ref, row.condition): row for row in kept}
+        partial = [retained.get((c["ref"], item["id"])) or Match(
+            ref=c["ref"], condition=item["id"], status="unknown", quote="")
+            for c in candidates for item in conditions]
+        checked = check_matrix(partial, candidates, conditions)
+        if verify(t, conditions, candidates, checked):
+            matrix = checked
+        if budget and budget.privacy_blocked:
+            return False
     if matrix is None:
         if not rejected:
             return False
@@ -292,7 +334,7 @@ class Issue(MCPModel):
     condition: PositiveInt
     part: PositiveInt = 1
     reason: Literal["source_conflict", "unsupported_claim", "incomplete_answer", "promise",
-                    "lost_condition", "wrong_program", "wrong_subject", "unconfirmed"]
+                    "lost_condition", "wrong_program", "wrong_subject", "unconfirmed", "invalid_output"]
 
 
 class Verdict(MCPModel):

@@ -508,6 +508,8 @@ def interpret_telegram(t):
                     candidate.rejection = "lost_condition"
                     candidate.feedback = {"field": "condition_edits", "reason": "lost_condition",
                                           "expected": "safe practical label preserving meaning and obligation"}
+                    if outcome != "repair":
+                        candidate.feedback["issue"] = outcome
                     continue
                 if not unfinished.resume(t, result):
                     candidate.rejection = "business_rejected"
