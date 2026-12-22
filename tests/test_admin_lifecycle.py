@@ -738,6 +738,27 @@ def test_admin_import_browser_round_trip(panel, width):
         for index in range(3):
             expect(versions.nth(index)).to_be_visible()
         assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
+        page.get_by_role("button", name="Диагностика ИИ-помощника").click(timeout=3000)
+        expect(page.get_by_text("Нет реплик по выбранным условиям")).to_be_visible()
+        page.get_by_label("Этап обработки").select_option("semantic")
+        page.get_by_role("combobox", name="Модель", exact=True).select_option("gpt-6.3-astra", timeout=4000)
+        with page.expect_response(lambda res: "/admin/diagnostics?" in res.url and "stage=semantic" in res.url
+                                  and "model=gpt-6.3-astra" in res.url and res.ok):
+            page.get_by_role("button", name="Показать показатели").click()
+        from psycopg.types.json import Jsonb
+
+        from tests.test_diagnostic_statistics import sample
+
+        with store.connect() as db:
+            case_id = store.channel_case(db, "telegram", "1201", "ru")["id"]
+            db.execute("INSERT INTO inbox(bot,seq,event,case_id,done) VALUES ('public','1201',%s,%s,true)",
+                       (Jsonb({"diagnostics": sample()[0].model_dump()}), case_id))
+        page.get_by_label("Этап обработки").select_option("intent")
+        page.get_by_role("button", name="Показать показатели").click()
+        expect(page.get_by_text("Тайм-аут — 1", exact=True)).to_be_visible()
+        expect(page.get_by_text("0 % (0 из 1)", exact=True)).to_be_visible()
+        assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
+        expect(page.locator("#content a")).to_have_count(0)
         page.get_by_role("button", name="Выйти").click()
         expect(page.get_by_role("heading", name="Вход в панель")).to_be_visible()
         assert not page_errors

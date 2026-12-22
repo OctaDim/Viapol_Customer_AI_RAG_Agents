@@ -77,6 +77,7 @@ class Delivery(Step):
 
 
 class Publication(Strict):
+    substantive: bool | None = None
     cards: list[PositiveInt] = Field(default_factory=list)
     successor: PositiveInt | None = None
     result: Literal["answered", "unavailable", "deferred", "forwarded", "stopped", "combined"]
@@ -218,10 +219,10 @@ def action(db, item, result):
         append(db, item, Step(kind="action", stage="queue", started=now(), result=result, duration=0))
 
 
-def publication(db, item, result, message=None, source="api", *, cards=None, successor=None):
+def publication(db, item, result, message=None, source="api", *, cards=None, successor=None, substantive=None):
     if item["bot"] == "staff":
         return
-    value = Publication(result=result, message=message, source=source, time=now(),
+    value = Publication(result=result, message=message, source=source, time=now(), substantive=substantive,
                         cards=cards or [], successor=successor)
     db.execute("""
         UPDATE inbox SET event=jsonb_set(event,'{diagnostics,publication}',%s)
@@ -233,8 +234,13 @@ def publication(db, item, result, message=None, source="api", *, cards=None, suc
 
 def publish(db, item, turn, message):
     failed = turn.get("unavailable") or turn.get("intent") == "model_unavailable"
+    question = turn.get("profile", {}).get("pending_clarification", {}).get("question")
+    substantive = not failed and turn.get("substantive", turn.get("primary_answer", True)) and (
+        bool(turn.get("cards")) or (turn.get("reply") != question and not turn.get("handoff"))
+    )
     publication(db, item, "unavailable" if failed else "answered", message,
-                "api" if failed else turn.get("reply_source", "api"), cards=turn.get("published_cards"))
+                "api" if failed else turn.get("reply_source", "api"), cards=turn.get("published_cards"),
+                substantive=substantive)
 
 
 def delivery(db, cmd, result):

@@ -659,3 +659,92 @@ api('session').then(openPanel).catch(error => {
   showLogin();
   if (error.status !== 401) id('sign-in-status').textContent = error.message;
 });
+
+const diagnosticLabels = {
+  intent: 'Разбор запроса', controller: 'Контроллер приватности', question: 'Уточнение',
+  semantic: 'Проверка смысла', public_reply: 'Поток ответа', reply: 'Подготовка ответа',
+  privacy: 'Обезличивание', delivery: 'Доставка', publication: 'Публикация', queue: 'Очередь',
+  graph: 'Планирование', read_program: 'Чтение программы', read_catalog: 'Расписание',
+  read_case_context: 'Чтение обращения', update_case_context: 'Сохранение обращения',
+  read_comparison: 'Сравнение', read_facts: 'Факты', search_knowledge: 'База знаний',
+  refresh_programs: 'Обновление программ', probe_knowledge: 'Проверка базы знаний',
+  recheck_departure: 'Перепроверка выезда', handoff_case: 'Передача обращения',
+  rate_limit: 'Ограничение частоты', timeout: 'Тайм-аут', network_error: 'Сеть',
+  provider_unavailable: 'Провайдер недоступен', provider_rejected: 'Запрос отклонён провайдером',
+  model_limit: 'Лимит вызовов моделей', tool_limit: 'Лимит вызовов MCP', deadline: 'Общий срок',
+  repair_limit: 'Лимит исправлений', repeat_limit: 'Лимит повторов', insufficient_time: 'Недостаточно времени',
+  invalid_json: 'Синтаксис JSON', wrong_type: 'Неверный тип', extra_field: 'Лишнее поле',
+  missing_field: 'Пропущено поле', invalid_value: 'Недопустимое значение', configured: 'Другая настроенная модель',
+  controller_refused: 'Запрет контроллера', controller_timeout: 'Тайм-аут контроллера',
+  local_failure: 'Ошибка обезличивания', unsupported_claim: 'Нет подтверждения', source_conflict: 'Противоречие источнику',
+  incomplete_answer: 'Неполный ответ', promise: 'Необоснованное обещание', lost_condition: 'Потеря условия',
+  wrong_program: 'Ошибочный выбор программы', unknown: 'Неизвестная причина', delivery_failed: 'Сбой доставки',
+};
+
+function diagnosticResults(data) {
+  const view = element('div');
+  if (!data.turns) {
+    view.append(element('p', 'Нет реплик по выбранным условиям'));
+    return view;
+  }
+  const counts = grid();
+  const number = value => value == null ? '—' : value.toLocaleString('ru-RU', {maximumFractionDigits: 2});
+  const ratio = number(100 * data.unavailable_cases / data.cases) + ' %';
+  for (const [caption, value] of [
+    ['Реплики', data.turns], ['Обращения', data.cases],
+    ['Итоговое уведомление о недоступности', ratio + ' (' + data.unavailable_cases + ' из ' + data.cases + ')'],
+    ['Вызовы основной модели', data.calls.primary], ['Вызовы резервной модели', data.calls.fallback],
+    ['Вызовы контроллера', data.calls.controller], ['Успешные исправления', data.repairs.successful],
+    ['Неудачные исправления', data.repairs.failed], ['Отказы обезличивания', data.privacy_failures],
+    ['Среднее число диалоговых вызовов на реплику', number(data.mean_calls)],
+    ['Максимум вызовов на реплику', data.max_calls], ['Содержательные ответы с замером', data.response_count],
+    ['Медиана времени ответа, с', number(data.median)], ['95-й процентиль времени ответа, с', number(data.p95)],
+  ]) {
+    const item = card();
+    item.append(element('small', caption), element('strong', value));
+    counts.append(item);
+  }
+  view.append(counts, element('p', 'Время от начала обработки до публикации содержательного ответа. Ожидание в очереди и доставка учитываются отдельно.'));
+  for (const [title, values] of [['Переключения на резерв', data.switches], ['Исчерпание лимитов', data.limits],
+                                 ['Ошибки по категориям', data.errors]]) {
+    const block = card();
+    const total = Object.values(values).reduce((sum, n) => sum + n, 0);
+    block.append(element('h2', title + ' · ' + total));
+    for (const [code, count] of Object.entries(values)) {
+      block.append(element('p', (diagnosticLabels[code] || code) + ' — ' + count));
+    }
+    view.append(block);
+  }
+  return view;
+}
+
+sections.diagnostics = async () => {
+  const data = await api('diagnostics');
+  const form = element('form', undefined, {class: 'card'});
+  const fields = grid();
+  const output = element('div', undefined, {'aria-live': 'polite'});
+  for (const [key, name] of [['start', 'С даты'], ['end', 'По дату включительно']]) {
+    const date = input(data[key], 'date');
+    date.required = true;
+    date.name = key;
+    fields.append(label(name, date));
+  }
+  for (const [key, name, values] of [['stage', 'Этап обработки', data.stages], ['model', 'Модель', data.models]]) {
+    const select = element('select', undefined, {name: key});
+    select.add(new Option('Все', ''));
+    for (const value of values) select.add(new Option(diagnosticLabels[value] || value, value));
+    fields.append(label(name, select));
+  }
+  const apply = element('button', 'Показать показатели', {type: 'submit'});
+  form.append(fields, element('p', 'Даты приёма реплик по часовому поясу ' + state.config.values.work_calendar.timezone), apply);
+  form.onsubmit = event => {
+    event.preventDefault();
+    const params = new URLSearchParams();
+    for (const [key, value] of new FormData(form)) if (value) params.set(key, value);
+    output.replaceChildren();
+    showStatus('');
+    guarded(async () => output.replaceChildren(diagnosticResults(await api('diagnostics?' + params))), apply);
+  };
+  output.append(diagnosticResults(data));
+  content.append(form, output);
+};

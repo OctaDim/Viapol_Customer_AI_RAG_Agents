@@ -3,6 +3,7 @@ import json
 import os
 import re
 import secrets
+from datetime import date
 
 import httpx
 import tomli_w
@@ -23,6 +24,7 @@ from pydantic import (
 from . import (
     admin_sessions,
     admin_settings,
+    diagnostic_statistics,
     diagnostics,
     routing,
     staff_access,
@@ -328,6 +330,18 @@ CASE_FILTER = """
        WHERE o.case_id=c.id AND o.bot='staff' AND o.method='sendMessage'
           AND o.status='sent' AND o.transfer IS NOT NULL AND o.target=ANY(%s::bigint[])))
 """
+
+
+@router.get("/diagnostics", response_model=diagnostic_statistics.Statistics)
+def assistant_statistics(start: date | None = None, end: date | None = None,
+                         model: diagnostics.Model | None = None, stage: diagnostics.Stage | None = None,
+                         account=admin_required):
+    with store.connect() as db:
+        current_account(db, account)
+        try:
+            return diagnostic_statistics.aggregate(db, store.config(db), start, end, stage, model)
+        except (OverflowError, ValueError):
+            raise HTTPException(422, "Не удалось получить показатели за этот период") from None
 
 
 @router.get("/cases")
