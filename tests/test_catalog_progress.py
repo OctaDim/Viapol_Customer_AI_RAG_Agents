@@ -178,7 +178,7 @@ def test_status_precedes_controller_and_survives_model_switch(client, tools, mon
             assert checked.wait(15)
             return "SAFE"
         if role == "primary":
-            return None
+            return dialogue.turn_limits.Failure("timeout")
         fallback.set()
         assert release.wait(15)
         return json.dumps({"intent": "plan", "people": 2, "date_options": [{"start": DAY, "end": DAY}]})

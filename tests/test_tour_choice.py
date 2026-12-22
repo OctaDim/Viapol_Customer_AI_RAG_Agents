@@ -3,7 +3,7 @@
 import pytest
 from psycopg.types.json import Jsonb
 
-from services.api.viapol import store
+from services.api.viapol import store, turn_limits
 from tests.test_case_context import client as client  # noqa: PLC0414
 from tests.test_case_context import tools as tools  # noqa: PLC0414
 from tests.test_contextual_questions import install, state
@@ -65,7 +65,7 @@ def test_replace_keeps_one_tour_without_opening_another(client, tools, monkeypat
     def respond(role, data):
         roles.append(role)
         if role == "primary":
-            return None
+            return turn_limits.Failure("timeout")
         if len(roles) == 2:
             return {"intent": "staff"}
         if len(roles) == 4:

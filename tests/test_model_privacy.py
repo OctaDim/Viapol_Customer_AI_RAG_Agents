@@ -259,7 +259,8 @@ def test_intent_audit_after_validation_and_switch(monkeypatch, caplog, failure, 
         assert dialogue.interpret_telegram(t)["intent"] == "model_unavailable"
     primary = ["received", failure] if "answer" in options else [failure]
     fallback = "rate_limit" if failure == "rate_limit" else "provider_unavailable"
-    assert audit_results(caplog) == ["received", "approved", *primary, "fallback", fallback, "both_failed"]
+    tail = ["repair", *primary, "repeat_limit"] if "answer" in options else ["fallback", fallback, "both_failed"]
+    assert audit_results(caplog) == ["received", "approved", *primary, *tail]
     assert "SYNTHETIC_SECRET_IN_ERROR" not in caplog.text
     assert all(value not in caplog.text for value in (t["text"], "synthetic-primary", "synthetic-fallback"))
     for _, _, body in calls[1:]:
@@ -622,7 +623,7 @@ def test_invalid_telegram_model_output_preserves_saved_preferences(monkeypatch, 
     answer = json.dumps({"intent": "plan", "route": "Несвиж", **correction})
     with provider(monkeypatch, answer=answer) as calls:
         result = dialogue.build_graph(None).invoke(t)
-    assert [call[2]["model"] for call in calls] == ["privacy", "privacy", "dialogue", "reserve"]
+    assert [call[2]["model"] for call in calls] == ["privacy", "privacy", "dialogue", "dialogue"]
     assert result["intent"] == "model_unavailable"
     assert result["profile"].items() >= t["profile"].items()
     assert not result["profile"].get("manual")

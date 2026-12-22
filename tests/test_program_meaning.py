@@ -192,7 +192,7 @@ def test_masked_wording_needs_new_answer_and_fresh_verification(monkeypatch, blo
     with provider(monkeypatch, verdict=controller, answer=model), turn_limits.scope(t["cfg"]):
         result = assessment.explain(t, [card], details, "Where is the walk?")
     assert attempts == (["answer"] if blocked else ["answer", "answer", "verify"])
-    assert result == (None if blocked else ([clean], "fallback"))
+    assert result == (None if blocked else ([clean], "primary"))
 
 
 @pytest.mark.parametrize("blocked", [False, True])

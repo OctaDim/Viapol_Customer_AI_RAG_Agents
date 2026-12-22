@@ -7,7 +7,7 @@ from threading import Event
 import pytest
 from psycopg.types.json import Jsonb
 
-from services.api.viapol import dialogue, domain_mcp, store
+from services.api.viapol import dialogue, domain_mcp, store, turn_limits
 from tests.test_case_context import client as client  # noqa: PLC0414
 from tests.test_case_context import tools as tools  # noqa: PLC0414
 from tests.test_dialogue_graph import DAY, STAMP, URL, channel_session, observation
@@ -23,6 +23,8 @@ def install(monkeypatch, respond):
         if role == "controller":
             return "SAFE"
         response = respond(role, json.loads(content))
+        if isinstance(response, turn_limits.Failure):
+            return response
         return json.dumps(response, ensure_ascii=False) if response else None
 
     mock_model(monkeypatch, model)
@@ -105,7 +107,7 @@ def test_program_answer_precedes_date_and_the_reply_resumes_it(client, tools, mo
             return {"intent": "program_availability", "people": 2}
         if len(calls) == 2:
             assert "Admission included" in str(data)
-            return None
+            return turn_limits.Failure("timeout")
         if len(calls) == 3:
             return {"missing": ["travel day"], "question": wording}
         return {"intent": "plan", "date_options": [{"start": DAY, "end": DAY}]}
@@ -163,7 +165,7 @@ def test_privacy_denial_cannot_trigger_the_backup(client, tools, monkeypatch, bl
             return "BLOCK" if blocked and content == wording else "SAFE"
         calls.append(role)
         if not blocked:
-            return None
+            return turn_limits.Failure("network_error")
         return json.dumps({"intent": "clarify", "clarification": {"missing": ["transfer time"], "question": wording}})
 
     configure_telegram_models()
@@ -185,7 +187,7 @@ def test_ambiguity_must_be_present_in_current_message():
     assert clarifications.acceptable(turn | {"text": "Не уверен, двое или трое"}, proposal)
 
 
-def test_rejected_standalone_question_uses_backup_with_the_same_safe_context(monkeypatch):
+def test_rejected_standalone_question_uses_primary_with_safe_correction(monkeypatch):
     from services.api.viapol import clarifications
     from tests.test_model_privacy import turn
 
@@ -197,15 +199,15 @@ def test_rejected_standalone_question_uses_backup_with_the_same_safe_context(mon
         if role == "controller":
             return "SAFE"
         calls.append((role, content))
-        if role == "primary":
+        if len(calls) == 1:
             return json.dumps({"missing": ["people"], "question": "Сколько человек поедет?"})
         return json.dumps({"missing": ["arrival"], "question": "К какому времени вы приедете?"})
 
     monkeypatch.setattr(dialogue.privacy, "entity_spans", lambda *args: [])
     mock_model(monkeypatch, model)
     result = clarifications.ask(request, "Resolve arrival after a train connection")
-    assert [role for role, _ in calls] == ["primary", "fallback"]
-    assert calls[0][1] == calls[1][1]
+    assert [role for role, _ in calls] == ["primary", "primary"]
+    assert json.loads(calls[1][1]) == json.loads(calls[0][1]) | {"correction": "known_parameter"}
     assert result["profile"]["pending_clarification"]["missing"] == ["arrival"]
     assert "приедете" in result["reply"]
 

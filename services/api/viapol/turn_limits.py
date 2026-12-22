@@ -5,6 +5,7 @@ import json
 from collections import Counter
 from contextlib import asynccontextmanager, contextmanager
 from contextvars import ContextVar
+from dataclasses import dataclass
 from threading import BoundedSemaphore, Lock
 from time import monotonic
 
@@ -372,3 +373,64 @@ def invoke(call, settings, role, instruction, content, *, reserve=0):
     if role in {"primary", "fallback"} and budget and not budget.model(reserve):
         return None
     return call(settings, role, instruction, content)
+
+
+@dataclass(frozen=True)
+class Failure:
+    reason: str
+
+    def __bool__(self):
+        return False
+
+
+@dataclass
+class Candidate:
+    role: str
+    text: str
+    rejection: str | None = None
+
+
+TECHNICAL = {"timeout", "network_error", "provider_unavailable", "rate_limit"}
+
+
+def candidates(call, settings, stage, instruction, content, *, reserve=0, check=None):
+    """Switch providers only on a technical failure. Corrections reuse approved input."""
+    budget = active.get() or Budget(settings)
+    step = store.digest(instruction + content)
+    request = content
+    role = "primary"
+    while True:
+        if check:
+            check()
+        if not budget.model(reserve):
+            return
+        result = call(settings, role, instruction, request)
+        if isinstance(result, Failure) and result.reason in TECHNICAL:
+            if role == "primary":
+                role = "fallback"
+                continue
+            diagnostics.record(stage, "", monotonic(), "both_failed", kind="action")
+            return
+        if isinstance(result, Failure) and result.reason in {"invalid_json", "schema_rejected"}:
+            reason = result.reason
+            result = ""
+        elif result:
+            candidate = Candidate(role, result)
+            yield candidate
+            reason = candidate.rejection
+        else:
+            return
+        if not reason or budget.privacy_blocked:
+            return
+        if not budget.repair(step, reason, proposal=result):
+            return
+        if budget.remaining_models <= reserve:
+            diagnostics.record("graph", "", monotonic(), "model_limit", kind="action")
+            budget.model_refused = True
+            return
+        diagnostics.record(stage, "", monotonic(), "repair", kind="action")
+        payload = json.loads(content)
+        if not isinstance(payload, dict):
+            payload = {"fragments": payload}
+        request = json.dumps(payload | {"correction": reason}, ensure_ascii=False)
+        role = "primary"

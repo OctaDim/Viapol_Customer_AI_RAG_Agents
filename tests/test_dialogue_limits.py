@@ -6,7 +6,7 @@ from threading import Event
 import pytest
 from psycopg.types.json import Jsonb
 
-from services.api.viapol import admin_settings, domain_mcp, ingress, store
+from services.api.viapol import admin_settings, domain_mcp, ingress, store, turn_limits
 from services.api.viapol.agenda import Agenda
 from tests.test_admin_lifecycle import CHIEF
 from tests.test_admin_lifecycle import panel as panel  # noqa: PLC0414
@@ -115,8 +115,9 @@ def test_model_limit_does_not_count_controller(client, tools, monkeypatch, limit
 
     def respond(role, request):
         attempts.append(role)
-        if role == "fallback":
-            return {"intent": "clarify", "clarification": {"missing": ["transfer time"], "question": question}}
+        if role == "primary":
+            return turn_limits.Failure("timeout")
+        return {"intent": "clarify", "clarification": {"missing": ["transfer time"], "question": question}}
 
     install(monkeypatch, respond)
     configure(dialogue_model_calls=limit)

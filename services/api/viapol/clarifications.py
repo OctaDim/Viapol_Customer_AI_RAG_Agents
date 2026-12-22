@@ -159,18 +159,19 @@ def ask(turn, reason, *, evidence="", prefix="", actions=None):
                 if budget and not budget.repair("question", problem, proposal=retry):
                     return unavailable_reply(turn)
                 _record("question", "", monotonic(), "repair", kind="action")
-            for role in ("primary", "fallback"):
-                reply = turn_limits.invoke(_call_model, turn["cfg"], role, INSTRUCTION, content)
-                if not reply:
-                    continue
+            for attempt in turn_limits.candidates(_call_model, turn["cfg"], "question", INSTRUCTION, content,
+                                                  check=case_context.check_active):
+                role, reply = attempt.role, attempt.text
                 started = monotonic()
                 model = turn["cfg"]["models"][role]["name"]
                 try:
                     candidate = Proposal.model_validate_json(reply)
                 except ValidationError as error:
-                    _record("question", model, started, diagnostics.schema_reason(error), role=role)
+                    attempt.rejection = diagnostics.schema_reason(error)
+                    _record("question", model, started, attempt.rejection, role=role)
                     continue
                 if problem := check(candidate):
+                    attempt.rejection = problem
                     _record("question", model, started, problem, role=role)
                     continue
                 _record("question", model, started, "success", role=role)

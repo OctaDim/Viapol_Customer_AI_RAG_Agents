@@ -80,5 +80,81 @@ def test_rejection_reason_at_model_boundary(monkeypatch, caplog, fields, code):
     with provider(monkeypatch, answer='{"intent":"plan",' + fields + '}'):
         assert dialogue.interpret_telegram(t)["intent"] == "model_unavailable"
     assert audit_results(caplog) == [
-        "received", "approved", "received", code, "fallback", "received", code, "both_failed",
+        "received", "approved", "received", code, "repair", "received", code, "repeat_limit",
     ]
+
+
+@pytest.mark.parametrize(("lang", "personal", "need", "public", "hidden"), [
+    ("ru", "Имя: Марк Ветров, дата рождения 03.05.1987, диагноз: астма",
+     "трудно долго ходить, не нужны лестницы", "музей Марка Шагала",
+     ("Ветров", "1987", "астма")),
+    ("en", "My name is Marc Bell, born on 1987-05-03, diagnosed with asthma",
+     "no stairs, short walks only", "Marc Chagall Museum",
+     ("Bell", "1987", "asthma")),
+    ("ru", "Моё имя Mark Vetrov, код доступа: 468921, диагноз: артрит",
+     "без длительных переходов", "Marc Chagall Museum",
+     ("Vetrov", "468921", "артрит")),
+], ids=["ru", "en", "mixed"])
+def test_public_object_homonym_and_health_at_http_boundary(
+        monkeypatch, recognizers, lang, personal, need, public, hidden):
+    t = turn(lang)
+    trip = "Выезд в 08:30, ребёнку 7 лет" if lang == "ru" else "Depart at 08:30, child aged 7"
+    text = f"{personal}; {need}; {trip}; {public}."
+    t.update(profile={}, model_messages=[(text, datetime.now(UTC))],
+             program_card={"title": public, "url": "https://viapol.by/1.htm"})
+    with provider(monkeypatch, primary_ok=False, answer='{"intent":"plan"}') as calls:
+        assert dialogue.interpret_telegram(t)["intent"] == "plan"
+    assert [body["model"] for _, _, body in calls] == ["privacy", "privacy", "dialogue", "reserve"]
+    for _, _, body in calls:
+        fragment = body["messages"][-1]["content"]
+        assert not any(word.casefold() in fragment.casefold() for word in hidden)
+        assert public in fragment
+        assert fragment.count("Marc" if public.startswith("Marc") else "Марк") == fragment.count(public)
+        if body["model"] != "privacy" or "referenced_program" not in fragment:
+            assert need in fragment and trip in fragment
+
+
+def test_diagnosis_alone_never_adds_a_requirement(recognizers):
+    for lang, text, diagnosis in [("en", "Diagnosis: migraine", "migraine"), ("ru", "Диагноз: мигрень", "мигрень")]:
+        safe = privacy.prepare_fragment(text, lang, 5, recognizers, dialogue.ROUTES)
+        assert diagnosis not in safe.lower()
+        assert not any(word in safe.lower() for word in ("walk", "stairs", "лестниц", "ходить"))
+
+
+def test_ambiguous_object_is_bound_only_to_checked_card(monkeypatch):
+    t = turn("en")
+    title = "Linden"
+    t.update(profile={}, model_messages=[("Tour of Linden", datetime.now(UTC))],
+             program_card={"title": title, "url": "https://viapol.by/1.htm"})
+
+    def detect(text, *_):
+        return [(m.start(), m.end(), "PERSON") for m in re.finditer(title, text)]
+
+    def respond(body):
+        fragments = json.loads(body["messages"][-1]["content"])["fragments"]
+        reference = fragments[0].split()[-1]
+        return json.dumps({"intent": "program", "program_name": reference})
+
+    monkeypatch.setattr(privacy, "entity_spans", detect)
+    with provider(monkeypatch, answer=respond) as calls:
+        result = dialogue.interpret_telegram(t)
+    assert all(title not in body["messages"][-1]["content"] for _, _, body in calls)
+    assert result.get("program_name") == title
+
+
+def test_declined_object_preserves_meeting_and_masks_private_names(recognizers):
+    title = "Музей Марка Шагала"
+    text = ("Со мной едет Марк Ветров; сбор в музее Марка Шагала в 09:15; "
+            "для попутчика с диагнозом астма, обязательно без ступенек")
+    safe = privacy.prepare_fragment(text, "ru", 9, recognizers, dialogue.ROUTES, titles=[title])
+    assert "музее Марка Шагала в 09:15" in safe
+    assert "обязательно без ступенек" in safe
+    assert not any(value in safe for value in ("Марк ", "Ветров", "астма"))
+
+
+def test_financial_identifiers_and_private_login_in_history(recognizers):
+    text = ("Телеграм @sample_user; IBAN: BY45TEST1234ABCD000011112222; "
+            "CVV: 432; встреча в 07:40, не позже, бюджет 220 BYN")
+    safe = privacy.prepare_fragment(text, "ru", 5, recognizers, dialogue.ROUTES)
+    assert not any(value in safe for value in ("sample_user", "TEST", "ABCD", "432"))
+    assert "07:40, не позже, бюджет 220 BYN" in safe

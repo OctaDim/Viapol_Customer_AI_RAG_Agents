@@ -3,6 +3,7 @@ import asyncio
 import json
 import os
 from contextlib import aclosing
+from functools import lru_cache
 from time import monotonic
 
 from httpx import AsyncClient, NetworkError, TimeoutException
@@ -55,6 +56,33 @@ def generation_options(settings, task, role):
     return body
 
 
+@lru_cache(maxsize=16)
+def output_format(instruction):
+    from . import (
+        assessment,
+        catalog_workflow,
+        clarifications,
+        knowledge,
+        telegram_intent,
+    )
+
+    schema = {
+        telegram_intent.INSTRUCTION: telegram_intent.Interpretation,
+        clarifications.INSTRUCTION: clarifications.Proposal,
+        assessment.MATCH: assessment.Assessment,
+        assessment.EXPLAIN: assessment.Answers,
+        assessment.CHECK_QUESTION: assessment.Verdict,
+        assessment.VERIFY: assessment.Verdict,
+        catalog_workflow.TICKET_INSTRUCTION: catalog_workflow.TicketAssessment,
+        knowledge.REVIEW: knowledge.Supplement,
+    }.get(instruction)
+    if not schema:
+        return {}
+    return {"response_format": {"type": "json_schema", "json_schema": {
+        "name": schema.__name__, "schema": schema.model_json_schema(mode="validation"),
+    }}}
+
+
 async def generate(factory, settings, role, task, instruction, content, end, report=None):
     connection, key = connection_for(role)
     messages = [("system", TEXT.validate_python(instruction, strict=True)),
@@ -67,7 +95,7 @@ async def generate(factory, settings, role, task, instruction, content, end, rep
             client = factory(
                 model=settings["models"][role]["name"], base_url=settings["models"][connection]["url"],
                 api_key=os.environ[key], http_async_client=http,
-                timeout=duration, max_retries=0, extra_body=generation_options(settings, task, role),
+                timeout=duration, max_retries=0, extra_body=generation_options(settings, task, role) | output_format(instruction),
             )
             if monotonic() >= end:
                 raise TimeoutError
@@ -96,11 +124,16 @@ def failure(error):
             return "timeout"
         if isinstance(error, NetworkError | ConnectionError):
             return "network_error"
-        if getattr(error, "status_code", None) == 429:
+        status = getattr(error, "status_code", None)
+        if status == 429:
             return "rate_limit"
+        if status == 408:
+            return "timeout"
+        if isinstance(status, int):
+            return "provider_unavailable" if 500 <= status < 600 else "provider_rejected"
         if isinstance(error, json.JSONDecodeError):
             return "invalid_json"
         if isinstance(error, ValidationError):
             return "schema_rejected"
         error = error.__cause__
-    return "provider_unavailable"
+    return "invalid_output"

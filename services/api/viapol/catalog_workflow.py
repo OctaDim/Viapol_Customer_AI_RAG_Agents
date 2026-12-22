@@ -3,6 +3,7 @@
 import asyncio
 import json
 import re
+from time import monotonic
 from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, ValidationError
@@ -12,6 +13,7 @@ from . import (
     case_context,
     catalog,
     clarifications,
+    diagnostics,
     domain_mcp,
     programs,
     questions,
@@ -103,16 +105,20 @@ def semantic_ticket_check(t, program, approve, call_model):
     if approved is None:
         return "unconfirmed"
     content = json.dumps({"program_fragments": approved}, ensure_ascii=False)
-    for role in ("primary", "fallback"):
-        if reply := turn_limits.invoke(call_model, t["cfg"], role, TICKET_INSTRUCTION, content):
-            try:
-                assessment = TicketAssessment.model_validate_json(reply, strict=True)
-            except ValidationError:
-                continue
-            if assessment.missing == "ticket_inclusion":
-                return "unconfirmed"
-            break
-    return ticket_evidence(program) or "unconfirmed"
+    for candidate in turn_limits.candidates(call_model, t["cfg"], "semantic", TICKET_INSTRUCTION, content):
+        model = t["cfg"]["models"][candidate.role]["name"]
+        started = monotonic()
+        try:
+            assessment = TicketAssessment.model_validate_json(candidate.text, strict=True)
+        except ValidationError as error:
+            candidate.rejection = diagnostics.schema_reason(error)
+            diagnostics.record("semantic", model, started, candidate.rejection, role=candidate.role)
+            continue
+        diagnostics.record("semantic", model, started, "success", role=candidate.role)
+        if assessment.missing == "ticket_inclusion":
+            return "unconfirmed"
+        return ticket_evidence(program) or "unconfirmed"
+    return "unconfirmed"
 
 
 def resolve_question(t, db):

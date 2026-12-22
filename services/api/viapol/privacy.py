@@ -5,6 +5,7 @@ from datetime import date
 from functools import lru_cache
 from importlib.util import find_spec
 from pathlib import Path
+from secrets import token_hex
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -18,6 +19,18 @@ _HORIZONTAL_SPACE = r"[ \t\u00a0\u202f]"
 
 # Labelled values supplement Presidio's language-specific entity recognizers.
 _PATTERNS = (
+    ("имя", re.compile(r"\b(?:имя|name|попутчик[ау]?|companion)\s*[:=]\s*([^,;.!?\n\"]+)", re.IGNORECASE)),
+    ("данные", re.compile(
+        r"\b(?:дата рождения|д\.?\s?р\.?|родил(?:ся|ась)|born(?: on)?|date of birth|dob|"
+        r"диагноз(?:ом)?|диагностирован\w*|болею|страдаю от|diagnosis|diagnosed with|suffer(?:ing)? from)(?!\w)"
+        r"\s*[:=-]?\s*([^,;!?\n\"]+?)(?=[,;!?\n\"]|\.(?!\d)|$)", re.IGNORECASE)),
+    ("секрет", re.compile(
+        r"\b(?:код доступа|пин[- ]?код|код из смс|access code|passcode|pin|otp)\b\s*(?:is\s+)?[:=-]?\s*([^,;!\n\"]+)", re.IGNORECASE)),
+    ("карта", re.compile(
+        r"\b(?:iban|bic|swift|cvv2?|cvc2?|реквизиты|номер карт[ыи]|сч[её]т|card number|bank account)"
+        r"\b\s*[:№#=-]?\s*((?=[\w -]*\d)[\w -]+)", re.IGNORECASE)),
+    ("карта", re.compile(r"(?<!\w)([A-Z]{2}\d{2}[A-Z0-9]{11,30})(?!\w)", re.IGNORECASE)),
+    ("контакт", re.compile(r"(?<!\w)(@[\w.]+)")),
     ("имя", re.compile(r"\b(?:меня зовут|мо[её] имя|фамилия|my name is|full name|surname)\s*[:=-]?\s*([^,;.!?\n\"]+)", re.IGNORECASE)),
     ("адрес", re.compile(r"\b(?:адрес|address|живу по адресу|live at)\s*[:=-]?\s*([^;\n\"]+)", re.IGNORECASE)),
     ("паспорт", re.compile(r"\b(?:passport(?:\s+(?:number|no\.?))?|паспорт(?:а|ные данные)?(?:\s+№)?)\s*[:#№=-]?\s*([A-ZА-Я]{0,3}\s*\d[\d -]*\d)", re.IGNORECASE)),
@@ -91,6 +104,12 @@ def _public_entity(text, start, end, kind, routes):
     if kind not in {"LOCATION", "ORGANIZATION", "PERSON", "NRP"}:
         return False
     value = text[start:end].casefold()
+    # The English NER can tag an imperative followed by a time as a
+    # person's name. Limit this exception to unambiguous timetable labels.
+    if (not re.split(r"[;.!?\n]", text[:start])[-1].strip()
+            and value in {"depart", "arrive", "departure", "arrival"}
+            and re.match(r"\s+(?:at\s+)?\d{1,2}:\d{2}\b", text[end:], re.IGNORECASE)):
+        return True
     if value == "byn" and re.search(r"\d\s*$", text[:start]):
         return True
     if value == "музеи" and text[end:].startswith(" не "):
@@ -148,7 +167,40 @@ def _segmented_entities(text, lang, cfg, boundaries):
             yield left + start, left + end, kind
 
 
-def prepare_fragment(text, lang, case_id, cfg, public_routes, *, replacements=None):
+def _title_matches(text, title, cfg):
+    matches = list(re.finditer(r"(?<!\w)" + re.escape(title) + r"(?!\w)", text, re.IGNORECASE))
+    for match in matches:
+        yield match.span()
+    # Only compare inflected phrases against a complete multiword catalogue
+    # name. A shared personal name alone must never be enough.
+    if (len(title.split()) < 2 or not re.search("[а-яё]", title, re.IGNORECASE)
+            or not any(word.casefold() in text.casefold() for word in title.split() if len(word) >= 4)):
+        return
+    engine = _analyzer(cfg["ru_model"], cfg["en_model"]).nlp_engine
+    words = tuple(engine.process_text(title, "ru").lemmas)
+    doc = engine.process_text(text, "ru")
+    for i in range(len(doc.lemmas) - len(words) + 1):
+        if tuple(doc.lemmas[i:i + len(words)]) == words:
+            span = doc.tokens[i:i + len(words)]
+            yield span.start_char, span.end_char
+
+
+def _catalog_spans(text, titles, aliases, cfg):
+    # Only the server can supply titles from published cards. A private clause
+    # always takes precedence, including a name that coincides with a title.
+    for title in titles:
+        for start, end in set(_title_matches(text, title, cfg)):
+            clause = re.split(r"[;,.!?\n]", text[:start])[-1]
+            if _PRIVATE_CONTEXT.search(clause):
+                continue
+            if len(title.split()) > 1:
+                yield start, end, None
+            elif aliases is not None:
+                alias = aliases.setdefault(title, "object_" + token_hex(6))
+                yield start, end, alias
+
+
+def prepare_fragment(text, lang, case_id, cfg, public_routes, *, replacements=None, titles=(), aliases=None):
     if not isinstance(text, str) or lang not in {"ru", "en"} or type(case_id) is not int or case_id < 1:
         raise UnsafeFragment()
     # Phone detections can start at the group size and swallow the date or part of the next phone.
@@ -168,14 +220,22 @@ def prepare_fragment(text, lang, case_id, cfg, public_routes, *, replacements=No
         group_dates.append((start, end, covered_end))
 
     for label, pattern in _PATTERNS:
-        spans.extend((*match.span(1), f"<{label}>") for match in pattern.finditer(text))
+        mask = f"<ID: {case_id}>" if label == "имя" else f"<{label}>"
+        spans.extend((*match.span(1), mask) for match in pattern.finditer(text))
     # A labelled secret can contaminate NER of the next sentence. Screen
     # the text after that boundary independently, preserving source offsets.
     boundaries = [0, *(end + 1 for _, end, mask in spans
                        if mask == "<секрет>" and text[end:end + 1] == ";"), len(text)]
+    objects = list(_catalog_spans(text, titles, aliases, cfg))
     for start, end, kind in _segmented_entities(text, lang, cfg, sorted(set(boundaries))):
         if kind == "DATE_TIME" or _public_entity(text, start, end, kind, public_routes):
             continue
+        if kind in {"PERSON", "ORGANIZATION", "LOCATION", "NRP"}:
+            public = next((obj for obj in objects if obj[0] <= start and end <= obj[1]), None)
+            if public:
+                if public[2]:
+                    spans.append(public)
+                continue
         mask = f"<ID: {case_id}>" if kind == "PERSON" else "<" + _MASKS.get(kind, "данные") + ">"
         spans.append((start, end, mask))
     merged = []

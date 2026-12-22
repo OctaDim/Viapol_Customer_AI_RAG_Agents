@@ -115,13 +115,10 @@ def propose(t, instruction, content, validate):
 def proposal_with_source(t, instruction, content, validate):
     from . import dialogue
 
-    for role in ("primary", "fallback"):
-        case_context.check_active()
-        verification_calls = int(instruction == EXPLAIN)
-        answer = turn_limits.invoke(dialogue._call_model, t["cfg"], role, instruction, content,
-                                    reserve=verification_calls)
-        if not answer:
-            continue
+    verification_calls = int(instruction == EXPLAIN)
+    for candidate in turn_limits.candidates(dialogue._call_model, t["cfg"], "semantic", instruction, content,
+                                            reserve=verification_calls, check=case_context.check_active):
+        role, answer = candidate.role, candidate.text
         start = monotonic()
         try:
             result = validate(answer)
@@ -139,6 +136,7 @@ def proposal_with_source(t, instruction, content, validate):
             dialogue._record("semantic", t["cfg"]["models"][role]["name"], start, outcome, role=role)
             return result, role
         dialogue._record("semantic", t["cfg"]["models"][role]["name"], start, outcome, role=role)
+        candidate.rejection = outcome
     return None, None
 
 
@@ -155,7 +153,7 @@ def evaluate(t, cards, details, requested, raw):
     from .dialogue import approved_fragments
 
     fragments = [t["text"] if item.get("question") else item["description"] for item in requested] + raw
-    prepared = approved_fragments(t, fragments, parallel=True)
+    prepared = approved_fragments(t, fragments, parallel=True, cards=cards)
     if prepared is None:
         return False
     conditions = [item | {"description": prepared[i], "id": i + 1} for i, item in enumerate(requested)]
@@ -325,7 +323,7 @@ def explain(t, cards, details, question):
         fragments.append(json.dumps(constraints, ensure_ascii=False))
     if t["profile"].get("earliest_departure"):
         fragments.append(t["profile"]["earliest_departure"])
-    safe = approved_fragments(t, fragments, parallel=True)
+    safe = approved_fragments(t, fragments, parallel=True, cards=cards)
     if safe is None:
         return None
     conditions = [item | {"description": safe[i], "id": i + 1} for i, item in enumerate(requested)]

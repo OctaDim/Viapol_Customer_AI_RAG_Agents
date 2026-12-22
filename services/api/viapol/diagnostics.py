@@ -27,7 +27,7 @@ Stage = Literal["intent", "controller", "question", "semantic", "public_reply", 
                 "refresh_programs", "probe_knowledge", "recheck_departure", "handoff_case"]
 Result = Literal[
     "success", "received", "fallback", "unconfigured", "cancelled", "approved", "controller_refused",
-    "invalid_output", "timeout", "rate_limit", "provider_unavailable", "invalid_json", "network_error",
+    "invalid_output", "timeout", "rate_limit", "provider_unavailable", "provider_rejected", "invalid_json", "network_error",
     "schema_rejected", "business_rejected", "tool_rejected", "question_rejected", "missing_field",
     "extra_field", "wrong_type", "invalid_value", "question_repeated", "known_parameter", "no_novelty",
     "unnecessary_question", "local_failure", "controller_timeout", "mandatory_conflict", "unconfirmed",
