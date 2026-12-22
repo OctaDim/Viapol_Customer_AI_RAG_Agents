@@ -55,12 +55,8 @@ class Assessment(MCPModel):
 
 def wishes(t):
     p = t["profile"]
-    active = [row.model_dump(include={"description", "kind", "priority"})
-              for row in preferences.conditions(p) if row.active]
-    for interest in p.get("interests", []):
-        active.append({"description": interest, "kind": "preferred"})
-    if accommodation := p.get("accommodation"):
-        active.append({"description": accommodation, "kind": "preferred"})
+    active = [row.model_dump(include={"description", "public_description", "kind", "priority"}, exclude_none=True)
+              | {"condition_id": row.id} for row in preferences.conditions(p) if row.active]
     if "program" in t.get("requested_results", []):
         active.append({"description": "Вопрос о программе" if t["lang"] == "ru" else "Program question",
                        "kind": "preferred", "question": True})
@@ -157,7 +153,8 @@ def evaluate(t, cards, details, requested, raw):
     prepared = approved_fragments(t, fragments, parallel=True, cards=cards)
     if prepared is None:
         return False
-    conditions = [item | {"description": prepared[i], "id": i + 1} for i, item in enumerate(requested)]
+    conditions = [{key: item[key] for key in ("kind", "priority", "destination", "question") if key in item}
+                  | {"description": prepared[i], "id": i + 1} for i, item in enumerate(requested)]
     candidates = [{"ref": token_hex(5), "evidence": prepared[len(conditions) + i]}
                   for i in range(len(cards))]
     content = json.dumps({"language": t["lang"], "conditions": conditions, "candidates": numbered(candidates)},
@@ -170,9 +167,10 @@ def evaluate(t, cards, details, requested, raw):
         rows = Assessment.model_validate_json(answer, strict=True).results
         checked = check_matrix(rows, candidates, conditions)
         wording = [row.answer for row in rows if row.answer]
-        if wording and (not all(valid_wording(t, phrase) for phrase in wording)
-                        or approved_fragments(t, wording, parallel=True) != wording
-                        or not verify(t, conditions, candidates, checked)):
+        labels = any(item.get("condition_id") for item in requested)
+        if ((wording and (not all(valid_wording(t, phrase) for phrase in wording)
+                          or approved_fragments(t, wording, parallel=True) != wording))
+                or ((labels or wording) and not verify(t, conditions, candidates, checked))):
             rejected = True
             raise UnsupportedClaim()
         return checked
@@ -192,8 +190,9 @@ def evaluate(t, cards, details, requested, raw):
         card["matches"] = []
         for item in conditions:
             row = matrix[candidate["ref"]][item["id"]]
-            if item.get("question"):
-                item = item | {"description": requested[item["id"] - 1]["description"]}
+            original = requested[item["id"] - 1]
+            if item.get("question") or item["description"] == original["description"]:
+                item = original | {"id": item["id"]}
             card["matches"].append(item | {
                 "status": row.status, "quote": row.quote, "source": data["source"],
                 "answer": row.answer,
@@ -248,17 +247,19 @@ def shortlist(t, cards, details, requested):
 
 
 def condition_label(item, lang):
-    if "<" in item["description"]:
-        return "Обезличенное пожелание" if lang == "ru" else "Redacted preference"
+    text = item.get("public_description") or item["description"]
+    if not preferences.passes_public_text_filter(text):
+        return ""
     if item["kind"] == "forbidden":
-        return ("Исключить " if lang == "ru" else "Avoid ") + item["description"]
-    return item["description"]
+        return ("Исключить " if lang == "ru" else "Avoid ") + text
+    return text
 
 
 def unresolved(cards, lang):
     return list(dict.fromkeys(
-        condition_label(item, lang) for card in cards for item in card.get("matches", [])
+        label for card in cards for item in card.get("matches", [])
         if item["kind"] != "preferred" and item["status"] in {"unknown", "partial"}
+        and (label := condition_label(item, lang))
     ))
 
 
@@ -267,9 +268,10 @@ def lines(card, lang):
         yield "Альтернатива вне бюджета" if lang == "ru" else "Alternative over budget"
     for item in card.get("matches", []):
         label = LABELS[item["status"]][lang == "en"]
-        condition = condition_label(item, lang)
+        if not (condition := condition_label(item, lang)):
+            continue
         detail = item.get("answer") or item["quote"]
-        if "<" in detail or len(detail) > 600 or (lang == "en" and re.search("[а-яё]", detail, re.IGNORECASE)):
+        if not preferences.passes_public_text_filter(detail) or len(detail) > 600 or (lang == "en" and re.search("[а-яё]", detail, re.IGNORECASE)):
             detail = ""
         yield f"{label} — {condition}" + (f" · {detail}" if detail else "")
     if any(row["cached"] for row in card.get("matches", [])):
@@ -334,6 +336,9 @@ may express uncertainty, but must never turn an omitted fact into a negative ass
 Return JSON {"supported":true} only if every claim follows from that source, addresses the question in
 the specified language and preserves qualifications, negations, exclusions and uncertainty.
 Check every statement separately and also check their consistency and coverage as a whole.
+Check every status against the condition including rows without an answer. Confirmed for
+forbidden means explicit avoidance. Unknown requires no support. Reject duplicate findings.
+A public_description must preserve the complete practical need, polarity and obligation.
 If rejected, return supported false and an exhaustive issues array. Identify each affected
 statement by its ref, condition, part and reason: source_conflict, unsupported_claim,
 incomplete_answer, promise, lost_condition, wrong_program or unconfirmed.
@@ -539,7 +544,7 @@ def render_parts(matrix):
 
 
 def valid_wording(t, phrase):
-    return ("://" not in phrase and bool(phrase.strip())
+    return (preferences.passes_public_text_filter(phrase)
             and (t["lang"] == "ru") == bool(re.search("[а-яё]", phrase, re.IGNORECASE)))
 
 

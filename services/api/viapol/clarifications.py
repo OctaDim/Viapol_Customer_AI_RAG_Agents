@@ -65,7 +65,7 @@ def rejection(turn, proposal):
     question = proposal.question
     profile = turn["profile"]
     combined = " ".join([question, *proposal.missing])
-    if (not question.endswith("?") or "\n" in question or re.search(r"[.!;]\s", SALUTATION.sub("", question))
+    if (not preferences.passes_public_text_filter(question) or not question.endswith("?") or re.search(r"[.!;]\s", SALUTATION.sub("", question))
             or FORBIDDEN.search(combined)
             or (turn["lang"] == "ru") != bool(re.search("[а-яё]", question, re.IGNORECASE))):
         return "question_rejected"

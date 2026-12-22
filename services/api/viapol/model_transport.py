@@ -64,11 +64,13 @@ def output_format(instruction):
         clarifications,
         knowledge,
         telegram_intent,
+        wish_review,
     )
 
     schema = {
         telegram_intent.INSTRUCTION: telegram_intent.Interpretation,
         clarifications.INSTRUCTION: clarifications.Proposal,
+        wish_review.REVIEW: wish_review.Review,
         assessment.MATCH: assessment.Assessment,
         assessment.EXPLAIN: assessment.Answers,
         assessment.CHECK_QUESTION: assessment.Verdict,

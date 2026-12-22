@@ -23,6 +23,7 @@ from . import (
     catalog_progress,
     dialogue,
     ingress,
+    preferences,
     pricing,
     programs,
     reply_stream,
@@ -207,7 +208,8 @@ def known_program_context(db, context):
 def language(body: InterfaceLanguage, key: BrowserKey):
     with store.connect() as db:
         case = case_for(db, key, body.case, lock=True)
-        db.execute("UPDATE cases SET lang=%s WHERE id=%s", (body.lang, case["id"]))
+        if body.lang != case["lang"]:
+            db.execute("UPDATE cases SET lang=%s WHERE id=%s", (body.lang, case["id"]))
     return body
 
 
@@ -236,7 +238,6 @@ def send(body: Input, background: BackgroundTasks, key: BrowserKey):
         else:
             hint = routing.language_hint(body.text.strip())
             context = known_program_context(db, body.context) if not hint and case["origin_channel"] == "widget" else None
-            # A retried offline message carries its original UI language in the receipt.
             ingress.accept_web(db, case, body.text.strip(), case["lang"], context,
                                operation=body.operation, identity=key.identity)
     if new:
@@ -271,11 +272,15 @@ def settings(cfg):
 
 
 def cards(state, show_website, lang="ru"):
-    return [{k: card[k] for k in ("key", "title", "route", "date", "seats", "photo",
+    result = [{k: card[k] for k in ("key", "title", "route", "date", "seats", "photo",
                                 "cached", "checked", "duration_days", "duration_minutes", "end_time", "departure_city", "start_time", "url", "cost_estimate",
                                 "party_availability", "advantages", "after_cards") if k in card}
             | {"start_time": programs.start_time(card), "seats": programs.availability(card.get("seats"), lang), "website_enabled": show_website, "price": pricing.visible_price(card, lang)}
             for card in state.get("options", [])]
+    for card in result:
+        if "advantages" in card:
+            card["advantages"] = list(dict.fromkeys(filter(preferences.passes_public_text_filter, card["advantages"])))
+    return result
 
 
 @router.get("/history", response_model=History)

@@ -57,6 +57,11 @@ def test_evaluate_every_departure_before_shortlisting(monkeypatch, mode, caplog)
 
     def model(body):
         payload = json.loads(body["messages"][-1]["content"])
+        if "claims" in payload:
+            return json.dumps({"supported": True})
+        if "registry" in payload:
+            assert payload["registry"][0]["kind"] == "forbidden"
+            return json.dumps({"supported": True, "duplicates": []})
         if "candidates" not in payload:
             return json.dumps(proposal)
         assert "viapol.by" not in str(payload)
@@ -130,6 +135,11 @@ def test_match_sources_survive_publication(client, tools, monkeypatch, channel):
               {"op": "add", "kind": "required", "description": "Место для отдыха"}]
 
     def respond(role, payload):
+        if "claims" in payload:
+            return {"supported": True}
+        if "registry" in payload:
+            assert len(payload["registry"]) == 2
+            return {"supported": True, "duplicates": []}
         if "candidates" in payload:
             candidate, = payload["candidates"]
             assert len(payload["conditions"]) == 2

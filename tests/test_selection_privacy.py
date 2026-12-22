@@ -158,3 +158,33 @@ def test_financial_identifiers_and_private_login_in_history(recognizers):
     safe = privacy.prepare_fragment(text, "ru", 5, recognizers, dialogue.ROUTES)
     assert not any(value in safe for value in ("sample_user", "TEST", "ABCD", "432"))
     assert "07:40, не позже, бюджет 220 BYN" in safe
+
+
+@pytest.mark.parametrize("lang,text,need", [
+    ("ru", "Диагноз: артрит, исключите лестницы", "лестницы"),
+    ("en", "Diagnosed with arthritis, please avoid stairs", "stairs"),
+])
+@pytest.mark.parametrize("reserve,block", [(False, False), (True, False), (False, True)])
+def test_real_recognizers_and_review_of_practical_condition(monkeypatch, recognizers, lang, text, need, reserve, block):
+    from services.api.viapol import turn_limits
+
+    t = turn(lang)
+    t.update(profile={}, text=text, model_messages=[(text, datetime.now(UTC))], message_id=1)
+    def model(body):
+        if "registry" in json.loads(body["messages"][-1]["content"]):
+            return json.dumps({"supported": True, "duplicates": []})
+        return json.dumps({"intent": "plan", "condition_edits": [
+            {"op": "add", "description": need, "public_description": need, "kind": "forbidden"}]})
+    def guard(body):
+        return "BLOCK" if block and body["messages"][-1]["content"] == need else "SAFE"
+    with provider(monkeypatch, verdict=guard, primary_ok=not reserve, answer=model) as calls, turn_limits.scope(t["cfg"]):
+        result = dialogue.interpret_telegram(t)
+    for _, _, body in calls:
+        payload = body["messages"][-1]["content"].lower()
+        assert "артрит" not in payload and "arthritis" not in payload
+    if block:
+        assert calls[-1][2]["model"] == "privacy" and result["intent"] == "model_unavailable"
+        assert not result["profile"].get("conditions")
+    else:
+        assert result["profile"]["conditions"][0]["public_description"] == need
+        assert calls[-1][2]["model"] == ("reserve" if reserve else "dialogue")

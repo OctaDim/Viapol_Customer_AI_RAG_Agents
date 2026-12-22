@@ -261,7 +261,12 @@ def test_multiple_needs_and_contact_only_after_a_substantive_reply(client, tools
          "clarification": {"missing": ["dates"], "question": question}},
         {"intent": "plan", "date_options": [{"start": DAY, "end": DAY}]},
     ])
-    install(monkeypatch, lambda *_: next(responses, None))
+    def decide(role, payload):
+        if "registry" in payload:
+            assert len(payload["registry"]) == 2
+            return {"supported": True, "duplicates": []}
+        return next(responses, None)
+    install(monkeypatch, decide)
     monkeypatch.setattr(domain_mcp, "catalog_for_period", lambda query: observation())
     send(1, ", ".join(needs))
     profile, answers = state(ident)

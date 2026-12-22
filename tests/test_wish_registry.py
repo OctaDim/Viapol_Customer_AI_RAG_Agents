@@ -1,0 +1,243 @@
+"""AE186–187. Stable trip conditions and checked public wording."""
+import json
+from datetime import date
+
+import pytest
+from psycopg.types.json import Jsonb
+
+from services.api.viapol import (
+    assessment,
+    case_context,
+    preferences,
+    store,
+    telegram_intent,
+)
+from tests.test_case_context import client as client  # noqa: PLC0414
+from tests.test_case_context import tools as tools  # noqa: PLC0414
+from tests.test_contextual_questions import install, state
+from tests.test_dialogue_graph import channel_session
+
+
+def apply(profile, message, *edits, **extra):
+    return telegram_intent.apply(json.dumps({"intent": "plan", "condition_edits": edits, **extra}),
+                                 profile, date.today(), {}, message_id=message)
+
+
+def test_revision_keeps_identity_and_original_and_does_not_weaken():
+    first = {"op": "add", "kind": "preferred", "description": "вывески"}
+    source = apply({}, 8, first)["profile"]
+    change = {"op": "replace", "target": 1, "kind": "required", "description": "старые вывески"}
+    saved = apply(source, 9, change)["profile"]
+    [row] = preferences.conditions(saved)
+    assert row.id == 1 and row.created_by == 8 and row.changed_by == 9
+    assert row.kind == "required" and row.history[-1].description == "вывески"
+    assert apply(saved, 9, change)["profile"] == saved
+    assert apply(saved, 10, change | {"kind": "preferred"}) is None
+    assert apply(saved, 11, change | {"kind": "preferred", "explicit_relaxation": True})
+    assert case_context.project(saved).profile() == saved
+    assert source["conditions"][0]["kind"] == "preferred"
+
+
+def test_legacy_repetitions_and_independent_wishes_use_one_registry():
+    old = {"interests": ["мастер за работой"], "special_conditions": "увидеть гончара"}
+    new = apply(old, 10, {"op": "add", "kind": "required", "description": "слепить чашку"})["profile"]
+    preferences.reconcile(new, [{"keep": 1, "aliases": [2]}], 10)
+    assert len(assessment.wishes({"profile": new})) == 2
+    removed = apply(new, 11, {"op": "remove", "target": 1})["profile"]
+    [wish] = assessment.wishes({"profile": removed})
+    assert wish["description"] == "слепить чашку" and wish["condition_id"] == 3
+    assert [r.id for r in preferences.conditions(removed) if not r.active] == [1, 2]
+    assert "interests" not in removed
+    with pytest.raises(ValueError):
+        preferences.reconcile(removed, [{"keep": 3, "aliases": [98]}], 12)
+
+
+@pytest.mark.parametrize("status", ("confirmed", "partial", "contradicted", "unknown"))
+def test_public_practical_meaning_and_no_internal_labels(status):
+    row = {"description": "подъём", "public_description": "подъём по лестницам", "kind": "forbidden",
+           "status": status, "quote": "", "cached": False}
+    [line] = assessment.lines({"matches": [row]}, "ru")
+    assert "Исключить подъём по лестницам" in line
+    for text in ("<данные>", "Обезличенное пожелание", "condition_id: 100", "диагноз: тест"):
+        bad = row | {"public_description": text, "description": text}
+        assert not list(assessment.lines({"matches": [bad]}, "ru"))
+        assert not assessment.unresolved([{"matches": [bad]}], "ru")
+
+
+@pytest.mark.parametrize("repair", [False, True])
+def test_repair_before_publication_or_ask_without_losing_source(client, tools, monkeypatch, repair):
+    ident, send = channel_session(client, "pwa", "ru")
+    calls = []
+    def respond(role, payload):
+        if "registry" in payload:
+            assert "данные" not in str(payload["registry"])
+            return {"supported": True, "duplicates": []}
+        calls.append(payload)
+        public = "подъём по лестницам" if repair and len(calls) > 1 else "Обезличенное пожелание"
+        return {"intent": "clarify", "condition_edits": [{"op": "add", "description": "лестницы",
+                "kind": "forbidden", "public_description": public}],
+                "clarification": {"missing": ["day"], "question": "Какой день удобен?"}}
+    install(monkeypatch, respond)
+    send(1, "Исключите лестницы, диагноз: тест.")
+    p, answers = state(ident)
+    assert len(calls) >= 2 and "correction" in calls[1]
+    assert "Обезличенное" not in str(answers) and "диагноз" not in str(answers)
+    if repair:
+        [row] = preferences.conditions(p)
+        assert row.public_description == "подъём по лестницам" and row.created_by
+    else:
+        assert "важно" in answers[-1] and p["unresolved_condition"]
+        assert not p.get("options") and not p.get("contact_offered")
+
+
+def test_semantic_duplicate_removal_with_existing_case(client, tools, monkeypatch):
+    ident, send = channel_session(client, "widget", "ru")
+    with store.connect() as db:
+        db.execute("UPDATE cases SET state=%s WHERE id=%s", (Jsonb({"conditions": [
+            {"id": i, "description": label, "kind": "required", "source": "legacy"}
+            for i, label in enumerate(["старые вывески", "historic shop signs", "без шума"], 1)
+        ]}), ident))
+    checks = []
+    def respond(role, payload):
+        if "registry" in payload:
+            checks.append(payload["registry"])
+            return {"supported": True, "duplicates": [{"keep": 1, "aliases": [2]}]}
+        return {"intent": "clarify", "condition_edits": [{"op": "remove", "target": 3}],
+                "clarification": {"missing": ["day"], "question": "Какой день удобен?"}}
+    install(monkeypatch, respond)
+    send(1, "Шум больше не мешает, интерес к старым вывескам остаётся")
+    p, _ = state(ident)
+    assert len(checks) == 1 and len(assessment.wishes({"profile": p})) == 1
+    assert p["special_conditions"] == "старые вывески"
+    assert preferences.conditions(p)[1].alias_of == 1
+
+
+def test_old_masked_condition_can_be_repaired_in_place():
+    source = {"special_conditions": "Без <данные>"}
+    proposal = {"op": "replace", "target": 1, "description": "без лестниц", "kind": "required"}
+    saved = apply(source, 10, proposal)["profile"]
+    assert saved["special_conditions"] == "без лестниц"
+    assert preferences.conditions(saved)[0].history[0].description == source["special_conditions"]
+
+
+def test_reopening_legacy_card_suppresses_internal_and_repeated_advantages():
+    from services.api.viapol import web
+
+    label = "Подтверждено — прогулка в парке"
+    state = {"options": [{"key": "1", "price": "100 BYN", "advantages": [label, "Неизвестно — Обезличенное пожелание",
+                                                      label, "Исключить <данные>"]}]}
+    assert web.cards(state, False)[0]["advantages"] == [label]
+
+
+def test_removed_legacy_alias_also_removes_canonical():
+    source = {"special_conditions": "вывески", "interests": ["old signs"]}
+    saved = apply(source, 10, {"op": "remove", "target": 2})["profile"]
+    preferences.reconcile(saved, [{"keep": 1, "aliases": [2]}], 10)
+    assert not assessment.wishes({"profile": saved})
+
+
+def test_reject_ambiguous_edit_without_changing_pending_need(client, tools, monkeypatch):
+    ident, send = channel_session(client, "pwa", "ru")
+    with store.connect() as db:
+        db.execute("UPDATE cases SET state=%s WHERE id=%s", (Jsonb({"special_conditions": "без лестниц"}), ident))
+    def respond(role, data):
+        if "registry" in data:
+            return {"supported": False, "clarify": True, "duplicates": []}
+        return {"intent": "plan", "condition_edits": [{"op": "remove", "target": 1}]}
+    install(monkeypatch, respond)
+    send(1, "Возможно, лестницы уже не помешают")
+    p, replies = state(ident)
+    assert p["special_conditions"] == "без лестниц" and p["unresolved_condition"]
+    assert len(replies) == 1 and replies[0].endswith("?")
+
+
+def test_public_match_cannot_claim_participation_from_observation(monkeypatch):
+    from services.api.viapol import dialogue
+    from tests.test_dialogue_graph import DAY, STAMP, URL
+
+    monkeypatch.setattr(dialogue, "approved_fragments", lambda t, fields, **kw: fields)
+    requests = []
+    def answer(cfg, role, instruction, content):
+        payload = json.loads(content)
+        requests.append(instruction)
+        if instruction == assessment.VERIFY:
+            return json.dumps({"supported": False})
+        return json.dumps({"results": [{"ref": payload["candidates"][0]["ref"], "condition": 1,
+                           "status": "confirmed", "quote": 1}]})
+    monkeypatch.setattr(dialogue, "_call_model", answer)
+    card = {"url": URL, "date": DAY}
+    observation = {URL: {"source": URL, "checked_at": STAMP, "cached": False}}
+    turn = {"lang": "ru", "cfg": store.local_defaults(include_local=False)}
+    needed = [{"description": "Лепить самому", "condition_id": 1, "kind": "required"}]
+    assert assessment.evaluate(turn, [card], observation, needed, ["Мастер показывает, как лепят из глины."])
+    assert assessment.VERIFY in requests
+    assert card["matches"][0]["status"] == "unknown"
+
+
+def test_repetition_preserves_current_matches_but_change_invalidates_them():
+    from services.api.viapol import ingress
+
+    source = apply({}, 1, {"op": "add", "kind": "required", "description": "наблюдать за гончаром"})["profile"]
+    source["options"] = [{"key": "a", "matches": [{"status": "confirmed", "condition_id": 1}],
+                          "advantages": ["Подтверждено — наблюдение"]}]
+    repeat = apply(source, 2, {"op": "repeat", "target": 1})["profile"]
+    assert repeat["options"] == source["options"]
+    assert not ingress.preferences_changed(source, repeat)
+    replaced = apply(repeat, 3, {"op": "replace", "kind": "required", "target": 1,
+                                 "description": "самому работать за кругом"})["profile"]
+    assert ingress.preferences_changed(repeat, replaced)
+    assert replaced["options"] == [{"key": "a"}] and source["options"][0]["matches"]
+
+
+def test_reviewed_match_binds_condition_and_evidence(client, tools, monkeypatch):
+    from services.api.viapol import domain_mcp
+    from tests.test_dialogue_graph import DAY, STAMP, URL, observation
+
+    ident, send = channel_session(client, "telegram", "ru")
+    proof = "Мастер показывает, как лепить из глины."
+    need = "Самому лепить из глины"
+    checked = []
+    def propose(role, payload):
+        if "registry" in payload:
+            return {"supported": True, "duplicates": []}
+        if "claims" in payload:
+            [claim] = payload["claims"]
+            [condition] = payload["conditions"]
+            [statement] = claim["statements"]
+            checked.append((condition["description"], condition["kind"], statement["status"],
+                            statement["quote"], claim["evidence"]))
+            return {"supported": False}
+        if "candidates" in payload:
+            return {"results": [{"ref": payload["candidates"][0]["ref"], "condition": 1,
+                                 "status": "confirmed", "quote": 1}]}
+        return {"intent": "plan", "people": 1, "date_options": [{"start": DAY, "end": DAY}],
+                "condition_edits": [{"op": "add", "description": need, "kind": "required"}]}
+    install(monkeypatch, propose)
+    monkeypatch.setattr(domain_mcp, "catalog_for_period", lambda query: observation())
+    monkeypatch.setattr(domain_mcp, "published_program", lambda query: domain_mcp.ProgramObservation.model_validate({
+        "source": URL, "checked_at": STAMP, "cached": False,
+        "data": {"title": "Мастерская", "description": [proof], "included": []}}))
+    send(1, "Хочу сам лепить из глины, еду один " + DAY)
+    assert checked and all(item == (need, "required", "confirmed", proof, proof) for item in checked)
+    profile, replies = state(ident)
+    assert profile["options"][0]["matches"][0]["status"] == "unknown"
+    assert "Подтверждено" not in str(replies)
+
+
+def test_assessment_cannot_forward_unscreened_presentation_metadata(monkeypatch):
+    from services.api.viapol import dialogue
+    from tests.test_dialogue_graph import DAY, STAMP, URL
+
+    condition = {"kind": "preferred", "description": "прогулка", "condition_id": 7,
+                 "public_description": "закрытая метка"}
+    sent = []
+    def approve(turn, fields, **kwargs):
+        return [value.replace("закрытая метка", "<данные>") for value in fields]
+    def model(cfg, role, instruction, content):
+        sent.append(content)
+    monkeypatch.setattr(dialogue, "approved_fragments", approve)
+    monkeypatch.setattr(dialogue, "_call_model", model)
+    assessment.evaluate({"lang": "ru", "cfg": store.local_defaults(include_local=False)},
+                        [{"url": URL, "date": DAY}], {URL: {"checked_at": STAMP}},
+                        [condition], ["Прогулка по парку."])
+    assert all("закрытая метка" not in text for text in sent)

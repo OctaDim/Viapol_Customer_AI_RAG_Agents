@@ -17,6 +17,7 @@ from . import (
     failure_cycles,
     handoff_mcp,
     knowledge,
+    preferences,
     reply_stream,
     routing,
     source_mcp,
@@ -27,7 +28,7 @@ from . import (
 
 SEARCH_FIELDS = ("route", "start", "end", "date_options", "people", "party_sizes",
                  "adults", "children", "budget", "duration_days", "interests", "priority", "accommodation",
-                 "departure_city", "special_conditions", "conditions", "earliest_departure")
+                 "departure_city", "special_conditions", "earliest_departure")
 PUBLISHED_LISTS = ("options", "previous_options")
 
 
@@ -292,7 +293,9 @@ def assistant_free_form(case, item):
 
 
 def preferences_changed(before, after):
-    return any(before.get(key) != after.get(key) for key in SEARCH_FIELDS)
+    return (any(before.get(key) != after.get(key) for key in SEARCH_FIELDS)
+            or preferences.active_requirements(preferences.conditions(before))
+            != preferences.active_requirements(preferences.conditions(after)))
 
 
 def increase_selection_version(db, case):
@@ -584,7 +587,7 @@ def execute_dialogue(item, case, cfg, deferred, retry):
     if use_context and not earlier and item["work_text"] == "/staff":
         # Direct contact needs no profile read. The handoff tool retains it under lock.
         context = case | {"state": {}, "booking": None,
-                          "lang": case["state"].get("communication_lang", case["lang"])}
+                          "lang": routing.communication_language(case)}
     elif use_context:
         sections = ["preferences", "current_selection", "previous_selection", "chosen_departure",
                     "pending_questions", "case_mode"]

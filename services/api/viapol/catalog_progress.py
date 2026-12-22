@@ -191,24 +191,23 @@ def report(db, case, item, phase):
               phase in UPDATES, list(UPDATES))).fetchone()
         if not active:
             return
-        channels = db.execute("""
+        channel = db.execute("""
             SELECT h.identity,c.lang FROM channels h JOIN cases c ON c.id=h.case_id
             WHERE h.kind='telegram' AND c.id=%s AND c.origin_channel='telegram' AND c.origin_identity=h.identity
-        """, (case["id"],)).fetchall()
-        if not channels:
+        """, (case["id"],)).fetchone()
+        if not channel:
             return
         commands = _status_commands(db, case["id"], item["attempt_id"])
         existing = {command["target"]: command for command in commands}
         context = {"bot": item["bot"], "seq": item["seq"], "attempt": str(item["attempt_id"]),
-                   "phase": phase, "lang": channels[0]["lang"]}
-        for channel in channels:
-            target = int(channel["identity"])
-            if command := existing.get(target):
-                _queue_change(db, command, command["args"][MARKER] | {"lang": channel["lang"]}, phase)
-            else:
-                routing.queue(db, "public", target, "sendMessage", {
-                    "text": UPDATES.get(phase, LABELS)[channel["lang"]], MARKER: context,
-                }, case["id"])
+                   "phase": phase, "lang": channel["lang"]}
+        target = int(channel["identity"])
+        if command := existing.get(target):
+            _queue_change(db, command, command["args"][MARKER] | {"lang": channel["lang"]}, phase)
+        else:
+            routing.queue(db, "public", target, "sendMessage", {
+                "text": UPDATES.get(phase, LABELS)[channel["lang"]], MARKER: context,
+            }, case["id"])
 
 
 def finish(db, item):

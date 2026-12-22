@@ -33,6 +33,7 @@ from . import (
     telegram_intent,
     tour_choice,
     turn_limits,
+    wish_review,
 )
 from .diagnostics import record as _record
 
@@ -369,9 +370,13 @@ def interpret_telegram(t):
               "duration_days", "interests", "priority", "accommodation", "departure_city", "special_conditions",
               "awaiting_people", "pending_clarification", "earliest_departure")
     remembered = {field: profile[field] for field in fields if field in profile}
-    if profile.get("conditions") or profile.get("special_conditions"):
+    if profile.get("unresolved_condition"):
+        remembered["practical_need_pending"] = True
+    if rows := preferences.conditions(profile):
+        for duplicate in ("special_conditions", "interests", "accommodation"):
+            remembered.pop(duplicate, None)
         remembered["conditions"] = [row.model_dump(include={"id", "description", "kind", "priority"})
-                                    for row in preferences.conditions(profile) if row.active]
+                                    for row in rows if row.active]
     if profile.get("tour_choice"):
         remembered["tour_choice"] = profile["tour_choice"]
     if profile.get("chosen"):
@@ -419,6 +424,7 @@ def interpret_telegram(t):
         if source_mcp.enabled():
             request["available_tools"] = catalog_workflow.definitions(t)
         content = json.dumps(request, ensure_ascii=False)
+        unclear = None
         for candidate in turn_limits.candidates(_call_model, t["cfg"], "intent", telegram_intent.INSTRUCTION, content,
                                                 check=case_context.check_active):
             role, answer = candidate.role, candidate.text
@@ -430,6 +436,18 @@ def interpret_telegram(t):
                     answer, profile, dates[-1], ROUTES, independent_profile=t.get("published_profile"),
                     contact=callback_contact, rejection=rejection, message_id=t.get("message_id"), feedback=feedback,
                     definitions=request.get("available_tools", []))):
+                outcome = wish_review.review(t, result, prepared, approved_fragments)
+                if outcome != "ok":
+                    _record("intent", model, started, "lost_condition", role=role)
+                    if outcome == "blocked":
+                        return {"profile": profile, "intent": "model_unavailable"}
+                    unclear = result.get("lang", t["lang"])
+                    if outcome == "clarify":
+                        break
+                    candidate.rejection = "lost_condition"
+                    candidate.feedback = {"field": "condition_edits", "reason": "lost_condition",
+                                          "expected": "safe practical label preserving meaning and obligation"}
+                    continue
                 _record("intent", model, started, "success", role=role)
                 for title, reference in aliases.items():
                     if result.get("program_name") == reference and any(reference in part for part in prepared):
@@ -470,7 +488,14 @@ def interpret_telegram(t):
                 _record("intent", model, started, code, role=role)
                 candidate.rejection = code
                 candidate.feedback = feedback
+                if feedback.get("field") in {"condition_edits", "special_conditions", "interests", "accommodation"}:
+                    unclear = t["lang"]
         budget = turn_limits.active.get()
+        if unclear and not (budget and budget.privacy_blocked):
+            pending = profile | {"communication_lang": unclear}
+            if t.get("message_id"):
+                pending["unresolved_condition"] = t["message_id"]
+            return {"profile": pending, "lang": unclear, "intent": "practical_need"}
         if budget and budget.model_refused:
             _record("graph", "", budget.started, "limit_reached")
     return {"profile": profile, "intent": "model_unavailable"}
@@ -1151,13 +1176,17 @@ def build_graph(db, *, on_interpretation=None, on_reply=None):
     graph.add_node('resume_assistant', lambda t: {
         "asks_tourist": True, "reply": tr(t, "Какую поездку хотите подобрать или обсудить?", "Which trip would you like to plan or discuss?")})
     graph.add_node('model_clarification',model_clarification)
+    graph.add_node("practical_need", lambda t: {
+        "asks_tourist": True, "substantive": False,
+        "reply": tr(t, "Что для вас важно предусмотреть или исключить во время поездки?",
+                    "What should we make sure to include or avoid on the trip?")})
     graph.add_node('model_unavailable', unavailable_reply)
     graph.add_node('staff_question', staff_question)
     graph.add_node('staff',lambda t:{'handoff':True,'reply':tr(t,'Передаю вашу просьбу сотруднику Виаполя.','I’m passing your request to Viapol staff.')})
     graph.add_node('compare',lambda t:questions.compare(db,t))
     graph.add_conditional_edges('make_plan', lambda t: t['agenda'].next_step,
                                 {k:k for k in ('clarify','choose','retired_selection','tour_choice','fare_decision','staff','compare','program','program_availability','company','related',
-                                               'model_clarification','resume_assistant','staff_question','model_unavailable')})
+                                               'model_clarification','resume_assistant','staff_question','practical_need','model_unavailable')})
     final = 'finalize'
     if on_reply is not None:
         graph.add_node("public_reply", lambda t: stream_public_reply(t, on_reply))
@@ -1170,6 +1199,6 @@ def build_graph(db, *, on_interpretation=None, on_reply=None):
     graph.add_conditional_edges("program", lambda t: "dispatch" if t["agenda"].next_step == "dispatch"
                                 else "clarify" if t.get("continue_search") else final)
     for node in ('search','choose','retired_selection','tour_choice','fare_decision','staff','compare','company','model_clarification','resume_assistant','staff_question',
-                 'model_unavailable'):
+                 'practical_need','model_unavailable'):
         graph.add_edge(node, final)
     return _PrivateGraph(graph.compile())

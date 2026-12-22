@@ -60,7 +60,7 @@ class Interpretation(BaseModel):
     priority: Literal["program", "budget"] | None = None
     accommodation: TravelPreference | None = None
     departure_city: TravelPreference | None = None
-    special_conditions: TravelPreference | None = None
+    special_conditions: TravelPreference | list[TravelPreference] | None = None
     condition_edits: list[preferences.Edit] = Field(default_factory=list)
     clear: list[preferences.ClearField] = Field(default_factory=list)
     same_search: bool | None = None
@@ -74,7 +74,10 @@ class Interpretation(BaseModel):
     @classmethod
     def normalize_conditions(cls, value):
         if isinstance(value, list):
-            return ", ".join(Conditions.validate_python(value, strict=True))
+            values = Conditions.validate_python(value, strict=True)
+            if len(", ".join(values)) > 180:
+                raise ValueError("Condition list too long")
+            return values
         return value
 
 
@@ -160,7 +163,13 @@ activity. Never negate the description twice. Treat a dislike as a preference un
 traveller rules the activity out, then replace that preference. Use the traveller's language. Keep independent preferences separate. For an explicit
 replacement use op replace with target (the existing condition id), description and kind. To remove
 one condition use {"op":"remove","target":1}. Use only active ids from the current search.
-Never weaken a requirement without an explicit request. For a specific cancelled field use clear,
+Use repeat with target for paraphrases or translations of an existing condition.
+Use replace on the same target for a refinement or translated public wording.
+Provide a concise practical public_description in the reply language. Preserve force
+and polarity. For forbidden conditions the API will add the exclusion prefix.
+Never include medical reasons, placeholders or identifying details in either description.
+A diagnosis alone never implies a requirement. Never weaken a requirement without
+an explicit request. Mark explicit_relaxation true only for such a request. For a specific cancelled field use clear,
 an array of field names (e.g. ["duration_days"]). Use date_options to cancel the date restriction.
 Omission or uncertainty preserves the old value. A discussed program is independent of the search
 and the chosen departure. Never treat a comparison count as the party size. Do not promise that these conditions are met.
@@ -243,7 +252,7 @@ def apply(reply, profile, today, routes, *, independent_profile=None, contact=No
         p["budget"] = data.budget.model_dump(mode="json")
     if data.budget_basis and p.get("budget"):
         p["budget"] = p["budget"] | {"basis": data.budget_basis}
-    p.update(data.model_dump(include={"duration_days", "interests", "priority", "accommodation", "departure_city",
+    p.update(data.model_dump(include={"duration_days", "priority", "departure_city",
                                       "earliest_departure"},
                              exclude_none=True))
     date_options = data.date_options

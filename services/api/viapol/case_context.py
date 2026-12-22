@@ -59,6 +59,7 @@ class Preferences(TypedDict, total=False):
 
 
 class Questions(TypedDict, total=False):
+    unresolved_condition: PositiveInt
     communication_lang: Literal["ru", "en"]
     selection_lang: Literal["ru", "en"]
     tour_choice: Record

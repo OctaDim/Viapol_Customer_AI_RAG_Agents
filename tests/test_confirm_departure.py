@@ -287,7 +287,8 @@ def test_interpreted_preferences_survive_a_date_correction():
         f'{{"intent":"plan","date_options":[{{"start":"{NEXT}","end":"{NEXT}"}}]}}',
         first["profile"], date.today(), dialogue.ROUTES,
     )
-    assert correction["profile"] == {
+    assert correction["profile"]["conditions"] == first["profile"]["conditions"]
+    assert {k: v for k, v in correction["profile"].items() if k != "conditions"} == {
         "duration_days": 2, "interests": ["замки"], "accommodation": "гостиница в Минске",
         "start": NEXT, "end": NEXT, "date_options": [{"start": NEXT, "end": NEXT}],
     }

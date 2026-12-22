@@ -1,4 +1,3 @@
-"""Administrator aggregates. Case references stay inside the accumulator."""
 from collections import Counter
 from datetime import date, datetime, time, timedelta
 from statistics import median, quantiles

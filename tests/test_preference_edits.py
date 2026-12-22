@@ -34,7 +34,7 @@ def test_add_replace_remove_individually():
         "без лестниц", "можно присесть"]
     updated = edit(profile, budget={"amount": "100", "currency": "BYN", "basis": "person"})
     assert updated["conditions"] == profile["conditions"]
-    changed = edit(updated, condition_edits=[{"op": "replace", "target": 2, "kind": "preferred",
+    changed = edit(updated, condition_edits=[{"op": "replace", "target": 2, "kind": "preferred", "explicit_relaxation": True,
                                                "description": "частые остановки"}])
     assert changed["special_conditions"] == "без лестниц, частые остановки"
     removed = edit(changed, clear=["duration_days"], condition_edits=[{"op": "remove", "target": 1}])
