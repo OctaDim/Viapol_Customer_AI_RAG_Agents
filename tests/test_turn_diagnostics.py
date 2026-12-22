@@ -400,3 +400,41 @@ def test_failure_notice_uses_interface_language_after_partial_answer(client, ui,
                                       message_id=item["event"]["public_input_id"])
         row = db.execute("SELECT body FROM messages WHERE id=%s", (answer,)).fetchone()
         assert row["body"] == prefix + dialogue.unavailable_text(case)
+
+
+@pytest.mark.parametrize("expires", [False, True])
+def test_cancelled_diagnostic_write_retries_only_rolled_back_sql(client, monkeypatch, expires):
+    from psycopg.errors import QueryCanceled
+
+    from services.api.viapol import diagnostics
+
+    with store.connect() as db:
+        assert ingress.accept(db, "public", update(47, 47, "Хочу на экскурсию"))
+    item = ingress.claim("public", stream="47")
+    with store.connect() as db:
+        diagnostics.begin(db, item)
+    original = diagnostics.append
+    calls = []
+
+    def timeout(db, item, step):
+        slot = original(db, item, step)
+        calls.append(slot)
+        if len(calls) == 1:
+            db.execute("SET LOCAL statement_timeout = 10")
+            db.execute("SELECT pg_sleep(0.2)")
+        return slot
+
+    monkeypatch.setattr(diagnostics, "append", timeout)
+    if expires:
+        monkeypatch.setattr(diagnostics, "available", lambda: 0 if calls else 1)
+    with diagnostics.processing(item, 1):
+        if expires:
+            with pytest.raises(QueryCanceled):
+                diagnostics.Operation("intent", role="primary")
+        else:
+            operation = diagnostics.Operation("intent", role="primary")
+            operation.finish("received")
+    with store.connect() as db:
+        steps = db.execute("SELECT event#>'{diagnostics,attempts,-1,steps}' AS steps FROM inbox").fetchone()["steps"]
+    assert len(calls) == (1 if expires else 2)
+    assert [s["result"] for s in steps] == ([] if expires else ["received"])

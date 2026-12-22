@@ -324,7 +324,8 @@ async def _controllers_approve(settings, check, prepared, parallel):
     return True
 
 
-def approved_fragments(t, fragments, *, replacements=None, parallel=False, aliases=None, cards=()):
+def approved_fragments(t, fragments, *, replacements=None, parallel=False, aliases=None, cards=(),
+                       location_indices=()):
     settings = t["cfg"]
     budget = turn_limits.active.get()
     if budget and (budget.privacy_blocked or not budget.work_seconds()
@@ -345,7 +346,8 @@ def approved_fragments(t, fragments, *, replacements=None, parallel=False, alias
                 redactions = replacements[index] if replacements and index < len(replacements) else None
                 prepared.append(privacy.prepare_fragment(text, t["lang"], t.get("case_id"), settings["privacy"],
                                                          ROUTES, replacements=redactions,
-                                                         titles=titles, aliases=aliases))
+                                                         titles=titles, aliases=aliases,
+                                                         travel_location=index in location_indices))
         except Exception:  # noqa: BLE001 - any local screening failure blocks all external calls
             if budget:
                 budget.block_privacy()

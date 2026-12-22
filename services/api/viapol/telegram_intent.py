@@ -123,10 +123,13 @@ Return only a JSON object. Specify intent: plan, staff, compare, program, progra
 or clarify. Use staff when asked to contact staff or book, program for questions
 about a particular tour or a link (including <ссылка>), move to change an existing
 booking date.
-For a greeting ask a warm, helpful question using clarify. For an undecided traveller
-use plan and request departures to explore real examples, even without dates, group,
-duration, destination or budget. Do the same for a question about typical costs.
-Set declined_clarification true when they decline or cannot answer a planning question.
+For a greeting ask a warm, helpful question about interests using clarify.
+For a traveller who wants examples or typical costs use plan and request
+departures, even without dates, group, duration, destination or budget.
+Set declined_clarification true only when declining or unable to answer a
+specific preceding planning question. General indecision is not a refusal.
+If the preceding question was about logistics but the visitor needs help
+choosing an experience, explore what they would enjoy first.
 Never replace an existing constraint by a suggestion. Do not insist on a group size,
 a date or a budget basis to show examples. Ask a question only when its answer materially
 changes the outcome and no useful options can be shown. Avoid paraphrasing earlier questions.

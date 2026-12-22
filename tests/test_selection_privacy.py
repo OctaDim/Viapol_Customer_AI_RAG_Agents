@@ -217,3 +217,32 @@ def test_real_recognizers_and_review_of_practical_condition(monkeypatch, recogni
     else:
         assert result["profile"]["conditions"][0]["public_description"] == need
         assert calls[-1][2]["model"] == ("reserve" if reserve else "dialogue")
+
+
+@pytest.mark.parametrize("place", ["Дудутки", "Ирина Соколова"])
+def test_wish_review_preserves_public_travel_fields_only(monkeypatch, recognizers, place):
+    from services.api.viapol import assessment, wish_review
+    from tests.test_wish_registry import apply
+
+    t = turn()
+    t["cfg"]["timeouts"]["llm_privacy_controller_seconds"] = 60
+    t.update(message_id=7, model_messages=[("Хотим на прогулку из Минска", None)])
+    result = apply({}, 7, {"op": "add", "kind": "preferred", "description": "прогулка"},
+                   departure_city="Минск", route=place)
+    public = place == "Дудутки"
+    reviews = []
+
+    def review(state, instruction, content, validate):
+        assert public
+        reviews.append(json.loads(content)["locations"])
+        return validate('{"supported":true,"duplicates":[]}')
+
+    monkeypatch.setattr(assessment, "propose", review)
+    with provider(monkeypatch) as calls:
+        outcome = wish_review.review(t, result, ["Хотим на прогулку из Минска"], dialogue.approved_fragments)
+    assert outcome == ("ok" if public else "unsafe_wording")
+    contents = [body["messages"][-1]["content"] for _, _, body in calls]
+    assert all("Ирина" not in value and "Соколова" not in value for value in contents)
+    if public:
+        assert reviews == [{"route": place, "departure_city": "Минск"}]
+        assert place in contents and "Минск" in contents

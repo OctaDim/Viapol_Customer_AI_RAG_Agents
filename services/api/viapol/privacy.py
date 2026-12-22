@@ -100,7 +100,7 @@ _TRAVEL_CONTEXT = re.compile(
 )
 
 
-def _public_entity(text, start, end, kind, routes):
+def _public_entity(text, start, end, kind, routes, *, travel_location=False):
     if kind not in {"LOCATION", "ORGANIZATION", "PERSON", "NRP"}:
         return False
     value = text[start:end].casefold()
@@ -121,7 +121,10 @@ def _public_entity(text, start, end, kind, routes):
     context = text[text.rfind(";", 0, start) + 1:]
     if _PRIVATE_CONTEXT.search(context):
         return False
-    return kind != "PERSON" and bool(_TRAVEL_CONTEXT.search(context))
+    # An isolated structured travel field lacks the surrounding travel words.
+    # Require an exact public name. Never extend this to a clause or person.
+    standalone = travel_location and start == 0 and end == len(text)
+    return kind != "PERSON" and (standalone or bool(_TRAVEL_CONTEXT.search(context)))
 
 
 def entity_spans(text, lang, cfg):
@@ -207,7 +210,8 @@ def _embedded_name(text, start, end, public, document):
                 and name.root.dep_ in {"nmod", "compound"})
 
 
-def prepare_fragment(text, lang, case_id, cfg, public_routes, *, replacements=None, titles=(), aliases=None):
+def prepare_fragment(text, lang, case_id, cfg, public_routes, *, replacements=None, titles=(), aliases=None,
+                     travel_location=False):
     if not isinstance(text, str) or lang not in {"ru", "en"} or type(case_id) is not int or case_id < 1:
         raise UnsafeFragment()
     # Phone detections can start at the group size and swallow the date or part of the next phone.
@@ -240,7 +244,8 @@ def prepare_fragment(text, lang, case_id, cfg, public_routes, *, replacements=No
 
     objects = None
     for start, end, kind in _segmented_entities(text, lang, cfg, sorted(set(boundaries))):
-        if kind == "DATE_TIME" or _public_entity(text, start, end, kind, public_routes):
+        if kind == "DATE_TIME" or _public_entity(text, start, end, kind, public_routes,
+                                                  travel_location=travel_location):
             continue
         if kind in {"PERSON", "ORGANIZATION", "LOCATION", "NRP"}:
             if objects is None:

@@ -8,6 +8,7 @@ from math import ceil
 from time import monotonic
 from typing import Literal, get_args
 
+from psycopg.errors import QueryCanceled
 from psycopg.types.json import Jsonb
 from pydantic import BaseModel, ConfigDict, Field, PositiveInt, ValidationError
 
@@ -151,6 +152,21 @@ def diagnostic_connection():
         yield db
 
 
+def write_progress(write):
+    # PostgreSQL confirms cancellation before the transaction rolls back.
+    # Retry that small transaction once, never the external operation or a
+    # commit with an uncertain outcome (for example, a broken connection).
+    try:
+        with diagnostic_connection() as db:
+            return write(db)
+    except QueryCanceled:
+        left = available()
+        if left is not None and left <= 0:
+            raise
+    with diagnostic_connection() as db:
+        return write(db)
+
+
 def current_step(db, item, phases):
     return db.execute("""
         SELECT event#>>'{diagnostics,attempts,-1,steps,-1,stage}' AS stage
@@ -182,8 +198,7 @@ def record(stage, model, started, result, *, kind="check", role=None):
     if item := _current.get():
         step = Step(kind=kind, stage=stage, result=result, role=role, model=safe_name(model), model_id=identity(model),
                     settings_revision=item["settings_revision"] if role else None, duration=duration, remaining=available(), started=now() - duration)
-        with diagnostic_connection() as db:
-            append(db, item, step)
+        write_progress(lambda db: append(db, item, step))
 
 
 class Operation:
@@ -197,8 +212,7 @@ class Operation:
                          duration=0, result="unknown")
         self.slot = None
         if self.item:
-            with diagnostic_connection() as db:
-                self.slot = append(db, self.item, self.step)
+            self.slot = write_progress(lambda db: append(db, self.item, self.step))
         self.started = monotonic()
 
     def finish(self, result):
@@ -208,12 +222,11 @@ class Operation:
             # A writing MCP operation commits publication before returning its receipt.
             path = ["diagnostics", "attempts", str(self.slot["attempt"]), "steps", str(self.slot["step"])]
             update = Step.model_validate(self.step.model_dump() | {"duration": duration, "result": result})
-            with diagnostic_connection() as db:
-                db.execute("""
+            write_progress(lambda db: db.execute("""
                     UPDATE inbox SET event=jsonb_set(event,%s,%s,false)
                     WHERE bot=%s AND seq=%s AND case_id=%s AND event#>%s=%s
                 """, (path, Jsonb(update.model_dump(exclude_none=True)), self.item["bot"], self.item["seq"],
-                      self.item["case_id"], path, Jsonb(self.step.model_dump(exclude_none=True))))
+                      self.item["case_id"], path, Jsonb(self.step.model_dump(exclude_none=True)))))
 
 
 def action(db, item, result):

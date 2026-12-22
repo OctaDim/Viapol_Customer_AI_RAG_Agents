@@ -147,16 +147,16 @@ class Budget:
             if self.data_deadline is None:
                 self.data_deadline = monotonic() + self.data_duration
                 if self.item:
-                    with diagnostics.diagnostic_connection() as db:
-                        updated = db.execute("""
+                    def start_data(db):
+                        return db.execute("""
                             UPDATE inbox SET event=event || jsonb_build_object('dialogue_data_deadline',
                                 extract(epoch FROM clock_timestamp()) + %s)
                             WHERE bot=%s AND seq=%s AND attempt_id=%s AND attempt_until>clock_timestamp()
                                 AND NOT done AND NOT event ? 'dialogue_data_deadline'
                         """, (max(0.0, self.data_deadline - monotonic()), self.item["bot"],
                               self.item["seq"], self.item["attempt_id"]))
-                        if not updated.rowcount:
-                            raise ValueError("Inactive data phase")
+                    if not diagnostics.write_progress(start_data).rowcount:
+                        raise ValueError("Inactive data phase")
             seconds = min(boundary, self.data_deadline) - monotonic()
         if seconds <= 0:
             self.stop("deadline" if not self.remaining_seconds() else "insufficient_time")
@@ -179,13 +179,12 @@ class Budget:
             return
         usage = Usage(**self.used, proposed=dict(self.proposed), repairs=dict(self.repairs),
                       evidence=sorted(self.observed), blocked=self.privacy_blocked)
-        with diagnostics.diagnostic_connection() as db:
-            updated = db.execute("""
+        updated = diagnostics.write_progress(lambda db: db.execute("""
                 UPDATE inbox SET event=jsonb_set(event,'{dialogue_usage}',%s)
                 WHERE bot=%s AND seq=%s AND attempt_id=%s AND attempt_until>clock_timestamp() AND NOT done
-            """, (Jsonb(usage.model_dump()), self.item["bot"], self.item["seq"], self.item["attempt_id"]))
-            if not updated.rowcount:
-                raise ValueError("Inactive turn")
+            """, (Jsonb(usage.model_dump()), self.item["bot"], self.item["seq"], self.item["attempt_id"])))
+        if not updated.rowcount:
+            raise ValueError("Inactive turn")
 
     def stop(self, reason):
         diagnostics.record("graph", "", monotonic(), reason, kind="action")

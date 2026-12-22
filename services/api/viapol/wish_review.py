@@ -88,9 +88,12 @@ def review(turn, result, prepared, approved_fragments):
     if not all(passes_public_text_filter(text) for text in fields):
         return "unsafe_wording"
     locations = {key: profile.get(key) for key in ("route", "departure_city")}
-    fields.extend(value for value in locations.values() if value and value not in fields)
+    # Keep indices distinct even if a wish happens to match a location.
+    first_location = len(fields)
+    fields.extend(value for value in locations.values() if value)
     lang = result.get("lang", turn["lang"])
-    safe = approved_fragments(turn | {"lang": lang}, fields, parallel=True)
+    safe = approved_fragments(turn | {"lang": lang}, fields, parallel=True,
+                              location_indices=range(first_location, len(fields)))
     if safe is None:
         return "blocked"
     if safe != fields:
