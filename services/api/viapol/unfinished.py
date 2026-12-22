@@ -1,5 +1,3 @@
-"""Logical tourist requests outlive the attempts and delivery receipts of an inbox item."""
-
 from typing import Literal
 
 from psycopg.types.json import Jsonb
@@ -21,6 +19,10 @@ class Work(MCPModel):
     published: list[PositiveInt] = Field(default_factory=list)
     program_url: str | None = None
     topics: list[str] = Field(default_factory=list)
+
+    def advance(self, state: State):
+        self.state = state
+        self.parts = {goal: "completed" if prior == "completed" else state for goal, prior in self.parts.items()}
 
 
 class Pending(MCPModel):
@@ -49,8 +51,7 @@ def accepted_search(case, item):
 def transition(db, item, state):
     if raw := item["event"].get("work"):
         work = Work.model_validate(raw)
-        work.state = state
-        work.parts = {goal: "completed" if status == "completed" else state for goal, status in work.parts.items()}
+        work.advance(state)
         save(db, item, work)
 
 
@@ -126,8 +127,7 @@ def start(db, case, saved, result, changed):
         work.parts = dict.fromkeys(describe(result), "running")
         work.topics = result.get("topics", [])
     work.changed = sorted(set(work.changed).union(changed))
-    work.parts = {goal: "completed" if status == "completed" else "running" for goal, status in work.parts.items()}
-    work.state = "running"
+    work.advance("running")
     save(db, saved, work)
 
 
@@ -160,7 +160,8 @@ def finish(db, item, turn, message):
             work.parts[goal] = work.state
     save(db, item, work)
     previous = db.execute("""
-        SELECT bot,seq,event FROM inbox WHERE case_id=%s AND done AND event#>>'{work,state}'=ANY(%s)
+        SELECT bot,seq,jsonb_build_object('work',event->'work') AS event FROM inbox
+        WHERE case_id=%s AND done AND event#>>'{work,state}'=ANY(%s)
           AND (bot,seq)<>(%s,%s) FOR UPDATE
     """, (item["case_id"], list(OPEN), item["bot"], item["seq"])).fetchall()
     for earlier in previous:

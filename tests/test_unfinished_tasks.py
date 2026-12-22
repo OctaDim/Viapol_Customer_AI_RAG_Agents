@@ -217,3 +217,34 @@ def test_controller_failure_does_not_reopen_old_reads(client, tools, monkeypatch
 
 async def deny(*args, **kwargs):
     return False
+
+
+@pytest.mark.parametrize("allowed", [False, True])
+def test_retry_gate_precedes_interpretation_and_catalogue(client, tools, monkeypatch, allowed):
+    from services.api.viapol import dialogue
+
+    answers = [EDIT, AGAIN]
+    ident, send = setup_case(client, monkeypatch, answers)
+    original = domain_mcp.call_tool
+    controls, reads = [], []
+
+    async def interrupt(name, *args, **kwargs):
+        if name == "read_catalog":
+            reads.append(name)
+            if len(reads) == 1:
+                raise turn_limits.Reached()
+        return await original(name, *args, **kwargs)
+
+    async def controller(*args, **kwargs):
+        controls.append(allowed)
+        return allowed
+
+    monkeypatch.setattr(domain_mcp, "call_tool", interrupt)
+    monkeypatch.setattr(domain_mcp, "catalog_for_period", lambda _: observation())
+    send(1, "Уберите ограничение по длительности")
+    assert answers == [AGAIN] and len(reads) == 1
+    monkeypatch.setattr(dialogue, "_controllers_approve", controller)
+    send(2, "Please try again")
+    assert controls and len(reads) == 1 + int(allowed)
+    assert answers == ([] if allowed else [AGAIN])
+    assert snapshot(ident)[1][-1]["work"]["state"] == ("completed" if allowed else "interrupted")

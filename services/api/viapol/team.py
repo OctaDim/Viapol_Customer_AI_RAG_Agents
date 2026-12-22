@@ -36,6 +36,24 @@ def current_staff(db, cfg):
     return set(cfg["staff"]["telegram_ids"]) | set(administrator_chats(db, cfg))
 
 
+def can_take(db, case, chat, cfg):
+    if case["mode"] not in ("waiting", "human") or case["owner"] == chat:
+        return False
+    if chat in administrator_chats(db, cfg):
+        return True
+    if case["mode"] != "waiting" or case["owner"] is not None or chat not in cfg["staff"]["telegram_ids"]:
+        return False
+    today = datetime.now(ZoneInfo(cfg["work_calendar"]["timezone"])).date()
+    return bool(db.execute("SELECT 1 FROM staff WHERE chat=%s AND checked=%s AND available",
+                           (chat, today)).fetchone())
+
+
+def refresh_case(db, case, cfg):
+    from .staff_navigation import refresh_cards
+
+    refresh_cards(db, case["id"], None, cfg)
+
+
 def staff_name(db, chat):
     if chat is None:
         return "Помощник"
@@ -77,6 +95,7 @@ def assign(db, case, chat, cfg, *, announce=True):
         staff_text(db, old, case["id"], f"Диалог теперь ведёт {staff_name(db, chat)}.")
     if announce:
         assignment_notice(db, case, chat, cfg)
+    refresh_case(db, assigned, cfg)
     return assigned
 
 
@@ -186,6 +205,7 @@ def return_to_ai(db, case, cfg):
     clear_human_tasks(db, case)
     label = "Back with the assistant." if communication_language(case) == "en" else "Подбор снова ведёт помощник."
     public(db, case, "system", label)
+    refresh_case(db, case, cfg)
 
 
 def confirm_booking(db, case, chat, name, arg):
@@ -277,8 +297,7 @@ def command(db, case, chat, text, cfg):
                 notify("Назначение уже изменилось. Откройте актуальную карточку диалога.")
             else:
                 notify(f"Назначение уже изменилось. Диалог ведёт {staff_name(db, case['owner'])}.")
-        elif ((case["owner"] is None and case["mode"] == "waiting")
-              or (chat in admins and case["mode"] == "human")):
+        elif can_take(db, case, chat, cfg):
             assign(db, case, chat, cfg)
             notify("Вы ведёте этот диалог. Ответьте туристу в этой теме.")
         else:
@@ -303,11 +322,13 @@ def command(db, case, chat, text, cfg):
         notify("Для операции требуется действующий ведущий.")
     elif name == "/phone" and arg in ("", str(case["assignment_version"])):
         phone(db, case, chat)
+        refresh_case(db, case, cfg)
     elif name == "/ai" and arg in ("", str(case["assignment_version"])):
         return_to_ai(db, case, cfg)
         notify("Диалог возвращён помощнику.")
     elif name in ("/book", "/book-confirm"):
         confirm_booking(db, case, chat, name, arg)
+        refresh_case(db, case, cfg)
     else:
         notify("Откройте актуальную карточку обращения.")
     return True
@@ -326,6 +347,9 @@ def public_reply(db, case, chat, text, cfg):
         staff_text(db, chat, case["id"], "Обращение сейчас не передано сотруднику. Ответ не отправлен.")
         return
     if case["owner"] is None:
+        if not can_take(db, case, chat, cfg):
+            staff_text(db, chat, case["id"], "Подтвердите доступность для приёма свободного обращения.")
+            return
         assign(db, case, chat, cfg, announce=False)
     db.execute("UPDATE tasks SET closed=now() WHERE case_id=%s AND kind='reply' AND closed IS NULL",
                (case["id"],))
@@ -336,3 +360,4 @@ def public_reply(db, case, chat, text, cfg):
     message_id = public(db, case, "admin" if admin else "staff", f"{label} · {text}", actor=chat)
     from .questions import remember_confirmation
     remember_confirmation(db, case, text, message_id)
+    refresh_case(db, case, cfg)

@@ -264,6 +264,13 @@ def remember_discussion(profile, cards):
     ]
 
 
+def program_section(turn, name, text, data):
+    reply = name + "\n" + text
+    if data.get("cached"):
+        reply += translated(turn, "\nПоследняя проверка — ", "\nLast checked on ") + data["checked_at"]
+    return reply
+
+
 def applicable(db, turn, profile, cards, text):
     if len(cards) == 1:
         return answer(db, turn, profile, cards[0], text)
@@ -298,11 +305,7 @@ def applicable(db, turn, profile, cards, text):
         gap = translated(turn, "В программе нет подтверждения.", "I could not verify this in the program.")
         sections = []
         for card, name, url in zip(cards, names, urls, strict=True):
-            section = name + "\n" + lines.get(choice_key(card), gap)
-            data = details.get(url) or {}
-            if data.get("cached"):
-                section += translated(turn, "\nПоследняя проверка — ", "\nLast checked on ") + data["checked_at"]
-            sections.append(section)
+            sections.append(program_section(turn, name, lines.get(choice_key(card), gap), details.get(url) or {}))
         reply = "\n\n".join(sections)
     if len(lines) < len(cards):
         reply += translated(turn, "\nНедостающие сведения можно уточнить у сотрудника.",
@@ -675,9 +678,7 @@ def answer(db, turn, profile, card, text):
             return unavailable_reply(turn)
         lines, source = answers
         remember_discussion(profile, [card])
-        reply = name + "\n" + lines[0]
-        if data.get("cached"):
-            reply += translated(turn, "\nПоследняя проверка — ", "\nLast checked on ") + data["checked_at"]
+        reply = program_section(turn, name, lines[0], data)
         basis = {"program": card["url"]}
         if meal:
             basis["published_meal"] = meal

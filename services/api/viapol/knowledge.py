@@ -103,6 +103,8 @@ def resolve_waiting_question(db, case, query_id, turn_id, fragment, excerpt):
     db.execute("UPDATE transfers SET outcome='assistant_resolved',answered=now() WHERE id=%s", (transfer['id'],))
     db.execute("UPDATE cases SET mode='ai' WHERE id=%s", (case['id'],))
     db.execute("UPDATE tasks SET closed=now() WHERE case_id=%s AND kind='reply' AND closed IS NULL", (case['id'],))
+    from .team import refresh_case
+    refresh_case(db, case, store.config(db))
     store.message(db,case['id'],'system','Вопрос решён помощником после передачи. '+excerpt,False)
     for recipient in db.execute('SELECT chat FROM transfer_recipients WHERE transfer=%s',(transfer['id'],)):
         staff_text(db,recipient['chat'],case['id'],'Вопрос решён помощником после передачи.\n'+excerpt)

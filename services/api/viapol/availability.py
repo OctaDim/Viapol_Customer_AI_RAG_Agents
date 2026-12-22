@@ -87,6 +87,8 @@ def health_check(db, cfg, now=None):
         SELECT chat FROM staff WHERE checked=%s AND available AND chat=ANY(%s::bigint[]) ORDER BY chat
     """, (today, staff_ids))]
     deliver_pending(db, cfg, active)
+    from .staff_navigation import refresh_shift
+    refresh_shift(db, cfg, staff_ids)
     if now < opening+timedelta(minutes=calendar["previous_owner_check_grace_minutes"]):
         return issued
     # A new round keeps the previous deadlines and conversation identity.
@@ -193,4 +195,6 @@ def change_availability(db, cfg, chat, text, is_button, *, thread=None):
     reply(response, {"inline_keyboard": [[button]]})
     if action != "/break":
         deliver_pending(db, cfg, [chat])
+    from .staff_navigation import refresh_shift
+    refresh_shift(db, cfg, [chat])
     return True

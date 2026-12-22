@@ -354,12 +354,13 @@ def acknowledge_preferences(case, context, item, provisional, result):
                                "I’ve updated your preferences. I’ll check matching departures.")
         routing.public(db, current, "ai", note)
         increase_selection_version(db, case)
-        # Acknowledgement and accepted preferences have the same commit point.
         state = {k: v for k, v in current["state"].items() if k not in case_context.Preferences.__annotations__}
         if lang := after.get("communication_lang"):
             state["communication_lang"] = lang
         case["state"] = state | values
         db.execute("UPDATE cases SET state=%s WHERE id=%s", (Jsonb(case["state"]), case["id"]))
+        from .team import refresh_case
+        refresh_case(db, case, store.config(db))
         unfinished.start(db, case, saved, result, changed)
         db.execute("""
             UPDATE inbox SET event=event || '{"preference_acknowledged": true}'::jsonb WHERE bot=%s AND seq=%s
@@ -368,7 +369,7 @@ def acknowledge_preferences(case, context, item, provisional, result):
 
 def deferred_search(db, case):
     return db.execute("""
-        SELECT bot,seq,event,work_text FROM inbox
+        SELECT bot,seq,case_id,event,work_text FROM inbox
         WHERE case_id=%s AND event ? 'deferred_search'
         ORDER BY created_at DESC,seq::numeric DESC LIMIT 1
     """, (case["id"],)).fetchone()

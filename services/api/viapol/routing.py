@@ -373,6 +373,8 @@ def deliver_to_recipients(db, case, transfer, cfg, day):
     recipients = ready | administrators
     for chat in sorted(recipients):
         deliver_summary(db, case, transfer, chat, admin_summary=chat not in ready)
+    from .team import refresh_case
+    refresh_case(db, case, cfg)
     return bool(recipients)
 
 
@@ -461,8 +463,8 @@ def forward_to_owner(db,c,text,*,message_id=None):
 
         tourist_feedback.forwarding(db, c, message_id)
     db.execute("INSERT INTO tasks(case_id,staff_id,kind) VALUES(%s,%s,'reply') ON CONFLICT DO NOTHING",(c['id'],c['owner']))
-    from .staff_navigation import refresh_cards
-    refresh_cards(db,c['id'],[c['owner']],config(db))
+    from .team import refresh_case
+    refresh_case(db, c, config(db))
 
 
 def publish_turn(db,c,text,cfg,turn,*,message_id=None):
@@ -576,6 +578,8 @@ def publish_turn(db,c,text,cfg,turn,*,message_id=None):
         handoff(db,c,p,turn.get('handoff_request',text),reopening=reopening)
         return reply_id
     db.execute('UPDATE cases SET state=%s WHERE id=%s',(Jsonb(p),c['id']))
+    from .team import refresh_case
+    refresh_case(db, c, cfg)
     return reply_id
 
 

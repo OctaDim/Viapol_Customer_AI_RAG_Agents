@@ -199,7 +199,7 @@ def claim_command(bot):
         # Hold later parts of that selection without blocking other conversations.
         while cmd := db.execute(f"""WITH ready AS NOT MATERIALIZED (
             SELECT d.* FROM outbox d WHERE d.bot=%s AND d.status='ready'
-            AND NOT (d.failure_outcome IS NOT DISTINCT FROM 'unknown' AND {SYSTEM_NOTICE})
+            AND NOT (d.failure_outcome IS NOT DISTINCT FROM 'unknown' AND ({SYSTEM_NOTICE} OR d.args ? 'staff_card'))
             AND (d.bot<>'public' OR NOT EXISTS (
                 SELECT FROM outbox held WHERE held.bot=d.bot AND held.target=d.target AND held.id<=d.id
                     AND held.status='ready' AND held.failure_outcome='unknown' AND held.args ? 'published_card'
@@ -238,6 +238,8 @@ def claim_command(bot):
         args.pop("forwarded_input", None)
         args.pop("delivery_feedback", None)
         args.pop("replaces_progress", None)
+        args.pop("staff_card", None)
+        args.pop("card_edit", None)
         args.pop("topic_recovery", None)
         args.pop("published_card", None)
         card_photo = args.pop("card_photo", None)
@@ -271,17 +273,23 @@ class Ack(BaseModel):
 @app.post('/internal/telegram/{bot}/{command}/begin',dependencies=[Depends(service)])
 def begin(bot:Bot,command:int,body:Ack):
     with store.connect() as db:
+        if bot == "staff":
+            db.execute("SELECT c.id FROM cases c JOIN outbox o ON o.case_id=c.id WHERE o.id=%s FOR NO KEY UPDATE OF c",
+                       (command,))
         cmd=db.execute("SELECT * FROM outbox WHERE id=%s AND bot=%s FOR UPDATE",
                        (command,bot)).fetchone()
         if not cmd or cmd['lease']!=body.lease:
             raise HTTPException(409)
         if cmd['status']!='ready' or cmd['send_started'] or cmd['reported_lease'] == body.lease:
             return {'send':False}
-        if cmd['in_topic'] and not db.execute("""
-            SELECT 1 FROM topics WHERE staff_id=%s AND case_id=%s AND thread=%s
-        """, (cmd['target'], cmd['case_id'], cmd['dispatched_thread'])).fetchone():
-            db.execute("UPDATE outbox SET lease=NULL,deadline=NULL WHERE id=%s", (command,))
-            return {'send':False}
+        if cmd["in_topic"]:
+            topic = db.execute("""
+                SELECT card_message,card_outbox,card_payload FROM topics
+                WHERE staff_id=%s AND case_id=%s AND thread=%s FOR UPDATE
+            """, (cmd["target"], cmd["case_id"], cmd["dispatched_thread"])).fetchone()
+            if not topic:
+                db.execute("UPDATE outbox SET lease=NULL,deadline=NULL WHERE id=%s", (command,))
+                return {"send": False}
         if "delivery_feedback" in cmd["args"] and not tourist_feedback.still_current(db, cmd):
             db.execute("UPDATE outbox SET status='superseded' WHERE id=%s", (command,))
             return {"send": False}
@@ -316,6 +324,9 @@ def begin(bot:Bot,command:int,body:Ack):
             if not assigned or cmd["target"] not in current_staff(db, cfg):
                 db.execute("UPDATE outbox SET status='revoked' WHERE id=%s", (command,))
                 tourist_feedback.reconcile(db, cmd)
+                return {"send": False}
+            from .staff_navigation import reconcile_staff_card_before_delivery
+            if not reconcile_staff_card_before_delivery(db, cmd, cfg, topic):
                 return {"send": False}
         if bot == 'staff' and (cmd['admin_summary'] or db.execute(
             'SELECT 1 FROM failure_notices WHERE command=%s',(command,)).fetchone()):
@@ -419,7 +430,7 @@ def send_failed(bot:Bot,command:int,body:SendFailure):
             if cmd['method'] in ('editMessageText', 'pinChatMessage'):
                 db.execute("UPDATE outbox SET status='superseded',reported_lease=lease WHERE id=%s", (command,))
                 return {'recorded':True}
-        uncertain = body.outcome == "unknown" and ("published_card" in cmd["args"] or cmd["system_notice"])
+        uncertain = body.outcome == "unknown" and ("published_card" in cmd["args"] or "staff_card" in cmd["args"] or cmd["system_notice"])
         defer_delivery(db, cmd, store.config(db)['telegram_delivery'], body.outcome, keep_receipt=uncertain)
         tourist_feedback.reconcile(db, cmd)
         if uncertain:
@@ -447,7 +458,7 @@ def ack(bot:Bot,command:int,body:Ack):
         if (card or cmd["system_notice"]) and (cmd["status"] != "ready" or not (
                 cmd["send_started"] or cmd["failure_outcome"] == "unknown")):
             raise HTTPException(409)
-        if (card or uncertain_notice) and body.message_id is None:
+        if (card or uncertain_notice or "staff_card" in cmd["args"]) and body.message_id is None:
             raise HTTPException(422, "A delivery receipt requires a Telegram message ID")
         if body.message_id is not None:
             from .failure_cycles import receipt

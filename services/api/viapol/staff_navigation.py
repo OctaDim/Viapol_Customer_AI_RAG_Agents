@@ -18,7 +18,7 @@ from .routing import (
 )
 from .staff_access import administrator_chats
 from .store import config
-from .team import current_staff, public_reply, staff_name
+from .team import can_take, current_staff, public_reply, staff_name
 
 
 def private_message(db, chat, text, buttons=None, *, thread=None, case_id=None):
@@ -62,12 +62,20 @@ class CaseCard(BaseModel):
     reply_markup: CardKeyboard
 
 
-def card_payload(db, case, chat, cfg):
-    """Render the same current data for the pinned card and a private, unpinned copy."""
+def card_content(db, case, cfg):
     title = route(case)
-    lines = [f"№{case['id']} · {title}", status(db, case, chat),
+    lines = [f"№{case['id']} · {title}", status(db, case, None),
              f"Ведущий: {staff_name(db, case['owner'])}"]
-    selected = case["state"].get("chosen")
+    profile = case["state"]
+    for field, label in (("people", "Участники"), ("start", "Начало"), ("end", "Окончание"),
+                         ("duration_days", "Дней"), ("accommodation", "Размещение"),
+                         ("departure_city", "Отправление"), ("earliest_departure", "Не раньше"),
+                         ("special_conditions", "Пожелания"), ("interests", "Интересы")):
+        if value := profile.get(field):
+            lines.append(label + " · " + (", ".join(value) if isinstance(value, list) else str(value)))
+    if budget := profile.get("budget"):
+        lines.append(f"Бюджет · {budget['amount']} {budget['currency']}")
+    selected = profile.get("chosen")
     if selected:
         lines.append(f"Выбранный выезд: {selected['title']} · {departure_datetime(selected)}")
     confirmations = case["state"].get("confirmed_conditions", {}).values()
@@ -95,27 +103,35 @@ def card_payload(db, case, chat, cfg):
         lines.append("Результат · Бронь оформлена")
     if transfer and transfer["outcome"] == "phone":
         lines.append("Способ обработки · Переведено в звонок")
+    return "\n\n".join(lines)[:cfg["transport"]["message_characters"]], bool(selected and not booked)
+
+
+def card_payload(db, case, chat, cfg, *, content=None):
+    text, bookable = content or card_content(db, case, cfg)
     buttons = [
         [{"text": "Посмотреть всю переписку", "callback_data": "/history"}],
         [{"text": "Создать служебное сообщение", "callback_data": "/note"}],
     ]
-    admin = chat in administrator_chats(db, cfg)
     version = case["assignment_version"]
-    if case["mode"] == "waiting" or (admin and case["mode"] == "human" and case["owner"] != chat):
+    if can_take(db, case, chat, cfg):
         buttons.append([{"text": "Взять диалог", "callback_data": f"/take {version}"}])
+    elif case["mode"] == "waiting":
+        text = f"№{case['id']} · Приём свободных обращений приостановлен."
     elif case["mode"] == "human" and case["owner"] == chat:
         buttons.extend([
             [{"text": "На сотрудника", "callback_data": f"/transfer {version}"},
              {"text": "В звонок", "callback_data": f"/phone {version}"}],
             [{"text": "На помощника", "callback_data": f"/ai {version}"}],
         ])
-        if selected and not booked:
+        if bookable:
             buttons.append([{"text": "Бронь оформлена", "callback_data": f"/book {version} {case['selection_version']}"}])
-    return CaseCard(text="\n\n".join(lines)[:cfg["transport"]["message_characters"]],
+    return CaseCard(text=text,
                     reply_markup={"inline_keyboard": buttons}).model_dump()
 
 
 def case_card(db, case, chat, cfg, *, existing_only=False):
+    if chat not in current_staff(db, cfg):
+        return
     if not existing_only:
         ensure_topic(db, case, chat)
     topic = db.execute("""
@@ -124,17 +140,51 @@ def case_card(db, case, chat, cfg, *, existing_only=False):
     """, (chat, case["id"])).fetchone()
     if not topic or (existing_only and not (topic["card_message"] or topic["card_outbox"])):
         return
-    payload = card_payload(db, case, chat, cfg)
+    update_card(db, case, chat, topic, card_payload(db, case, chat, cfg))
+
+
+def queue_edit(db, chat, ident, message, payload):
+    queue(db, "staff", chat, "editMessageText", payload | {"card_edit": True, "message_id": message}, ident, True)
+
+
+def update_card(db, case, chat, topic, payload):
     if topic["card_payload"] == payload:
         return
     pending = topic["card_outbox"]
     if topic["card_message"]:
-        queue(db, "staff", chat, "editMessageText",
-              payload | {"message_id": topic["card_message"]}, case["id"], True)
+        db.execute("""UPDATE outbox SET status='superseded'
+                      WHERE bot='staff' AND target=%s AND case_id=%s AND method='editMessageText'
+                        AND args->>'message_id'=%s AND status='ready' AND NOT send_started""",
+                   (chat, case["id"], str(topic["card_message"])))
+        queue_edit(db, chat, case["id"], topic["card_message"], payload)
     elif not pending:
-        pending = queue(db, "staff", chat, "sendMessage", payload, case["id"], True)
+        pending = queue(db, "staff", chat, "sendMessage", payload | {"staff_card": True}, case["id"], True)
     db.execute("UPDATE topics SET card_outbox=%s,card_payload=%s WHERE staff_id=%s AND case_id=%s",
                (pending, Jsonb(payload), chat, case["id"]))
+
+
+def reconcile_staff_card_before_delivery(db, cmd, cfg, topic):
+    chat, ident = cmd["target"], cmd["case_id"]
+    args = cmd["args"]
+    creation = cmd["id"] == topic["card_outbox"]
+    targeted = args.get("staff_card") or args.get("card_edit") or cmd["method"] == "pinChatMessage"
+    if not creation and targeted and (args.get("message_id") != topic["card_message"] or not topic["card_message"]):
+        db.execute("UPDATE outbox SET status='superseded' WHERE id=%s", (cmd["id"],))
+        return False
+    if not creation and (cmd["method"] != "editMessageText" or args.get("message_id") != topic["card_message"]):
+        return True
+    case = db.execute("SELECT * FROM cases WHERE id=%s", (ident,)).fetchone()
+    payload = card_payload(db, case, chat, cfg)
+    if all(args.get(field) == value for field, value in payload.items()):
+        return True
+    if creation:
+        db.execute("""UPDATE outbox SET args=%s,lease=NULL,deadline=NULL WHERE id=%s""",
+                   (Jsonb(payload | {"staff_card": True}), cmd["id"]))
+        db.execute("UPDATE topics SET card_payload=%s WHERE card_outbox=%s", (Jsonb(payload), cmd["id"]))
+    else:
+        db.execute("UPDATE outbox SET status='superseded' WHERE id=%s", (cmd["id"],))
+        update_card(db, case, chat, topic, payload)
+    return False
 
 
 def acknowledge_card(db, command, message_id):
@@ -148,9 +198,8 @@ def acknowledge_card(db, command, message_id):
         return False
     queue(db, "staff", command["target"], "pinChatMessage", {"message_id": message_id, "disable_notification": True},
           command["case_id"], True)
-    if topic["card_payload"] != command["args"]:
-        queue(db, "staff", command["target"], "editMessageText",
-              topic["card_payload"] | {"message_id": message_id}, command["case_id"], True)
+    if topic["card_payload"] != {k: v for k, v in command["args"].items() if k != "staff_card"}:
+        queue_edit(db, command["target"], command["case_id"], message_id, topic["card_payload"])
     return True
 
 
@@ -167,12 +216,35 @@ def restore_card(db, command):
 
 
 def refresh_cards(db, case_id, chats, cfg):
-    if not chats:
+    topics = db.execute("""
+        SELECT staff_id,card_message,card_outbox,card_payload FROM topics
+        WHERE case_id=%s AND (card_message IS NOT NULL OR card_outbox IS NOT NULL)
+        AND (%s::bigint[] IS NULL OR staff_id=ANY(%s::bigint[]))
+        ORDER BY staff_id FOR UPDATE
+    """, (case_id, chats, chats)).fetchall()
+    if not topics:
         return
     case = db.execute("SELECT * FROM cases WHERE id=%s", (case_id,)).fetchone()
-    if case:
-        for chat in sorted(set(chats) - {None}):
-            case_card(db, case, chat, cfg, existing_only=True)
+    if not case:
+        return
+    staff = current_staff(db, cfg)
+    content = card_content(db, case, cfg)
+    for topic in topics:
+        chat = topic["staff_id"]
+        if chat in staff:
+            update_card(db, case, chat, topic, card_payload(db, case, chat, cfg, content=content))
+
+
+def refresh_shift(db, cfg, chats):
+    if not chats:
+        return
+    for case in db.execute(f"""
+        SELECT c.id FROM cases c WHERE c.mode='waiting' AND ({CASE_NOT_EXPIRED})
+        AND EXISTS (SELECT FROM topics t WHERE t.case_id=c.id AND t.staff_id=ANY(%s::bigint[])
+                    AND (card_message IS NOT NULL OR card_outbox IS NOT NULL))
+        ORDER BY c.id FOR UPDATE OF c SKIP LOCKED
+    """, (*retention_parameters(cfg), list(chats))).fetchall():
+        refresh_cards(db, case["id"], chats, cfg)
 
 
 def recover_topic(db, command):
@@ -297,7 +369,7 @@ def draft_action(db, chat, name, arg, cfg, *, thread=None):
         SELECT c.* FROM cases c JOIN topics t ON t.case_id=c.id
         WHERE c.id=%s AND t.staff_id=%s AND t.thread IS NOT NULL AND ({CASE_NOT_EXPIRED}) FOR UPDATE OF c
     """, (case_id, chat, *retention_parameters(cfg))).fetchone()
-    if not case or case["mode"] not in ("human", "waiting") or case["owner"] not in (None, chat):
+    if not case or (case["owner"] != chat and not (case["owner"] is None and can_take(db, case, chat, cfg))) or case["mode"] not in ("human", "waiting"):
         reply("Эта тема недоступна. Черновик сохранён.")
         return
     if name in ("/draft", "/edit-draft"):
