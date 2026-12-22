@@ -75,6 +75,10 @@ class Turn(TypedDict, total=False):
     message_id: int | None
     program_context: dict | None
     program_card: dict | None
+    topics: list[str]
+    program_refs: list[int]
+    referenced_cards: list[dict]
+    ordinal: int
     program_detail: str
     program_name: str
     linked_comparison: bool
@@ -388,6 +392,13 @@ def interpret_telegram(t):
             remembered["has_" + field] = True
     if card := t.get("program_card") or t.get("program_context"):
         remembered["referenced_program"] = {key: card[key] for key in ("title", "date", "start_time") if key in card}
+    visible = questions.visible_programs(profile)
+    if visible:
+        discussed = {questions.choice_key(card) for card in profile.get("discussed_programs", [])}
+        remembered["visible_programs"] = [
+            {"ref": index, "title": card["title"], "date": card.get("date"), "start": card.get("start_time"),
+             "discussed": questions.choice_key(card) in discussed, "chosen": card == profile.get("chosen")}
+            for index, card in enumerate(visible, 1)]
     messages = t["model_messages"]
     fragments = [message for message, _ in messages]
     if remembered:
@@ -436,6 +447,18 @@ def interpret_telegram(t):
                     answer, profile, dates[-1], ROUTES, independent_profile=t.get("published_profile"),
                     contact=callback_contact, rejection=rejection, message_id=t.get("message_id"), feedback=feedback,
                     definitions=request.get("available_tools", []))):
+                refs = result.get("program_refs", [])
+                current = prepared[len(messages)-1].casefold()
+                if (len(set(refs)) != len(refs) or any(i > len(visible) for i in refs)
+                        or any(topic.casefold() not in current for topic in result.get("topics", []))):
+                    candidate.rejection = "wrong_subject"
+                    _record("intent", model, started, "wrong_subject", role=role)
+                    continue
+                if refs:
+                    result["referenced_cards"] = [visible[i-1] for i in refs]
+                elif visible and (subject := result.get("program_name")) and any(
+                        subject.casefold() in topic.casefold() for topic in result.get("topics", [])):
+                    result["referenced_cards"] = visible
                 outcome = wish_review.review(t, result, prepared, approved_fragments)
                 if outcome != "ok":
                     _record("intent", model, started, "lost_condition", role=role)
@@ -456,12 +479,7 @@ def interpret_telegram(t):
                 result["available_tools"] = request.get("available_tools", [])
                 if result["intent"] == "compare" and len(links) == 2:
                     result["linked_comparison"] = True
-                    if not result.get("party_change"):
-                        for key in ("adults", "children", "people", "party_sizes", "party_decision_date"):
-                            result["profile"].pop(key, None)
-                            if key in profile:
-                                result["profile"][key] = profile[key]
-                elif result["intent"] == "compare" and not (
+                elif result["intent"] == "compare" and not result.get("referenced_cards") and not (
                     t.get("context_read") and (questions.URL.search(t["text"])
                                                or any(task.tool == "read_catalog" for task in result["tasks"]))
                 ) and (

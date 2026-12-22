@@ -64,6 +64,7 @@ class Questions(TypedDict, total=False):
     selection_lang: Literal["ru", "en"]
     tour_choice: Record
     pending_clarification: Record
+    discussed_programs: list[Record]
     program_question: Record
     comparison_question: Record
     fallback_question: int

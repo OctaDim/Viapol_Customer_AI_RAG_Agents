@@ -62,6 +62,8 @@ def program_identity(t, catalogue=None):
     if not t.get("program_card") and (named := questions.named_cards(t)):
         urls = {programs.program_url(card["url"]) for card in named}
         return next(iter(urls)) if len(urls) == 1 else None
+    if not t.get("program_card") and len(t.get("referenced_cards", [])) == 1:
+        return programs.program_url(t["referenced_cards"][0]["url"])
     route = profile.get("route", "").casefold()
     page = t.get("program_card") or t.get("program_context") or {}
     chosen = profile.get("chosen") or {}
@@ -131,7 +133,7 @@ def resolve_question(t, db):
         known = [t["profile"].get("chosen") or {}, *t["profile"].get("options", [])]
         official = [url for url in links if programs.program_url(url)]
         if (any(not any(c.get("url") == url and c.get("date") for c in known) for url in official)
-                or (t.get("program_name") and not links and not questions.named_cards(t))
+                or (t.get("program_name") and not t.get("referenced_cards") and not links and not questions.named_cards(t))
                 or t.get("program_context") or t["profile"].get("program_question", {}).get("unknown")):
             related_tasks.bind(t, "read_catalog", {})
         for url in links:
@@ -334,7 +336,7 @@ def evaluate(t):
         state["ticket"] = ticket_evidence(value) if value else "unconfirmed"
         if value:
             flow.sources[key] = [(value.source, value.checked_at)]
-        if state["ticket"] is None and not t.get("program_detail"):
+        if state["ticket"] is None and not (t.get("program_detail") or t.get("topics")):
             flow.next_step = "semantic"
     else:
         matches = [row for row in value.rows if row.date == state["day"] and programs.program_url(row.url) == state["url"]]
@@ -389,7 +391,7 @@ def answer(t):
     source = "api"
     if program:
         details = "\n".join([*program.data.included, *program.data.description[:1]])
-        if t.get("program_detail"):
+        if t.get("program_detail") or t.get("topics"):
             from .dialogue import unavailable_reply
 
             card = {"url": url, "date": day}
@@ -406,7 +408,7 @@ def answer(t):
     else:
         reply = tr(t, "Описание программы сейчас недоступно.", "The program description is currently unavailable.")
     ticket = evidence["ticket"]
-    if t.get("program_detail"):
+    if t.get("program_detail") or t.get("topics"):
         ticket = None
     if ticket == "included":
         reply += tr(t, "\nВходной билет включён по опубликованным условиям.",

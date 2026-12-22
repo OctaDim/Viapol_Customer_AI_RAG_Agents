@@ -124,6 +124,8 @@ def comparison_reference(turn, offer):
 
 
 def comparison_cards(turn, offer):
+    if not offer and turn.get("referenced_cards") and not turn.get("linked_comparison"):
+        return turn["referenced_cards"]
     options = turn["profile"].get("options") or []
     selected = turn["profile"].get("chosen")
     named = [card for card in options if card["title"].casefold() in turn["text"].casefold()
@@ -247,6 +249,69 @@ def named_cards(turn):
     return distinct_cards([card for name in names for card in titles[name]])
 
 
+def visible_programs(profile):
+    cards = [*profile.get("options", []), *profile.get("discussed_programs", []),
+             profile.get("chosen"), *profile.get("previous_options", [])]
+    return distinct_cards([card for card in cards if card and card.get("title")
+                           and programs.program_url(card.get("url"))])
+
+
+def remember_discussion(profile, cards):
+    recent = distinct_cards([*cards, *profile.get("discussed_programs", [])])
+    profile["discussed_programs"] = [
+        {key: card[key] for key in ("title", "url", "date", "start_time", "route", "cached") if key in card}
+        for card in recent[:12]
+    ]
+
+
+def applicable(db, turn, profile, cards, text):
+    if len(cards) == 1:
+        return answer(db, turn, profile, cards[0], text)
+    if not turn.get("model_messages") or not question_state(turn):
+        return confirm(turn, profile, cards, text)
+    from . import related_tasks
+    from .dialogue import unavailable_reply
+
+    flow = turn["agenda"]
+    related_tasks.request_details(turn, cards, list(flow.completed))
+    if flow.ready():
+        flow.next_step = "dispatch"
+        return {"agenda": flow}
+    details = related_tasks.program_details(flow)
+    urls = [programs.program_url(card["url"]) for card in cards]
+    known = [card for card, url in zip(cards, urls, strict=True)
+             if assessment.evidence_lines(card, details.get(url))]
+    lines = {}
+    source = "api"
+    if known:
+        checked = assessment.explain(turn, known, details, text)
+        if checked:
+            answers, source = checked
+            lines = {choice_key(card): line for card, line in zip(known, answers, strict=True)}
+        elif not flow.budget.semantic_rejected or flow.budget.privacy_blocked:
+            return unavailable_reply(turn)
+    names = [card_name(card, turn["lang"]) for card in cards]
+    if (len(lines) == len(cards) and len(set(lines.values())) == 1 and flow.evidence.get("all_confirmed")
+            and not any(data.get("cached") for data in details.values())):
+        reply = " / ".join(names) + "\n" + next(iter(lines.values()))
+    else:
+        gap = translated(turn, "В программе нет подтверждения.", "I could not verify this in the program.")
+        sections = []
+        for card, name, url in zip(cards, names, urls, strict=True):
+            section = name + "\n" + lines.get(choice_key(card), gap)
+            data = details.get(url) or {}
+            if data.get("cached"):
+                section += translated(turn, "\nПоследняя проверка — ", "\nLast checked on ") + data["checked_at"]
+            sections.append(section)
+        reply = "\n\n".join(sections)
+    if len(lines) < len(cards):
+        reply += translated(turn, "\nНедостающие сведения можно уточнить у сотрудника.",
+                            "\nStaff can help check the missing details.")
+    remember_discussion(profile, cards)
+    return {"reply": reply, "profile": profile, "answer_basis": {"programs": urls},
+            "substantive": bool(lines), "reply_source": source}
+
+
 def references(text):
     return list(dict.fromkeys(url.rstrip(".,;") for url in URL.findall(text)))
 
@@ -277,11 +342,14 @@ def question(db, turn):
         )
     if direct := turn.get("program_card"):
         return answer(db, turn, profile, direct, text)
-    if not pending and (named := named_cards(turn)):
-        if len(named) == 1:
-            return answer(db, turn, profile, named[0], text)
-        return confirm(turn, profile, named, text)
-    if not pending and (subject := turn.get("program_name")) and question_state(turn):
+    ordinal = turn.get("ordinal")
+    if not ordinal and (position := ORDINAL.search(text)):
+        ordinal = ordinal_index(position.group()) + 1
+    if not pending and not ordinal and (named := named_cards(turn)):
+        return applicable(db, turn, profile, named, text)
+    if not pending and not ordinal and (refs := turn.get("referenced_cards")):
+        return applicable(db, turn, profile, refs, text)
+    if not pending and not ordinal and (subject := turn.get("program_name")) and question_state(turn):
         catalogue = stored_cards(db, turn, None)
         matching = [card for card in catalogue if programs.matches_route(card, subject)]
         exact = [card for card in matching
@@ -290,7 +358,7 @@ def question(db, turn):
         if len(matching) == 1:
             return answer(db, turn, profile, matching[0], text)
         if matching:
-            return confirm(turn, profile, matching[:3], text)
+            return applicable(db, turn, profile, matching[:3], text)
         return request_detail(turn, profile, "Resolve an unidentified program name",
                               "Уточните название программы.", "Which program did you mean?")
     if pending:
@@ -332,9 +400,8 @@ def question(db, turn):
             "What was the tour called, or which places and duration appealed to you?",
         )
     options = profile.get("options", [])
-    ordinal = ORDINAL.search(text)
     if ordinal:
-        index = ordinal_index(ordinal.group())
+        index = ordinal - 1
         latest = shown_cards(db, turn, options)[index:index+1]
         previous = shown_cards(db, turn, profile.get("previous_options", []))[index:index+1]
         candidates = distinct_cards([*latest, *previous])
@@ -361,12 +428,14 @@ def question(db, turn):
     if selected:
         if (not page and turn.get("model_messages") and options
                 and all(choice_key(card) != choice_key(selected) for card in options)):
-            return confirm(turn, profile, distinct_cards([*options, selected]), text)
+            return applicable(db, turn, profile, distinct_cards([*options, selected]), text)
         return answer(db, turn, profile, selected, text)
     if len(options) == 1:
         return answer(db, turn, profile, options[0], text)
     if options:
-        return confirm(turn, profile, options, text)
+        return applicable(db, turn, profile, options, text)
+    if turn.get("model_messages") and profile.get("discussed_programs"):
+        return applicable(db, turn, profile, profile["discussed_programs"], text)
     return request_detail(
         turn, profile, "Identify which program the traveller refers to",
         "О какой программе или дате вы спрашиваете?",
@@ -605,6 +674,7 @@ def answer(db, turn, profile, card, text):
                         "actions": [{"action": "/staff", "text": translated(turn, "Уточнить у сотрудника", "Ask staff")}]}
             return unavailable_reply(turn)
         lines, source = answers
+        remember_discussion(profile, [card])
         reply = name + "\n" + lines[0]
         if data.get("cached"):
             reply += translated(turn, "\nПоследняя проверка — ", "\nLast checked on ") + data["checked_at"]

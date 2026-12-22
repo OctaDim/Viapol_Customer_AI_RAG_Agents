@@ -116,6 +116,10 @@ def evaluate(turn, key, value):
         if len(cards) == 1:
             request_knowledge(turn, cards[0], [key])
             request_details(turn, cards, [key])
+        elif cards and turn.get("intent") == "compare":
+            limit = min(3, turn["cfg"]["itinerary"]["recommended_options"])
+            state["cards"] = cards[:limit]
+            request_details(turn, state["cards"], [key])
         elif cards:
             flow.missing.append("departure")
         else:
@@ -169,14 +173,14 @@ def combine(turn):
         profile = dict(turn["profile"])
         questions.record_list(profile, cards)
         result.update(profile=profile, cards=cards, card_evidence=details)
-        if cards:
+        if len(cards) == 1:
             card = cards[0]
             reply += tr(turn, f'\nНа {card["date"]} свободных мест — {card["seats"]}.',
                         f'\nAvailable places on {card["date"]} — {card["seats"]}.')
             meal = questions.official_meal(details.get(programs.program_url(card["url"]), {}))
             if meal:
                 result["answer_basis"] = {"published_meal": meal}
-        else:
+        elif not cards:
             reply += tr(turn, "\nНаличие мест не подтверждено.", "\nAvailability is unconfirmed.")
             if stamp := state.get("last_check"):
                 reply += tr(turn, " Последняя проверка — ", " Last checked on ") + stamp
