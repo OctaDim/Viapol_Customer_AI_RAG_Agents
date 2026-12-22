@@ -423,3 +423,18 @@ def test_missing_independent_review_is_not_an_expert_pass():
     with pytest.raises(ValueError):
         quality.resolve(report, quality.Decision(dimension="intent", status="pass",
                         reason="verified", sources=[1]))
+
+
+def test_live_regression_corpus_preserves_targeted_context_and_issues():
+    from pathlib import Path
+
+    entries = quality.load_regressions(Path(__file__).with_name("selection_defects.json"))
+    assert entries and all(e.issues and len(set(e.issues)) == len(e.issues) for e in entries)
+    assert len({(e.channel, e.question, tuple(e.context), e.expected.model_dump_json()) for e in entries}) == len(entries)
+    assert {e.channel for e in entries} == {"telegram", "pwa", "widget"}
+    timeout_positions = {(e.expected.original, len(e.context) + 1)
+                         for e in entries if "delivery" in e.issues}
+    assert {(7, 3), (16, 1), (16, 2), (18, 1)} <= timeout_positions
+    assert any("intent" in e.issues and e.expected.original == 7 and len(e.context) == 3 for e in entries)
+    assert any("language" in e.issues and e.expected.interface == "en" for e in entries)
+    assert any("preferences" in e.issues and "Несвиж" in e.expected.conditions for e in entries)
