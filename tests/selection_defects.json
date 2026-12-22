@@ -81,10 +81,12 @@
     ],
     "channel": "telegram",
     "issues": [
+      "intent",
       "program",
       "matrix",
       "facts",
       "coverage",
+      "clarification",
       "naturalness",
       "duplicates",
       "delivery"
@@ -131,6 +133,7 @@
       "matrix",
       "facts",
       "coverage",
+      "clarification",
       "naturalness",
       "duplicates",
       "delivery"
@@ -206,7 +209,8 @@
     "context": [],
     "channel": "pwa",
     "issues": [
-      "program"
+      "program",
+      "delivery"
     ]
   },
   {
@@ -431,7 +435,8 @@
       "coverage",
       "clarification",
       "naturalness",
-      "duplicates"
+      "duplicates",
+      "delivery"
     ]
   },
   {
@@ -840,6 +845,7 @@
     "issues": [
       "intent",
       "program",
+      "matrix",
       "facts",
       "coverage",
       "naturalness",
@@ -1604,7 +1610,8 @@
       "facts",
       "coverage",
       "naturalness",
-      "duplicates"
+      "duplicates",
+      "delivery"
     ]
   },
   {
@@ -1712,8 +1719,10 @@
     "context": [],
     "channel": "telegram",
     "issues": [
+      "intent",
       "program",
       "facts",
+      "coverage",
       "naturalness",
       "duplicates",
       "delivery"
@@ -1748,7 +1757,9 @@
       "program",
       "facts",
       "coverage",
-      "clarification"
+      "clarification",
+      "duplicates",
+      "delivery"
     ]
   },
   {
@@ -1848,6 +1859,7 @@
       "intent",
       "program",
       "coverage",
+      "clarification",
       "naturalness",
       "duplicates",
       "delivery"
@@ -2052,13 +2064,16 @@
     "context": [],
     "channel": "pwa",
     "issues": [
+      "intent",
       "preferences",
       "matrix",
       "facts",
       "coverage",
       "clarification",
       "naturalness",
-      "duplicates"
+      "language",
+      "duplicates",
+      "delivery"
     ]
   },
   {
@@ -2090,7 +2105,10 @@
       "program",
       "facts",
       "coverage",
-      "clarification"
+      "clarification",
+      "naturalness",
+      "language",
+      "delivery"
     ]
   },
   {
@@ -2194,7 +2212,8 @@
       "facts",
       "coverage",
       "clarification",
-      "naturalness"
+      "naturalness",
+      "delivery"
     ]
   },
   {
@@ -2330,7 +2349,8 @@
     "issues": [
       "facts",
       "coverage",
-      "duplicates"
+      "duplicates",
+      "delivery"
     ]
   },
   {
@@ -2362,6 +2382,7 @@
       "program",
       "matrix",
       "facts",
+      "coverage",
       "naturalness",
       "duplicates",
       "delivery"
@@ -2399,6 +2420,8 @@
     "context": [],
     "channel": "pwa",
     "issues": [
+      "intent",
+      "preferences",
       "program",
       "matrix",
       "facts",
@@ -2496,7 +2519,9 @@
       "facts",
       "coverage",
       "clarification",
-      "naturalness"
+      "naturalness",
+      "language",
+      "delivery"
     ]
   },
   {
@@ -2541,7 +2566,9 @@
       "coverage",
       "clarification",
       "naturalness",
-      "duplicates"
+      "language",
+      "duplicates",
+      "delivery"
     ]
   },
   {
@@ -2584,7 +2611,8 @@
       "coverage",
       "clarification",
       "naturalness",
-      "duplicates"
+      "duplicates",
+      "delivery"
     ]
   },
   {
@@ -2775,7 +2803,9 @@
       "facts",
       "coverage",
       "naturalness",
-      "duplicates"
+      "language",
+      "duplicates",
+      "delivery"
     ]
   },
   {
