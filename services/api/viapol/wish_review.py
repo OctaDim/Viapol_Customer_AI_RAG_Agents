@@ -19,6 +19,12 @@ REVIEW = """Review the free-form trip wishes in registry against current (the la
 tourist messages in chronological order). Context contains earlier preferences, replies,
 and earlier tourist messages. It is background only. A prior assistant suggestion
 does not establish a wish. Keep unchanged earlier wishes unless explicitly revised.
+Task is the proposed action. Changed lists just the registry IDs edited by this turn.
+Distinguish a question about what a specific program offers from a new constraint.
+For instance, asking whether a demonstration includes personal participation is
+an inquiry, not a wish to watch or permission to relax a requirement. It can be
+answered without editing the registry. Check the current text independently for
+explicit changes, including ones the proposed action might have missed.
 Filters lists the structured search fields the API separately handles. Do not require
 dates, route, cost, duration, headcount or departure time to be duplicated as wishes.
 The registry is not a proposed itinerary. An unconfirmed activity can be a valid wish.
@@ -59,18 +65,20 @@ def review(turn, result, prepared, approved_fragments):
     fields = list(dict.fromkeys(value for item in registry for name, value in item.items()
                                 if name in ("description", "public_description")))
     if not all(passes_public_text_filter(text) for text in fields):
-        return "repair"
+        return "unsafe_wording"
     lang = result.get("lang", turn["lang"])
     safe = approved_fragments(turn | {"lang": lang}, fields, parallel=True)
     if safe is None:
         return "blocked"
     if safe != fields:
-        return "repair"
+        return "unsafe_wording"
     count = len(turn["model_messages"])
     filters = [key for key in ("people", "adults", "children", "party_sizes", "party_decision_date",
                                "date_options", "route", "budget", "duration_days", "earliest_departure",
                                "departure_city", "priority") if key in profile]
-    content = json.dumps({"registry": registry, "current": prepared[:count], "context": prepared[count:],
+    changed = [row.id for row in rows if message and message in (row.created_by, row.changed_by)]
+    content = json.dumps({"registry": registry, "task": result["intent"], "changed": changed,
+                          "current": prepared[:count], "context": prepared[count:],
                           "filters": filters, "language": lang}, ensure_ascii=False)
 
     def validate(raw):

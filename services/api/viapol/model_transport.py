@@ -57,7 +57,7 @@ def generation_options(settings, task, role):
 
 
 @lru_cache(maxsize=16)
-def output_format(instruction):
+def output_schema(instruction):
     from . import (
         assessment,
         catalog_workflow,
@@ -67,7 +67,7 @@ def output_format(instruction):
         wish_review,
     )
 
-    schema = {
+    return {
         telegram_intent.INSTRUCTION: telegram_intent.Interpretation,
         clarifications.INSTRUCTION: clarifications.Proposal,
         wish_review.REVIEW: wish_review.Review,
@@ -78,6 +78,10 @@ def output_format(instruction):
         catalog_workflow.TICKET_INSTRUCTION: catalog_workflow.TicketAssessment,
         knowledge.REVIEW: knowledge.Supplement,
     }.get(instruction)
+
+
+def output_format(instruction):
+    schema = output_schema(instruction)
     if not schema:
         return {}
     return {"response_format": {"type": "json_schema", "json_schema": {

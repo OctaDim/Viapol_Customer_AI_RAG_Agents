@@ -1079,9 +1079,10 @@ def build_graph(db, *, on_interpretation=None, on_reply=None):
                     reply = tr(t, "Вот что подтверждено для каждого выезда.",
                                "Here is what I could confirm for each departure.")
             elif rows:
-                needs = ", ".join(assessment.condition_label(item, t["lang"]) for item in requested)
-                reply = tr(t, f"Не удалось подтвердить выезд по всем условиям ({needs}). Проверить другие даты?",
-                           f"I could not verify a departure meeting all your conditions ({needs}). Try other dates?")
+                needs = ", ".join(filter(None, (assessment.condition_label(item, t["lang"]) for item in requested)))
+                detail = f" ({needs})" if needs else ""
+                reply = tr(t, f"Не удалось подтвердить выезд по всем условиям{detail}. Проверить другие даты?",
+                           f"I could not verify a departure meeting all your conditions{detail}. Try other dates?")
             if limited:
                 reply += tr(t, " Проверены не все программы.", " I could only check some programs.")
         if cards and p.get("budget") and any(pricing.unconfirmed_budget(c) for c in cards):

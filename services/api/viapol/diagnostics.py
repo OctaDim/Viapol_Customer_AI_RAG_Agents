@@ -299,10 +299,28 @@ def schema_feedback(issue, schema, output):
     if not path or path[0] not in schema.model_fields:
         return
     field = path[0]
-    definition = schema.model_json_schema()["properties"][field]
+    document = schema.model_json_schema()
+    definition = document["properties"][field]
+    # Never reuse provider-supplied keys or rejected values as instructions.
+    # Only descend through known schema fields and real array positions.
+    for part in path[1:]:
+        if "$ref" in definition:
+            definition = document.get("$defs", {}).get(definition["$ref"].removeprefix("#/$defs/"), {})
+        if type(part) is int and part >= 0 and "items" in definition:
+            definition = definition["items"]
+            field += f"[{part}]"
+        elif part in definition.get("properties", {}):
+            definition = definition["properties"][part]
+            field += f".{part}"
+        else:
+            return
     types = {item.get("type") for item in definition.get("anyOf", [definition])} - {None, "null"}
     if len(types) == 1:
         output.update(reason=_schema_code(issue["type"]), field=field, expected=types.pop())
+        if len(path) > 1:
+            for key in ("enum", "minimum", "exclusiveMinimum", "maximum", "maxLength"):
+                if key in definition:
+                    output[key] = definition[key]
 
 
 def schema_reason(error: ValidationError, schema=None, feedback=None):

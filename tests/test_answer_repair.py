@@ -73,6 +73,31 @@ def test_repair_rejects_invented_field_and_only_exposes_known_type(monkeypatch):
     assert "arbitrary_field" not in str(repairs)
 
 
+@pytest.mark.parametrize(("field", "invalid"), [("part", 0), ("reason", "untrusted-reason")])
+def test_semantic_verdict_repair_names_the_nested_constraint(monkeypatch, field, invalid):
+    requests = []
+
+    def answer(cfg, role, instruction, content):
+        requests.append(json.loads(content))
+        issue = {"ref": "a", "condition": 1, "part": 1, "reason": "unconfirmed"}
+        if len(requests) == 1:
+            issue[field] = invalid
+        return json.dumps({"supported": False, "issues": [issue]})
+
+    monkeypatch.setattr(dialogue, "_call_model", answer)
+    row = assessment.Match(ref="a", condition=1, status="unknown", quote="")
+    result = assessment.check_claims(turn("en"), [{"id": 1}], [{"ref": "a", "evidence": "A path."}],
+                                     {"a": {1: row}})
+    assert result and not result.supported and len(requests) == 2
+    correction = requests[1]["correction"]
+    assert correction["field"] == f"issues[0].{field}"
+    assert "untrusted-reason" not in str(correction)
+    if field == "part":
+        assert correction["expected"] == "integer" and correction["exclusiveMinimum"] == 0
+    else:
+        assert "unconfirmed" in correction["enum"]
+
+
 def test_newer_program_revision_invalidates_prepared_answer(client):
     with store.connect() as db:
         db.execute("INSERT INTO program_snapshots VALUES (%s,%s,%s)", (URL, STAMP, Jsonb({"title": "Old"})))

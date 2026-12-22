@@ -190,6 +190,37 @@ def test_continue_after_excluded_batch_and_hide_question(monkeypatch):
     assert t["text"] not in str(assessment.wishes(t))
 
 
+@pytest.mark.parametrize("stop", ["finishing", "last_call", "technical", "privacy"])
+def test_do_not_discard_checked_departures_while_expanding_a_search(monkeypatch, stop):
+    from services.api.viapol import assessment, turn_limits
+
+    cfg = store.local_defaults(include_local=False)
+    cards = [{"url": f"https://viapol.by/trip{i}.htm", "date": DAY} for i in range(5)]
+    details = {c["url"]: {"source": c["url"], "checked_at": STAMP, "included": ["Парк"]} for c in cards}
+    request = [{"description": f"Условие {i}", "condition_id": i + 1, "kind": "required"} for i in range(6)]
+    batches = []
+
+    def assess(turn, batch, evidence, requested, lines):
+        batches.append(len(batch))
+        if len(batches) > 1:
+            if stop == "privacy":
+                budget.block_privacy()
+            return False
+        for card in batch:
+            card["matches"] = [item | {"status": "confirmed"} for item in requested]
+        if stop == "finishing":
+            budget.finish_at = 0
+        if stop == "last_call":
+            budget.used["models"] = budget.models - 1
+        return True
+
+    monkeypatch.setattr(assessment, "evaluate", assess)
+    with turn_limits.scope(cfg) as budget:
+        found, limited = assessment.shortlist({"cfg": cfg}, cards, details, request)
+    assert batches == ([4] if stop in {"finishing", "last_call"} else [4, 1])
+    assert limited and found == (None if stop == "privacy" else cards[:4])
+
+
 @pytest.mark.parametrize("explicit", [False, True])
 def test_comparison_needs_explicit_party_edit(monkeypatch, explicit):
     from tests.test_model_privacy import turn

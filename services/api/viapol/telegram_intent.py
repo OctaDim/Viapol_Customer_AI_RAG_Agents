@@ -184,6 +184,10 @@ replacement use op replace with target (the existing condition id), description 
 one condition use {"op":"remove","target":1}. Use only active ids from the current search.
 When correction.issue is supplied, redo the interpretation against the current request,
 fixing the indicated meaning, omission, unsupported change, polarity or wording.
+For unsafe_wording the local privacy check could not approve the phrasing.
+Rephrase both description and public_description as plain, lower-case practical
+requirements in the reply language. Do not copy personal details or reasons.
+Never change the activity, obligation or exclusions to obtain approval.
 Keep valid independent changes. Express structured search fields only once in their
 dedicated fields unless the traveller expresses an additional practical requirement.
 Use repeat with target for paraphrases or translations of an existing condition.

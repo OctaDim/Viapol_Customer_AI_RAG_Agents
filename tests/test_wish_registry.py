@@ -297,3 +297,55 @@ def test_wish_review_distinguishes_current_request_and_separate_filters(client, 
     assert proposals[1]["correction"]["issue"] == "altered_meaning"
     assert len(checks) == 2
     assert preferences.conditions(state(ident)[0])[0].description == "Try spinning wool ourselves"
+
+
+@pytest.mark.parametrize(("lang", "reply"), [
+    ("ru", "В программе указан показ работы пряхи. Участие гостей не подтверждено."),
+    ("en", "A spinning demonstration is listed. Guest participation is unconfirmed."),
+])
+def test_program_answer_not_an_internal_label_or_raw_evidence(lang, reply):
+    turn = {"profile": {}, "lang": lang, "requested_results": ["program"]}
+    [request] = assessment.wishes(turn)
+    finding = request | {"status": "partial", "cached": False, "quote": "20 18. 09:15. 120 km."}
+    assert not assessment.condition_label(finding, lang)
+    assert list(assessment.lines({"matches": [finding | {"answer": reply}]}, lang)) == [reply]
+    assert not any("120 km" in text for text in assessment.lines({"matches": [finding]}, lang))
+
+
+def test_program_inquiry_is_not_a_new_or_removed_wish(monkeypatch):
+    from services.api.viapol import wish_review
+
+    previous = apply({}, 5, {"op": "add", "kind": "required", "description": "Прясть шерсть самому"})["profile"]
+    question = "В этой программе я сяду за прялку сам или только посмотрю?"
+    turn = {"lang": "ru", "message_id": 7, "model_messages": [(question, None)], "profile": previous}
+    result = {"profile": previous.copy(), "intent": "program", "topics": ["прялку"]}
+    observed = []
+
+    def propose(t, instruction, content, validate):
+        payload = json.loads(content)
+        observed.append(payload)
+        if payload.get("task") == "program" and payload.get("changed") == []:
+            return validate('{"supported":true,"duplicates":[]}')
+        return validate('{"supported":false,"duplicates":[],"reason":"omitted_need"}')
+
+    monkeypatch.setattr(assessment, "propose", propose)
+    prepared = [question, "Обсуждали валяние из шерсти"]
+    assert wish_review.review(turn, result, prepared, lambda _, fields, **kw: fields) == "ok"
+    assert observed[0]["current"] == [question]
+    assert previous == result["profile"]
+    changed = apply(previous, 7, {"op": "remove", "target": 1})["profile"]
+    assert wish_review.review(turn, result | {"profile": changed}, prepared,
+                              lambda _, fields, **kw: fields) == "omitted_need"
+    assert observed[1]["changed"] == [1]
+
+
+def test_correction_distinguishes_locally_masked_wish_from_a_missing_need(monkeypatch):
+    from services.api.viapol import wish_review
+
+    proposal = apply({}, 8, {"op": "add", "kind": "required", "description": "Место для отдыха",
+                             "public_description": "Возможность присесть"})
+    data = {"lang": "ru", "message_id": 8, "model_messages": [("Нужен стул", None)]}
+    monkeypatch.setattr(assessment, "propose", lambda *_: pytest.fail("Unapproved field sent to review"))
+    outcome = wish_review.review(data, proposal, ["Нужен стул"],
+                                 lambda _, fields, **kw: [fields[0], "<данные>"])
+    assert outcome == "unsafe_wording"
