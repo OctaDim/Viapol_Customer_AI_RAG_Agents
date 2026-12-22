@@ -10,7 +10,7 @@ from typing import Literal
 from pydantic import Field, PositiveInt, ValidationError
 from viapol_mcp.models import MCPModel
 
-from . import case_context, preferences, programs, turn_limits
+from . import case_context, diagnostics, preferences, programs, turn_limits
 
 Status = Literal["confirmed", "contradicted", "partial", "unknown"]
 INSTRUCTION = """Assess every candidate independently against every condition, in the given language.
@@ -108,26 +108,36 @@ def check_matrix(rows, candidates, conditions):
 
 
 def propose(t, instruction, content, validate):
+    result, _ = proposal_with_source(t, instruction, content, validate)
+    return result
+
+
+def proposal_with_source(t, instruction, content, validate):
     from . import dialogue
 
     for role in ("primary", "fallback"):
         case_context.check_active()
-        start = monotonic()
         answer = turn_limits.invoke(dialogue._call_model, t["cfg"], role, instruction, content)
         if not answer:
             continue
+        start = monotonic()
         try:
             result = validate(answer)
-        except ValidationError:
-            outcome = dialogue.invalid_proposal(answer)
+        except ValidationError as error:
+            outcome = diagnostics.schema_reason(error)
         except ValueError:
             outcome = "business_rejected"
         else:
             case_context.check_active()
-            dialogue._record("semantic", t["cfg"]["models"][role]["name"], start, "success")
-            return result
-        dialogue._record("semantic", t["cfg"]["models"][role]["name"], start, outcome)
-    return None
+            outcome = "success"
+            if isinstance(result, Verdict) and not result.supported:
+                outcome = "no_novelty" if instruction == CHECK_QUESTION else "unsupported_claim"
+            elif result is None:
+                outcome = "invalid_output"
+            dialogue._record("semantic", t["cfg"]["models"][role]["name"], start, outcome, role=role)
+            return result, role
+        dialogue._record("semantic", t["cfg"]["models"][role]["name"], start, outcome, role=role)
+    return None, None
 
 
 def numbered(candidates):
@@ -196,6 +206,7 @@ def shortlist(t, cards, details, requested):
     eligible = [(card, lines) for card in cards
                 if (lines := evidence_lines(card, details.get(programs.program_url(card["url"]))))]
     if not eligible:
+        diagnostics.record("semantic", "", monotonic(), "unconfirmed")
         for card in cards:
             card["matches"] = [item | {"status": "unknown", "quote": "", "cached": False}
                                for item in requested]
@@ -210,6 +221,11 @@ def shortlist(t, cards, details, requested):
         if not evaluate(t, batch, details, requested, list(evidence)):
             return None, True
         checked += len(batch)
+        required = {row["status"] for card in batch for row in card["matches"] if row["kind"] != "preferred"}
+        if "contradicted" in required:
+            diagnostics.record("semantic", "", monotonic(), "mandatory_conflict")
+        if required & {"partial", "unknown"}:
+            diagnostics.record("semantic", "", monotonic(), "unconfirmed")
         remaining.extend(card for card in batch if all(
             (row["status"] == "confirmed" if row.get("destination")
              else row["kind"] == "preferred" or row["status"] != "contradicted")
@@ -333,12 +349,12 @@ def explain(t, cards, details, question):
             raise ValueError("Redacted public answer")
         return checked
 
-    matrix = propose(t, EXPLAIN, json.dumps(payload, ensure_ascii=False), validate)
+    matrix, source_role = proposal_with_source(t, EXPLAIN, json.dumps(payload, ensure_ascii=False), validate)
     if not matrix:
         return None
     if not verify(t, conditions, candidates, matrix, payload.get("earliest_departure")):
         return None
-    return [" ".join(matrix[c["ref"]][item["id"]].answer for item in conditions) for c in candidates]
+    return [" ".join(matrix[c["ref"]][item["id"]].answer for item in conditions) for c in candidates], source_role
 
 
 def valid_wording(t, phrase):

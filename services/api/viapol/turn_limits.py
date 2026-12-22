@@ -11,7 +11,7 @@ from time import monotonic
 from psycopg.types.json import Jsonb
 from pydantic import BaseModel
 
-from . import store
+from . import diagnostics, store
 
 
 class Reached(RuntimeError):
@@ -62,7 +62,7 @@ class Budget:
                 self.data_deadline = monotonic() + self.data_duration
             seconds = min(self.work_seconds(), self.data_deadline - monotonic())
         if seconds <= 0:
-            raise Reached()
+            self.stop("deadline" if not self.remaining_seconds() else "insufficient_time")
         return seconds
 
     @property
@@ -87,18 +87,22 @@ class Budget:
             if not updated.rowcount:
                 raise ValueError("Inactive turn")
 
+    def stop(self, reason):
+        diagnostics.record("graph", "", monotonic(), reason, kind="action")
+        raise Reached(reason)
+
     def tool(self, name):
         if self.remaining_seconds() <= 0:
-            raise Reached()
+            self.stop("deadline")
         with self.lock:
             if name in MANDATORY:
                 if name in self.mandatory or (name in WRITES and self.mandatory & WRITES):
-                    raise Reached()
+                    self.stop("repeat_limit")
                 self.mandatory.add(name)
                 return
             reserve = 1 + int(self.booking and "recheck_departure" not in self.mandatory)
             if self.remaining_calls <= reserve:
-                raise Reached()
+                self.stop("tool_limit")
             self.debit("reads")
 
     def model(self):
@@ -106,6 +110,7 @@ class Budget:
             if self.privacy_blocked:
                 return False
             if not self.remaining_models:
+                diagnostics.record("graph", "", monotonic(), "model_limit", kind="action")
                 self.model_refused = True
                 return False
             self.debit("models")
@@ -118,7 +123,7 @@ class Budget:
             key = (task.tool, json.dumps(task.arguments, sort_keys=True))
             self.proposed[key] += 1
             if self.proposed[key] > self.repeats + 1:
-                raise Reached()
+                self.stop("repeat_limit")
 
     def progress(self, value):
         if isinstance(value, BaseModel):

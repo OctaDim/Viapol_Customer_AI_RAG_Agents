@@ -11,13 +11,28 @@ from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.security import HTTPBasic, HTTPBasicCredentials
 from psycopg.errors import UniqueViolation
 from psycopg.types.json import Jsonb
-from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, SecretStr, ValidationError
+from pydantic import (
+    AwareDatetime,
+    BaseModel,
+    ConfigDict,
+    Field,
+    SecretStr,
+    ValidationError,
+)
 
-from . import admin_sessions, admin_settings, routing, staff_access, store, telegram_receivers
+from . import (
+    admin_sessions,
+    admin_settings,
+    diagnostics,
+    routing,
+    staff_access,
+    store,
+    telegram_receivers,
+)
 from .delivery import CASE_NOT_EXPIRED, retention_parameters
 
 router = APIRouter(prefix="/admin")
-basic = HTTPBasic(auto_error=False)
+basic_credentials = Depends(HTTPBasic(auto_error=False))
 ACCOUNT_COLUMNS = (
     "id,login,display_name,telegram_chat,role,enabled,deleted,can_replace,can_restore,"
     "created_at,updated_at,enabled_at,disabled_at,deleted_at"
@@ -27,7 +42,7 @@ ACTIVE_DAG_STATES = ("queued", "running")
 JOB_NAME = re.compile(r"viapol_[a-z_]+")
 
 
-def admin(request: Request, credentials: HTTPBasicCredentials | None = Depends(basic)):
+def admin(request: Request, credentials: HTTPBasicCredentials | None = basic_credentials):
     token = request.cookies.get(admin_sessions.COOKIE)
     modifies = request.method not in {"GET", "HEAD", "OPTIONS"}
     if token:
@@ -45,10 +60,16 @@ def admin(request: Request, credentials: HTTPBasicCredentials | None = Depends(b
     raise HTTPException(401, "Войдите в панель", headers=admin_sessions.ERROR_HEADERS)
 
 
-def superadmin(account=Depends(admin)):
+admin_required = Depends(admin)
+
+
+def superadmin(account=admin_required):
     if account["role"] != "super":
         raise HTTPException(403)
     return account
+
+
+superadmin_required = Depends(superadmin)
 
 
 def current_account(db, account, *, require_super=False):
@@ -198,14 +219,14 @@ def sign_in(body: Login, request: Request):
 
 
 @router.get("/session")
-def read_session(request: Request, account=Depends(admin)):
+def read_session(request: Request, account=admin_required):
     token = request.cookies.get(admin_sessions.COOKIE)
     return JSONResponse({"login": account["login"], "csrf": admin_sessions.csrf_token(token) if token else None},
                         headers=admin_sessions.ERROR_HEADERS)
 
 
 @router.delete("/session")
-def sign_out(request: Request, account=Depends(admin)):
+def sign_out(request: Request, account=admin_required):
     token = request.cookies.get(admin_sessions.COOKIE)
     if token:
         with store.connect() as db:
@@ -228,7 +249,7 @@ def assets(asset: str):
 
 
 @router.get("/config")
-def config(account=Depends(admin)):
+def config(account=admin_required):
     with store.connect() as db:
         row = db.execute("SELECT value,revision FROM settings WHERE id").fetchone()
     values = admin_settings.public_tree(row["value"])
@@ -237,13 +258,13 @@ def config(account=Depends(admin)):
 
 
 @router.get("/telegram")
-def telegram_status(account=Depends(admin)):
+def telegram_status(account=admin_required):
     with store.connect() as db:
         return admin_settings.public_tree(telegram_receivers.admin_state(db, store.config(db)))
 
 
 @router.post("/knowledge/probe")
-def probe_knowledge(account=Depends(admin)):
+def probe_knowledge(account=admin_required):
     from . import source_mcp
     from .knowledge import search
 
@@ -275,7 +296,7 @@ def probe_knowledge(account=Depends(admin)):
 
 
 @router.get("/export")
-def export(account=Depends(admin)):
+def export(account=admin_required):
     with store.connect() as db:
         content = tomli_w.dumps(admin_settings.public_tree(store.config(db)))
     return Response(content, media_type="application/toml",
@@ -283,17 +304,17 @@ def export(account=Depends(admin)):
 
 
 @router.post("/preview")
-def preview(body: Change, account=Depends(admin)):
+def preview(body: Change, account=admin_required):
     return change(body, account)
 
 
 @router.post("/apply")
-def apply(body: Confirm, account=Depends(admin)):
+def apply(body: Confirm, account=admin_required):
     return change(body, account, True)
 
 
 @router.get("/settings-history")
-def settings_history(account=Depends(admin)):
+def settings_history(account=admin_required):
     with store.connect() as db:
         return db.execute("""
             SELECT revision,actor,created_at,changes,restored_from
@@ -310,7 +331,7 @@ CASE_FILTER = """
 
 
 @router.get("/cases")
-def cases(account=Depends(admin)):
+def cases(account=admin_required):
     with store.connect() as db:
         cfg = store.config(db)
         admins = staff_access.historical_administrator_chats(db, cfg)
@@ -325,15 +346,31 @@ def cases(account=Depends(admin)):
         """, (admins, *retention_parameters(cfg))).fetchall()
 
 
-@router.get("/cases/{ident}")
-def case_details(ident: int, account=Depends(admin)):
+def authorized_case(db, ident, account):
+    current_account(db, account)
+    cfg = store.config(db)
+    case = db.execute(f"SELECT c.* FROM cases c WHERE c.id=%s AND {CASE_FILTER} AND ({CASE_NOT_EXPIRED})",
+                      (ident, staff_access.historical_administrator_chats(db, cfg),
+                       *retention_parameters(cfg))).fetchone()
+    if case is None:
+        raise HTTPException(404)
+    return case
+
+
+@router.get("/cases/{ident}/diagnostics", response_model=list[diagnostics.Detail])
+def case_diagnostics(ident: int, account=admin_required):
     with store.connect() as db:
-        cfg = store.config(db)
-        case = db.execute(f"SELECT c.* FROM cases c WHERE c.id=%s AND {CASE_FILTER} AND ({CASE_NOT_EXPIRED})",
-                          (ident, staff_access.historical_administrator_chats(db, cfg),
-                           *retention_parameters(cfg))).fetchone()
-        if case is None:
-            raise HTTPException(404)
+        authorized_case(db, ident, account)
+        try:
+            return list(diagnostics.details(db, ident))
+        except (ValueError, TypeError, KeyError):
+            raise HTTPException(500, "Invalid diagnostic history") from None
+
+
+@router.get("/cases/{ident}")
+def case_details(ident: int, account=admin_required):
+    with store.connect() as db:
+        case = authorized_case(db, ident, account)
         messages = db.execute("""
             SELECT author,body,public,actor,created_at FROM messages
             WHERE case_id=%s AND author!='draft' ORDER BY id
@@ -355,7 +392,7 @@ def case_details(ident: int, account=Depends(admin)):
 
 
 @router.get("/accounts")
-def accounts(account=Depends(superadmin)):
+def accounts(account=superadmin_required):
     with store.connect() as db:
         current_account(db, account, require_super=True)
         return db.execute(f"SELECT {ACCOUNT_COLUMNS} FROM accounts ORDER BY id").fetchall()
@@ -368,7 +405,7 @@ class AccountInput(BaseModel):
 
 
 @router.post("/accounts")
-def add_account(body: AccountInput, account=Depends(superadmin)):
+def add_account(body: AccountInput, account=superadmin_required):
     login, password = body.login.strip(), body.password.get_secret_value()
     if not login or not password:
         raise HTTPException(422, "Укажите логин и пароль")
@@ -431,12 +468,12 @@ def change_account(ident, body, account):
 
 
 @router.patch("/accounts/{ident}")
-def update_account(ident: int, body: AccountUpdate, account=Depends(superadmin)):
+def update_account(ident: int, body: AccountUpdate, account=superadmin_required):
     return change_account(ident, body, account)
 
 
 @router.delete("/accounts/{ident}")
-def delete_account(ident: int, account=Depends(superadmin)):
+def delete_account(ident: int, account=superadmin_required):
     if ident == account["id"]:
         raise HTTPException(403, "Удалить учётную запись может другой супер-администратор")
     with store.connect() as db:
@@ -456,7 +493,7 @@ class TelegramBinding(BaseModel):
 
 
 @router.post("/accounts/{ident}/telegram")
-def bind_telegram(ident: int, body: TelegramBinding, account=Depends(superadmin)):
+def bind_telegram(ident: int, body: TelegramBinding, account=superadmin_required):
     return change_account(ident, AccountUpdate(telegram_chat=body.telegram_chat), account)
 
 
@@ -529,7 +566,7 @@ def observe_jobs():
 
 
 @router.get("/jobs", response_model=list[AirflowJobStatus])
-def jobs(account=Depends(admin)):
+def jobs(account=admin_required):
     with store.connect() as db:
         db.execute("SELECT pg_advisory_xact_lock(hashtextextended('airflow-status',0))")
         url = store.config(db)["airflow"]["url"]
@@ -550,7 +587,7 @@ def jobs(account=Depends(admin)):
 
 
 @router.post("/jobs/{name}", response_model=AirflowRun)
-def start_job(name: str, idempotency_key: str = Header(min_length=1), account=Depends(admin)):
+def start_job(name: str, idempotency_key: str = Header(min_length=1), account=admin_required):
     if not JOB_NAME.fullmatch(name):
         raise HTTPException(422, "Некорректное имя задания")
     operation = store.digest(idempotency_key)
@@ -580,7 +617,7 @@ def start_job(name: str, idempotency_key: str = Header(min_length=1), account=De
 
 
 @router.get("/event-failures")
-def event_failures(account=Depends(admin)):
+def event_failures(account=admin_required):
     with store.connect() as db:
         return db.execute("""
             SELECT DISTINCT ON (bot,seq) id,bot,seq,opened,actor,completed FROM failures
@@ -589,7 +626,7 @@ def event_failures(account=Depends(admin)):
 
 
 @router.post("/event-failures/{ident}/retry")
-def restart_failed(ident: int, background: BackgroundTasks, account=Depends(admin)):
+def restart_failed(ident: int, background: BackgroundTasks, account=admin_required):
     from . import failure_cycles, ingress
     with store.connect() as db:
         target = failure_cycles.restart(db, ident, login=account["login"])

@@ -375,6 +375,7 @@ def answer(t):
     p = dict(t["profile"])
     url, day = evidence["url"], evidence["day"]
     program = evidence["program"]
+    source = "api"
     if program:
         details = "\n".join([*program.data.included, *program.data.description[:1]])
         if t.get("program_detail"):
@@ -386,7 +387,8 @@ def answer(t):
             explanation = assessment.explain(t, [card], {url: data}, t["text"])
             if not explanation:
                 return unavailable_reply(t)
-            details = explanation[0]
+            lines, source = explanation
+            details = lines[0]
         reply = program.data.title + "\n" + details[:t["cfg"]["transport"]["message_characters"] // 2]
         if program.cached:
             reply += tr(t, "\nПрограмма по последней проверке ", "\nProgram from the last check on ") + program.checked_at
@@ -420,6 +422,6 @@ def answer(t):
     answer_basis = {"program": url} if program else {}
     if program and (meal := questions.official_meal(program.data.model_dump())):
         answer_basis["published_meal"] = meal
-    return {"profile": p, "cards": cards, "reply": reply, "answer_basis": answer_basis,
+    return {"profile": p, "cards": cards, "reply": reply, "answer_basis": answer_basis, "reply_source": source,
             "fact_candidates": evidence.get("facts", []),
             "program_observation": program.model_dump() if program else None}

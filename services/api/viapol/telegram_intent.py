@@ -9,10 +9,11 @@ from pydantic import (
     PositiveInt,
     StringConstraints,
     TypeAdapter,
+    ValidationError,
     field_validator,
 )
 
-from . import clarifications, preferences, tool_plan
+from . import clarifications, diagnostics, preferences, tool_plan
 from .pricing import CURRENCY, Budget
 
 TravelPreference = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=180,
@@ -185,9 +186,9 @@ Propose tasks only for advertised tools and known arguments. Never copy an examp
 def apply(reply, profile, today, routes, *, independent_profile=None, contact=None, definitions=(), rejection=None, message_id=None):
     try:
         data = Interpretation.model_validate_json(reply, strict=True)
-    except ValueError:
+    except ValidationError as error:
         if rejection is not None:
-            rejection.append("schema_rejected")
+            rejection.append(diagnostics.schema_reason(error))
         return None
     try:
         tool_plan.validate(data.tasks, definitions)

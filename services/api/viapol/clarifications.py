@@ -5,9 +5,9 @@ import re
 from time import monotonic
 from typing import Annotated
 
-from pydantic import BaseModel, ConfigDict, Field, StringConstraints
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints, ValidationError
 
-from . import case_context, preferences, turn_limits
+from . import case_context, diagnostics, preferences, turn_limits
 
 Detail = Annotated[str, StringConstraints(strip_whitespace=True, min_length=2, max_length=120)]
 
@@ -58,32 +58,36 @@ SALUTATION = re.compile(
 
 
 def acceptable(turn, proposal):
+    return rejection(turn, proposal) is None
+
+
+def rejection(turn, proposal):
     question = proposal.question
     profile = turn["profile"]
     combined = " ".join([question, *proposal.missing])
     if (not question.endswith("?") or "\n" in question or re.search(r"[.!;]\s", SALUTATION.sub("", question))
             or FORBIDDEN.search(combined)
             or (turn["lang"] == "ru") != bool(re.search("[а-яё]", question, re.IGNORECASE))):
-        return False
+        return "question_rejected"
     if turn.get("intent") == "tour_choice" and not re.search(
         r"тур|экскурси|поездк|маршрут|замен|остав|выб|tour|trip|excursion|replace|keep|which one",
         question, re.IGNORECASE
     ):
-        return False
+        return "wrong_program"
     previous = profile.get("pending_clarification", {})
     ambiguous = (proposal.ambiguity and proposal.ambiguity in turn["text"]
                  and CONFLICT.search(proposal.ambiguity))
     if not ambiguous:
         if previous.get("question") == question or previous.get("missing") == proposal.missing:
-            return False
+            return "question_repeated"
         if profile.get("people") and GROUP.search(combined):
-            return False
+            return "known_parameter"
         if profile.get("start") and profile.get("end") == profile["start"] and DAY.search(combined):
-            return False
+            return "known_parameter"
         for detail in proposal.missing:
             if profile.get(detail.lower().replace(" ", "_")):
-                return False
-    return True
+                return "known_parameter"
+    return None
 
 
 def current_preferences(profile):
@@ -120,21 +124,25 @@ def ask(turn, reason, *, evidence="", prefix="", actions=None):
         _call_model,
         _record,
         approved_fragments,
-        invalid_proposal,
         unavailable_reply,
     )
 
     case_context.check_active()
     check_started = monotonic()
-    def publishable(candidate):
-        if not acceptable(turn, candidate) or not relevant(turn, candidate):
-            return False
+    def check(candidate):
+        if problem := rejection(turn, candidate):
+            return problem
+        if not relevant(turn, candidate):
+            return "question_rejected"
         fields = [candidate.question, *candidate.missing]
-        return approved_fragments(turn, fields) == fields
+        return None if approved_fragments(turn, fields) == fields else "invalid_output"
 
     proposal = turn.get("clarification")
-    if proposal and not publishable(proposal):
-        _record("question", "", check_started, "question_rejected")
+    source = turn.get("intent_source", "unknown")
+    retry = False
+    if proposal and (problem := check(proposal)):
+        retry = True
+        _record("question", "", check_started, problem)
         # Never forward the rejected text or relax the controller. Generate a fresh question.
         proposal = None
         reason += " Ask a different, safe question without repeating what is already known."
@@ -146,21 +154,24 @@ def ask(turn, reason, *, evidence="", prefix="", actions=None):
         safe = approved_fragments(turn, fragments)
         if safe is not None:
             content = json.dumps({"language": turn["lang"], "task": reason, "fragments": safe}, ensure_ascii=False)
+            if retry:
+                _record("question", "", monotonic(), "repair", kind="action")
             for role in ("primary", "fallback"):
-                started = monotonic()
                 reply = turn_limits.invoke(_call_model, turn["cfg"], role, INSTRUCTION, content)
                 if not reply:
                     continue
+                started = monotonic()
                 model = turn["cfg"]["models"][role]["name"]
                 try:
                     candidate = Proposal.model_validate_json(reply)
-                except ValueError:
-                    _record("question", model, started, invalid_proposal(reply))
+                except ValidationError as error:
+                    _record("question", model, started, diagnostics.schema_reason(error), role=role)
                     continue
-                if not publishable(candidate):
-                    _record("question", model, started, "question_rejected")
+                if problem := check(candidate):
+                    _record("question", model, started, problem, role=role)
                     continue
-                _record("question", model, started, "success")
+                _record("question", model, started, "success", role=role)
+                source = role
                 proposal = candidate
                 break
     if proposal:
@@ -168,7 +179,7 @@ def ask(turn, reason, *, evidence="", prefix="", actions=None):
         profile = dict(turn["profile"])
         profile["pending_clarification"] = {"missing": proposal.missing, "question": proposal.question,
                                             "task": turn["intent"]}
-        return {"reply": prefix + proposal.question, "profile": profile, "actions": actions or []}
+        return {"reply": prefix + proposal.question, "reply_source": source, "profile": profile, "actions": actions or []}
     result = unavailable_reply(turn)
     result["reply"] = prefix + result["reply"]
     return result

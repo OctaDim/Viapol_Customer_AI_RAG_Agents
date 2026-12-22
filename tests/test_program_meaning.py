@@ -58,6 +58,7 @@ def test_semantic_answer_requires_support(monkeypatch, mode):
             "model_messages": [(text, datetime.now(UTC))], "profile": {"chosen": observation().rows[0].model_dump()}})
     if mode in ("en", "ru"):
         assert answer in result["reply"] and result["answer_basis"]["program"] == URL
+        assert result["reply_source"] == "primary"
     else:
         assert answer not in result["reply"] and result["primary_answer"] is False
     assert len(calls) <= 4
@@ -102,14 +103,15 @@ def test_train_comparison_preserves_departure_times_and_rejects_connection_promi
              else "The transfer is guaranteed."}]})
 
     with provider(monkeypatch, answer=model), turn_limits.scope(t["cfg"]):
-        reply = questions.render_comparison(t, cards, None, details)
+        reply, source = questions.render_comparison(t, cards, None, details)
+    assert source == ("primary" if supported else "api")
     assert "guaranteed" not in reply
     if supported:
         assert "Too early" in reply and "transfer is unconfirmed" in reply
     assert "09:00" in reply and "10:00" in reply
 
 
-def test_recover_when_city_question_repeats_known_departure(monkeypatch):
+def test_recover_when_city_question_repeats_known_departure(monkeypatch, caplog):
     from services.api.viapol import clarifications, turn_limits
     from tests.test_model_privacy import turn
 
@@ -121,6 +123,10 @@ def test_recover_when_city_question_repeats_known_departure(monkeypatch):
     with provider(monkeypatch, answer=lambda body: json.dumps(next(replies))), turn_limits.scope(t["cfg"]):
         result = clarifications.ask(t, "Resolve travel plans")
     assert result["reply"] == "Когда поедете?"
+    from tests.test_model_privacy import audit_results
+    results = audit_results(caplog)
+    assert results.index("no_novelty") < results.index("repair") < len(results) - 1
+    assert result["reply_source"] == "primary"
 
 
 @pytest.mark.parametrize("supported", [True, False])
@@ -186,7 +192,7 @@ def test_masked_wording_needs_new_answer_and_fresh_verification(monkeypatch, blo
     with provider(monkeypatch, verdict=controller, answer=model), turn_limits.scope(t["cfg"]):
         result = assessment.explain(t, [card], details, "Where is the walk?")
     assert attempts == (["answer"] if blocked else ["answer", "answer", "verify"])
-    assert result == (None if blocked else [clean])
+    assert result == (None if blocked else ([clean], "fallback"))
 
 
 @pytest.mark.parametrize("blocked", [False, True])

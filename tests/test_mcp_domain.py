@@ -67,6 +67,11 @@ def test_handoff_mcp_recovers_saved_input_and_replays_only_the_receipt(client, m
             # The recovery job also stores its own receipt in the inbox.
             row = db.execute("SELECT event,done FROM inbox WHERE bot='web' AND seq=%s", (event["seq"],)).fetchone()
             assert row["done"]
+            history = row["event"]["diagnostics"]
+            assert len(history["attempts"]) == 2
+            assert [s["result"] for a in history["attempts"] for s in a["steps"]
+                    if s["stage"] == "handoff_case"] == ["provider_unavailable", "success"]
+            assert history["publication"]["message"] > 0
             arguments = {"case":case, "bot":"web", "sequence":event["seq"],
                          "ticket":row["event"]["staff_handoff_receipt"]["ticket"]}
 

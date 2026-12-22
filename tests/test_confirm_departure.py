@@ -1,4 +1,4 @@
-from datetime import date, datetime, timedelta, timezone
+from datetime import UTC, date, datetime, timedelta
 
 import pytest
 
@@ -26,14 +26,14 @@ def minsk_december_7(monkeypatch):
     class FrozenDatetime(datetime):
         @classmethod
         def now(cls, tz=None):
-            return cls(2026, 12, 6, 21, 26, tzinfo=timezone.utc).astimezone(tz)
+            return cls(2026, 12, 6, 21, 26, tzinfo=UTC).astimezone(tz)
 
     monkeypatch.setattr(dialogue, "datetime", FrozenDatetime)
 
 
 @pytest.mark.parametrize("text", ["завтра", "8 декабря", "8 декабря 2026 года"])
 def test_date_reply_starts_search_for_existing_group(monkeypatch, minsk_december_7, text):
-    monkeypatch.setattr(dialogue, "consult_model", lambda turn, missing: "Уточните дату поездки.")
+    monkeypatch.setattr(dialogue, "consult_model", lambda turn, missing: ("Уточните дату поездки.", "primary"))
     first = graph_turn(monkeypatch, [], {}, "Хочу на экскурсию 2 человека")
     assert first["reply"] == "Уточните дату поездки."
 
@@ -45,7 +45,7 @@ def test_date_reply_starts_search_for_existing_group(monkeypatch, minsk_december
 
 
 def test_complete_request_with_tomorrow_starts_search(monkeypatch, minsk_december_7):
-    monkeypatch.setattr(dialogue, "consult_model", lambda turn, missing: "Уточните дату поездки.")
+    monkeypatch.setattr(dialogue, "consult_model", lambda turn, missing: ("Уточните дату поездки.", "primary"))
     day = "2026-12-08"
     result = graph_turn(monkeypatch, [row(day)], {}, "Хочу на завтра на экскурсию 2 человека")
     assert result["profile"]["people"] == 2
@@ -143,9 +143,11 @@ def test_open_ended_availability_must_be_confirmed(monkeypatch):
 
 
 def test_cached_program_repeated_on_two_dates_remains_two_departures(monkeypatch):
-    import httpx
+    from datetime import datetime
     from types import SimpleNamespace
-    from datetime import datetime, timezone
+
+    import httpx
+
     from services.api.viapol import catalog
     class CachedDatabase:
         def execute(self, query, *args):
@@ -153,7 +155,7 @@ def test_cached_program_repeated_on_two_dates_remains_two_departures(monkeypatch
                 return SimpleNamespace(fetchone=lambda: {"id": 1})
             return SimpleNamespace(fetchone=lambda: {
                 "rows":[row(START),row(NEXT)],
-                "checked":datetime.now(timezone.utc)})
+                "checked":datetime.now(UTC)})
     def timeout(*args, **kwargs):
         raise httpx.ReadTimeout("test")
     monkeypatch.setattr("viapol_mcp.site.fetch",timeout)

@@ -71,7 +71,7 @@ def test_real_screening_at_http_boundary(monkeypatch, recognizers, caplog):
 @pytest.mark.parametrize(("fields", "code"), [
     ('"adults":2,"children":1,"people":1', "business_rejected"),
     ('"tasks":[{"id":"a","tool":"unknown","arguments":{}}]', "tool_rejected"),
-    ('"unknown":0', "schema_rejected"),
+    ('"unknown":0', "extra_field"),
 ])
 def test_rejection_reason_at_model_boundary(monkeypatch, caplog, fields, code):
     monkeypatch.setattr(privacy, "entity_spans", lambda *_: [])
@@ -79,4 +79,6 @@ def test_rejection_reason_at_model_boundary(monkeypatch, caplog, fields, code):
     t.update(profile={}, model_messages=[(t["text"], datetime.now(UTC))])
     with provider(monkeypatch, answer='{"intent":"plan",' + fields + '}'):
         assert dialogue.interpret_telegram(t)["intent"] == "model_unavailable"
-    assert audit_results(caplog) == ["approved", code, "fallback", code, "both_failed"]
+    assert audit_results(caplog) == [
+        "received", "approved", "received", code, "fallback", "received", code, "both_failed",
+    ]

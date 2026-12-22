@@ -12,6 +12,7 @@ from . import (
     case_context,
     catalog,
     catalog_progress,
+    diagnostics,
     dialogue,
     failure_cycles,
     handoff_mcp,
@@ -40,6 +41,7 @@ def fields(update):
 
 
 def accept(db, bot, update):
+    update = {key: value for key, value in update.items() if key != "diagnostics"}
     seq = str(update["update_id"])
     _, message, chat, _, _ = fields(update)
     stream = str(chat.get("id", seq))
@@ -200,6 +202,7 @@ def claim(bot, *, stream=None, case_id=None):
             # A process may crash on its final permitted attempt without being
             # able to call fail(). Expiry must consume that attempt as well.
             record_failure(db, row, store.config(db), exhausted=True)
+        diagnostics.begin(db, row)
         attempt = uuid4()
         reply_stream.finish(db, row)
         phase = catalog_progress.claim_phase(db, row, attempt)
@@ -352,6 +355,7 @@ def clear_deferred(db, row):
 def forward_deferred(db, case, row):
     if row:
         routing.forward_to_owner(db, case, row["work_text"], message_id=row["event"].get("public_input_id"))
+        diagnostics.publication(db, row, "forwarded")
         clear_deferred(db, row)
 
 
@@ -365,7 +369,8 @@ def defer_search(db, case, item, turn):
     """, (case["id"], item["created_at"], item["seq"], item["bot"])).fetchone()
     if not next_item or not assistant_free_form(case | {"state": turn["profile"]}, next_item):
         return False
-    result = {key: turn[key] for key in ("intent", "profile", "reply", "primary_answer", "substantive", "cards", "actions", "card_evidence", "fact_candidates", "program_observation") if key in turn}
+    diagnostics.publication(db, item, "deferred")
+    result = {key: turn[key] for key in ("unavailable", "reply_source", "intent", "profile", "reply", "primary_answer", "substantive", "cards", "actions", "card_evidence", "fact_candidates", "program_observation") if key in turn}
     db.execute("""
         UPDATE inbox SET event=event || jsonb_build_object('deferred_search', %s::jsonb) WHERE bot=%s AND seq=%s
     """, (Jsonb(result), item["bot"], item["seq"]))
@@ -380,8 +385,9 @@ def finish_previous(db, current, deferred, item, turn, cfg):
         if not same_search and not earlier["profile"].get("pending_clarification"):
             if preferences_changed(current["state"], earlier["profile"]):
                 increase_selection_version(db, current)
-            routing.publish_turn(db,current,deferred["work_text"],cfg,earlier,
+            answer = routing.publish_turn(db,current,deferred["work_text"],cfg,earlier,
                                  message_id=deferred["event"].get("public_input_id"))
+            diagnostics.publish(db, deferred, earlier, answer)
             current["state"] = earlier["profile"]
             if earlier["profile"].get("contact_offered"):
                 turn["profile"]["contact_offered"] = True
@@ -394,6 +400,8 @@ def finish_previous(db, current, deferred, item, turn, cfg):
                 for field in PUBLISHED_LISTS:
                     if field in earlier["profile"]:
                         turn["profile"][field] = earlier["profile"][field]
+        else:
+            diagnostics.publication(db, deferred, "combined", successor=item["event"]["public_input_id"])
         clear_deferred(db, deferred)
     return model_turn and defer_search(db, current, item, turn)
 
@@ -467,6 +475,7 @@ def execute(item):
             item["work_text"]=row["work_text"]
             item["turn_parts"]=row["turn_parts"]
             item["event"]=row["event"]
+            diagnostics.begin(db, row)
     if case_id is None or item["bot"] == "staff":
         with store.connect() as db:
             if case_id is not None:
@@ -487,6 +496,7 @@ def execute(item):
         if not saved:
             return False
         if source_mcp.enabled() and not authorized_turn(db, case, saved):
+            diagnostics.publication(db, item, "stopped")
             complete(db, item)
             return True
         requested_lang = item["event"].get("lang") if item["bot"] == "web" else None
@@ -498,9 +508,11 @@ def execute(item):
         deferred = deferred_search(db, case)
         if case["mode"]=="human":
             route_to_owner(db, case, deferred, item)
+            diagnostics.publication(db, item, "forwarded")
             complete(db,item)
             return True
-        cfg=store.config(db)
+        settings = db.execute("SELECT value,revision FROM settings WHERE id").fetchone()
+        cfg = settings["value"]
         if source_mcp.enabled():
             turn_limits.begin_attempt(db, saved, cfg)
         retry = case_context.resume(db, case, saved) if source_mcp.enabled() else None
@@ -508,7 +520,8 @@ def execute(item):
                 or item["work_text"].startswith(("/staff", "pick:", "/fare ", "staff-question:"))
                 or item["bot"] == "web" and not item["work_text"].startswith("/")):
             catalog_progress.report(db, case, item, "searching")
-    with measure("dialogue_turn") as timing, turn_limits.scope(cfg, saved if source_mcp.enabled() else None):
+    with (measure("dialogue_turn") as timing, diagnostics.processing(item, settings["revision"]),
+          turn_limits.scope(cfg, saved if source_mcp.enabled() else None)):
         result = execute_dialogue(item, case, cfg, deferred, retry)
         if result is not True:
             timing.result = "refused"
@@ -588,8 +601,10 @@ def execute_dialogue(item, case, cfg, deferred, retry):
             return False
         if current["mode"]=="human":
             route_to_owner(db, current, deferred, item)
+            diagnostics.publication(db, item, "forwarded")
         elif (current["assignment_version"],current["selection_version"],current["mode"],current["state"]) != (
               case["assignment_version"],case["selection_version"],case["mode"],case["state"]):
+            diagnostics.action(db, item, "recalculate")
             db.execute("UPDATE inbox SET attempt_id=NULL,attempt_until=NULL WHERE bot=%s AND seq=%s",
                        (item["bot"],item["seq"]))
             reply_stream.finish(db, item)
@@ -639,6 +654,7 @@ def execute_dialogue(item, case, cfg, deferred, retry):
                     increase_selection_version(db, current)
                 answer = routing.publish_turn(db, current, item["work_text"], cfg, turn,
                                               message_id=item["event"].get("public_input_id"))
+                diagnostics.publish(db, item, turn, answer)
                 catalog_progress.replace_answer(db, item, answer)
                 after_publish = knowledge.persist(db,current,cfg,pending,fragment,delayed,answer,
                                                   item["event"].get("public_input_id"))
@@ -659,6 +675,7 @@ def commit_context(cfg, item, context_key, pending=None, delayed=False):
     if receipt.status == "conflict":
         with store.connect() as db:
             if held(db, item):
+                diagnostics.action(db, item, "recalculate")
                 db.execute("UPDATE inbox SET attempt_id=NULL,attempt_until=NULL WHERE bot=%s AND seq=%s",
                            (item["bot"], item["seq"]))
                 reply_stream.finish(db, item)
@@ -679,6 +696,7 @@ def fail(item):
 
 
 def record_failure(db, row, cfg, exhausted):
+    diagnostics.action(db, row, "exhausted" if exhausted else "retry")
     limits=cfg["telegram_ingress"]
     db.execute("""UPDATE inbox SET failed=%s,attempt_id=NULL,attempt_until=NULL,
                next_attempt=now()+%s*interval '1 minute' WHERE bot=%s AND seq=%s""",

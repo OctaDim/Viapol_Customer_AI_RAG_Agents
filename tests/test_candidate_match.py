@@ -18,7 +18,7 @@ from tests.test_model_privacy import provider
 
 
 @pytest.mark.parametrize("mode", ["fourth", "none", "foreign", "stale", "partial", "unknown", "blocked", "route", "incomplete"])
-def test_evaluate_every_departure_before_shortlisting(monkeypatch, mode):
+def test_evaluate_every_departure_before_shortlisting(monkeypatch, mode, caplog):
     cfg = store.local_defaults(include_local=False)
     cfg["models"]["primary"].update(name="dialogue", url="http://primary.invalid/v1")
     cfg["models"]["controller"].update(name="privacy")
@@ -96,6 +96,11 @@ def test_evaluate_every_departure_before_shortlisting(monkeypatch, mode):
     if mode == "blocked":
         assert not batches and not cards and result["primary_answer"] is False
         return
+    from tests.test_model_privacy import audit_results
+    if mode in ("fourth", "none"):
+        assert "mandatory_conflict" in audit_results(caplog)
+    if mode in ("unknown", "partial"):
+        assert "unconfirmed" in audit_results(caplog)
     assert len(batches[0]) == 4
     if mode == "route":
         assert [card["url"] for card in cards] == [rows[3].url]

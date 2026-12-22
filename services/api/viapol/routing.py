@@ -236,6 +236,7 @@ def publish_departure_card(db, case, card, body, buttons, limits, selection_vers
             args = context | {"text": text}
             queue(db, "public", chat, "sendMessage", args | (markup if index == len(parts) - 1 else {}), case["id"],
                   selection_version=selection_version, public_message=ident)
+    return ident
 
 
 def handoff_request_text(c, p, request):
@@ -492,6 +493,7 @@ def publish_turn(db,c,text,cfg,turn,*,message_id=None):
             FROM messages m WHERE c.id=%s AND m.id=%s
         """, (cfg['handoff']['tourist_inactivity_minutes'], c['id'], reply_id))
     cards = turn.get('cards', [])
+    turn['published_cards'] = []
     for index, card in enumerate(cards):
         official = turn.get("card_evidence", {}).get(programs.program_url(card.get("url"))) or {}
         advantages = list(assessment.lines(card, lang))
@@ -527,7 +529,8 @@ def publish_turn(db,c,text,cfg,turn,*,message_id=None):
         card_buttons = [[{'text':label,'callback_data':'pick:'+card['key']}]]
         if cfg["catalog"]["show_website_link"] and card.get("url"):
             card_buttons.append([{"text": "Viapol website" if en else "На сайт Виаполь", "url": card["url"]}])
-        publish_departure_card(db, c, card, body, card_buttons, cfg["transport"], selection_version)
+        card_id = publish_departure_card(db, c, card, body, card_buttons, cfg["transport"], selection_version)
+        turn["published_cards"].append(card_id)
     if applied:
         company_facts.remember(db, reply_id, applied)
     transfer = None

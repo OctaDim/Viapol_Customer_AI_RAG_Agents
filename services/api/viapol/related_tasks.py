@@ -162,7 +162,7 @@ def combine(turn):
             "I can compare published programs and departure dates.")}
     details = program_details(flow)
     offer = state["offer"]
-    reply = questions.render_comparison(turn, cards, offer, details)
+    reply, result["reply_source"] = questions.render_comparison(turn, cards, offer, details)
     if external_link(turn) and not offer:
         reply += tr(turn, "\nНе удалось проверить предложение по ссылке.", "\nI could not verify the linked offer.")
     if state.get("resolved"):

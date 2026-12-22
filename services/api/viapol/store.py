@@ -21,8 +21,8 @@ class InitialSettingsError(ValueError):
     """The first-start settings could not be loaded into a new database."""
 
 
-def connect():
-    return psycopg.connect(os.environ["VIAPOL_DATABASE_URL"], row_factory=dict_row)
+def connect(**options):
+    return psycopg.connect(os.environ["VIAPOL_DATABASE_URL"], row_factory=dict_row, **options)
 
 
 def local_defaults(*, include_local=True):

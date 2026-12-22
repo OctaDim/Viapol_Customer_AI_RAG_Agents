@@ -50,7 +50,7 @@ def prepare(case, item, turn, bump, pending, fragment, delayed):
         ticket=key.ticket, attempt=str(item["attempt_id"]), version=case["assignment_version"], selection=case["selection_version"],
         mode=case["mode"], profile=case["state"], bump_selection=bump, query=pending[0] if pending else None,
         fragment=fragment, delayed=delayed, probe_ok=bool(pending and not delayed and pending[1].result()),
-        turn={field: turn[field] for field in ("profile", "reply", "actions", "additional_tour", "primary_answer", "substantive", "intent",
+        turn={field: turn[field] for field in ("unavailable", "reply_source", "profile", "reply", "actions", "additional_tour", "primary_answer", "substantive", "intent",
                                                "handoff", "handoff_request", "cards", "card_evidence", "fact_candidates", "company_reply", "same_search", "verification_id", "program_observation") if field in turn},
     )
     return key, prepared
@@ -99,7 +99,8 @@ def publish(db, cfg, case, item, prepared):
         prepared.turn["profile"]["options"] = [cards.get(row["key"], row) for row in options]
     turn_id = item["event"].get("public_input_id")
     answer = routing.publish_turn(db, case, item["work_text"], cfg, prepared.turn, message_id=turn_id)
-    from . import catalog_progress
+    from . import catalog_progress, diagnostics
+    diagnostics.publish(db, item, prepared.turn, answer)
     catalog_progress.replace_answer(db, item, answer)
     query_id = None
     if prepared.query and turn_id:

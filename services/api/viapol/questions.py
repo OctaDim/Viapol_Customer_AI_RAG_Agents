@@ -166,9 +166,12 @@ def compare(db, turn, offer=None):
             turn["agenda"].next_step = "dispatch"
             return {"agenda": turn["agenda"]}
         details = related_tasks.program_details(turn["agenda"])
-        return {"reply": render_comparison(turn, cards, offer, details), "fact_candidates": state["facts"]}
-    evidence = published_details(db, turn, cards)
-    return {"reply": render_comparison(turn, cards, offer, evidence), "fact_candidates": company_facts.read(turn)}
+        facts = state["facts"]
+    else:
+        details = published_details(db, turn, cards)
+        facts = company_facts.read(turn)
+    reply, source = render_comparison(turn, cards, offer, details)
+    return {"reply": reply, "reply_source": source, "fact_candidates": facts}
 
 
 def render_comparison(turn, cards, offer, evidence):
@@ -178,8 +181,9 @@ def render_comparison(turn, cards, offer, evidence):
             and any(rows) and (turn.get("linked_comparison") or turn.get("intent") == "compare")):
         answers = assessment.explain(turn, cards, evidence, turn["text"])
         if answers:
+            lines, source = answers
             return "\n\n".join(comparison_lines(turn, card, data, answer)
-                                  for card, data, answer in zip(cards, rows, answers, strict=True))
+                                  for card, data, answer in zip(cards, rows, lines, strict=True)), source
         else:
             parts = [translated(turn, "Не удалось проверить все условия сравнения.",
                                 "I could not verify all comparison criteria.")]
@@ -189,7 +193,7 @@ def render_comparison(turn, cards, offer, evidence):
         if rows and official_meal(rows[0]) == "included" and offer.get("meal") == "extra":
             parts.append(translated(turn, "У Виаполя обед входит в опубликованную стоимость.",
                                     "Viapol’s published fare includes lunch."))
-    return "\n\n".join(parts)
+    return "\n\n".join(parts), "api"
 
 
 DAYS_RU = ("понедельник", "вторник", "среда", "четверг", "пятница", "суббота", "воскресенье")
@@ -593,13 +597,14 @@ def answer(db, turn, profile, card, text):
         answers = assessment.explain(turn, [card], {url: data}, text)
         if not answers:
             return unavailable_reply(turn)
-        reply = name + "\n" + answers[0]
+        lines, source = answers
+        reply = name + "\n" + lines[0]
         if data.get("cached"):
             reply += translated(turn, "\nПоследняя проверка — ", "\nLast checked on ") + data["checked_at"]
         basis = {"program": card["url"]}
         if meal:
             basis["published_meal"] = meal
-        return {"profile": profile, "reply": reply, "answer_basis": basis}
+        return {"profile": profile, "reply": reply, "answer_basis": basis, "reply_source": source}
     if meal == "extra" and MEAL.search(text):
         return {"profile": profile, "answer_basis": {"program": card["url"], "published_meal": meal},
                 "reply": name + translated(turn, ": обед оплачивается отдельно по опубликованной программе.",

@@ -13,6 +13,7 @@ from viapol_mcp.timing import measure
 
 from . import (
     catalog_progress,
+    diagnostics,
     ingress,
     privacy,
     reply_stream,
@@ -227,6 +228,7 @@ def claim_command(bot):
                 db.execute("UPDATE outbox SET status='expired',failure_outcome='unknown' WHERE id=%s", (cmd['id'],))
             else:
                 defer_delivery(db, cmd, cfg['telegram_delivery'], 'unknown', keep_receipt=True)
+                diagnostics.delivery(db, cmd, "unknown")
                 tourist_feedback.reconcile(db, cmd)
         if not cmd:
             return {}
@@ -367,6 +369,7 @@ def send_failed(bot:Bot,command:int,body:SendFailure):
             raise HTTPException(409)
         if cmd['status']!='ready' or not cmd['send_started']:
             return {'recorded':False}
+        diagnostics.delivery(db, cmd, "unknown" if body.outcome == "unknown" else "delivery_failed")
         if "replaces_progress" in cmd["args"] and body.outcome in ("retry", "message_gone"):
             catalog_progress.fallback_text(db, cmd, gone=body.outcome == "message_gone")
             return {"recorded": True}
@@ -481,6 +484,7 @@ def ack(bot:Bot,command:int,body:Ack):
         keep_admin_history(db, cmd)
         sent = db.execute("UPDATE outbox SET status='sent',sent_at=now() WHERE id=%s RETURNING sent_at",
                           (command,)).fetchone()
+        diagnostics.delivery(db, cmd, "delivered")
         tourist_feedback.reconcile(db, cmd)
         if catalog_progress.is_command(cmd):
             catalog_progress.acknowledge(db, cmd, body.message_id)

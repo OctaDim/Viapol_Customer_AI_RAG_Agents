@@ -603,7 +603,13 @@ def test_midflight_input_preserves_only_independent_results(client, monkeypatch,
     with store.connect() as db:
         case=db.execute("SELECT state FROM cases").fetchone()
         texts=[r["body"] for r in db.execute("SELECT body FROM messages WHERE author='ai' ORDER BY id")]
+        from services.api.viapol import diagnostics
+
+        ident = db.execute("SELECT id FROM cases").fetchone()["id"]
+        first_turn, second_turn = list(diagnostics.details(db, ident))
         if new_message == "Нас пятеро":
+            assert first_turn.publication.successor == second_turn.inputs[0]
+            assert second_turn.publication.result == "answered"
             assert case["state"]["people"] == 5 and case["state"]["options"] == []
             assert not case["state"].get("previous_options")
             assert any("вас 5" in body for body in texts)
@@ -612,6 +618,7 @@ def test_midflight_input_preserves_only_independent_results(client, monkeypatch,
             assert case["state"]["people"] == 4
             assert [card["title"] for card in case["state"]["options"]] == ["Семейный Несвиж"]
             assert len(texts) == 3
+            assert len(first_turn.publication.cards) == 1
             assert "Семейный Несвиж" in texts[1]
         assert not db.execute("SELECT 1 FROM inbox WHERE event ? 'deferred_search'").fetchone()
 

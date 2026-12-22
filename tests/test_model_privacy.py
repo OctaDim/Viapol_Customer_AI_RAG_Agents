@@ -104,8 +104,8 @@ def test_openai_intent_and_failover_use_chat_completion_parameters(monkeypatch, 
         assert not {"reasoning", "max_tokens"} & body.keys()
         assert model in caplog.text
     assert "synthetic-" not in caplog.text and t["text"] not in caplog.text
-    assert audit_results(caplog) == (["approved", "timeout", "fallback", "success"]
-                                     if fail_primary else ["approved", "success"])
+    assert audit_results(caplog) == (["received", "approved", "timeout", "fallback", "received", "success"]
+                                     if fail_primary else ["received", "approved", "received", "success"])
 
 
 def test_openai_effort_can_be_changed_per_role(monkeypatch):
@@ -222,7 +222,7 @@ def test_control_rejection_never_falls_back(monkeypatch, verdict, caplog):
         assert dialogue.consult_model(turn(),["group size"]) is None
     assert [c[2]["model"] for c in calls]==["privacy"]
     assert calls[0][2]["reasoning"] == {"effort": "none"}
-    assert audit_results(caplog) == ["controller_refused"]
+    assert audit_results(caplog) == ["received", "controller_refused"]
 
 
 def audit_results(caplog):
@@ -249,7 +249,7 @@ def test_tainted_model_name_does_not_reach_log(monkeypatch, caplog, model):
     ("provider_unavailable", {"primary_ok": False}),
     ("rate_limit", {"primary_ok": False, "primary_status": 429}),
     ("invalid_json", {"answer": "SYNTHETIC_SECRET_IN_ERROR"}),
-    ("schema_rejected", {"answer": '{"intent":"plan","people":true}'}),
+    ("wrong_type", {"answer": '{"intent":"plan","people":true}'}),
 ])
 def test_intent_audit_after_validation_and_switch(monkeypatch, caplog, failure, options):
     monkeypatch.setattr(privacy, "entity_spans", lambda *args: [])
@@ -257,9 +257,9 @@ def test_intent_audit_after_validation_and_switch(monkeypatch, caplog, failure, 
     t.update(profile={}, model_messages=[(t["text"], datetime.now(UTC))])
     with provider(monkeypatch, fallback_ok=False, **options) as calls:
         assert dialogue.interpret_telegram(t)["intent"] == "model_unavailable"
-    assert audit_results(caplog) == ["approved", failure, "fallback",
-                                     "rate_limit" if failure == "rate_limit" else "provider_unavailable",
-                                     "both_failed"]
+    primary = ["received", failure] if "answer" in options else [failure]
+    fallback = "rate_limit" if failure == "rate_limit" else "provider_unavailable"
+    assert audit_results(caplog) == ["received", "approved", *primary, "fallback", fallback, "both_failed"]
     assert "SYNTHETIC_SECRET_IN_ERROR" not in caplog.text
     assert all(value not in caplog.text for value in (t["text"], "synthetic-primary", "synthetic-fallback"))
     for _, _, body in calls[1:]:
@@ -276,7 +276,7 @@ def test_semantic_check_has_separate_generation_settings(monkeypatch, caplog):
         ) == "included"
     assert calls[-1][2]["reasoning"] == {"effort": "medium"}
     assert calls[-1][2]["max_tokens"] == 230
-    assert audit_results(caplog) == ["approved", "success"]
+    assert audit_results(caplog) == ["received", "approved", "received", "success"]
 
 
 @pytest.mark.parametrize("operation", ["controller", "primary", "fallback", "stream"])
@@ -328,7 +328,7 @@ def test_continuous_output_cannot_extend_model_deadlines(monkeypatch, caplog, op
             else:
                 assert result["intent"] == "model_unavailable"
     assert closed == [{"controller": "privacy", "fallback": "reserve"}.get(operation, "dialogue")]
-    assert "timeout" in audit_results(caplog)
+    assert ("controller_timeout" if operation == "controller" else "timeout") in audit_results(caplog)
 
 
 def test_failed_local_processing_blocks_all_external_calls(monkeypatch, caplog):
@@ -654,4 +654,4 @@ def test_limit_is_not_reported_as_a_provider_failure(monkeypatch, caplog):
     t["cfg"]["itinerary"] = {"dialogue_model_calls": 1}
     with provider(monkeypatch, primary_ok=False), turn_limits.scope(t["cfg"]):
         assert dialogue.interpret_telegram(t)["intent"] == "model_unavailable"
-    assert audit_results(caplog) == ["approved", "provider_unavailable", "limit_reached"]
+    assert audit_results(caplog) == ["received", "approved", "provider_unavailable", "model_limit", "limit_reached"]

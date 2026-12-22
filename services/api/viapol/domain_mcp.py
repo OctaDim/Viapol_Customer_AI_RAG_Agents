@@ -30,6 +30,7 @@ from . import (
     catalog,
     company_facts,
     competitors,
+    diagnostics,
     handoff_mcp,
     programs,
     source_mcp,
@@ -311,7 +312,26 @@ async def call_tool(name: str, arguments: dict, allowed: Collection[str], timeou
     command = input_model.model_validate(arguments)
     with measure(name):
         async with turn_limits.operation(name):
-            return await _request(name, command, output_model, timeout, progress)
+            call = await asyncio.to_thread(diagnostics.Operation, name)
+            try:
+                result = await _request(name, command, output_model, timeout, progress)
+            except asyncio.CancelledError:
+                await asyncio.to_thread(call.finish, "cancelled")
+                raise
+            except TimeoutError:
+                await asyncio.to_thread(call.finish, "timeout")
+                raise
+            except ToolResultUnavailable:
+                await asyncio.to_thread(call.finish, "invalid_output")
+                raise
+            except ValueError:
+                await asyncio.to_thread(call.finish, "tool_rejected")
+                raise
+            except Exception:
+                await asyncio.to_thread(call.finish, "provider_unavailable")
+                raise
+            await asyncio.to_thread(call.finish, "success")
+            return result
 
 
 async def _request(name, command, output_model, timeout, progress):

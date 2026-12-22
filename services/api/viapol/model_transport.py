@@ -5,7 +5,7 @@ import os
 from contextlib import aclosing
 from time import monotonic
 
-from httpx import AsyncClient, TimeoutException
+from httpx import AsyncClient, NetworkError, TimeoutException
 from langsmith import tracing_context
 from pydantic import TypeAdapter, ValidationError
 
@@ -93,6 +93,8 @@ def failure(error):
     while error is not None:
         if isinstance(error, TimeoutError | TimeoutException):
             return "timeout"
+        if isinstance(error, NetworkError | ConnectionError):
+            return "network_error"
         if getattr(error, "status_code", None) == 429:
             return "rate_limit"
         if isinstance(error, json.JSONDecodeError):
