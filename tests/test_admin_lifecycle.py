@@ -695,6 +695,24 @@ def test_admin_import_browser_round_trip(panel, width):
             values = store.config(db)["itinerary"]
             assert (values["dialogue_mcp_calls"], values["dialogue_parallel_reads"]) == (8, 3)
             assert (values["dialogue_model_calls"], values["dialogue_repairs"], values["dialogue_repeats"]) == (12, 2, 0)
+        handoff = page.get_by_text("Передача сотруднику", exact=True)
+        handoff.click()
+        phone = page.get_by_role("checkbox", name="Передавать при наличии телефона туриста")
+        login = page.get_by_role("checkbox", name="Передавать при наличии Telegram-логина туриста")
+        expect(phone).to_be_checked()
+        expect(login).to_be_checked()
+        phone.uncheck()
+        page.get_by_role("spinbutton", name="Ожидание ответа туриста").fill("5")
+        page.locator("details").filter(has=handoff).get_by_role("button", name="Сравнить изменения").click()
+        expect(dialog.get_by_text("handoff.inactivity_allow_phone")).to_be_visible()
+        expect(dialog.get_by_text("handoff.tourist_inactivity_minutes")).to_be_visible()
+        dialog.get_by_label("Подтвердите пароль").fill(CHIEF[1])
+        dialog.get_by_role("button", name="Применить").click()
+        expect(dialog).not_to_be_visible()
+        with store.connect() as db:
+            policy = store.config(db)["handoff"]
+            assert policy["tourist_inactivity_minutes"] == 5
+            assert not policy["inactivity_allow_phone"] and policy["inactivity_allow_telegram_username"]
         page.get_by_role("button", name="Рабочий график").click()
         expect(page.get_by_label("Часовой пояс", exact=False)).to_have_value(current["work_calendar"]["timezone"])
         expect(page.get_by_label("Проверка сотрудников до открытия", exact=False)).to_have_value(
@@ -716,8 +734,8 @@ def test_admin_import_browser_round_trip(panel, width):
         expect(page.get_by_role("status").filter(has_text="Сохранена версия")).to_be_visible()
         page.get_by_role("button", name="История версий").click()
         versions = page.locator("summary").filter(has_text="chief")
-        expect(versions).to_have_count(2)
-        for index in range(2):
+        expect(versions).to_have_count(3)
+        for index in range(3):
             expect(versions.nth(index)).to_be_visible()
         assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
         page.get_by_role("button", name="Выйти").click()

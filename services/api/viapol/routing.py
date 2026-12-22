@@ -8,7 +8,7 @@ from zoneinfo import ZoneInfo
 from psycopg.types.json import Jsonb
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
-from . import assessment, company_facts, dialogue, programs, questions
+from . import assessment, company_facts, dialogue, programs, questions, tourist_wait
 from .delivery import CASE_NOT_EXPIRED, retention_parameters
 from .staff_access import administrator_chats
 from .store import channel_case, config, message
@@ -249,11 +249,17 @@ def handoff_request_text(c, p, request):
 def summary(c, p, request):
     en = c['lang'] == 'en'
     card = p.get('chosen')
+    contact = p.get("_inactivity_contact", {})
+    contacts = []
+    if p.get("phone") and contact.get("phone", True):
+        contacts.append(p["phone"])
+    if contact.get("username"):
+        contacts.append("@" + contact["username"])
     lines = [
         ('Request: ' if en else 'Просьба: ') + handoff_request_text(c, p, request),
         f"№{c['id']} · " + (card['title'] if card else p.get('route', 'Виаполь')),
         ('Group: ' if en else 'Участники: ') + str(p.get('people', '?')),
-        (('Contact: ' if en else 'Контакт: ') + p['phone']) if p.get('phone') else (
+        (('Contact: ' if en else 'Контакт: ') + " · ".join(contacts)) if contacts else (
             'No phone number provided' if en else 'Номер для звонка не указан'),
         card_text(card, c['lang']) if card else p.get('start', '—'),
     ]
@@ -419,7 +425,7 @@ def handoff(db,c,p,request,*,reopening=None):
 def tourist(db,c,text,cfg):
     lang=c['lang'];p=c['state'].copy()
     message_id = message(db,c['id'],'tourist',tourist_turn_text(text, lang))
-    db.execute('UPDATE cases SET last_tourist=now() WHERE id=%s',(c['id'],))
+    tourist_wait.accepted(db, c["id"], queued=False)
     if c['mode']=='human':
         forward_to_owner(db, c, text, message_id=message_id)
         return
@@ -488,10 +494,7 @@ def publish_turn(db,c,text,cfg,turn,*,message_id=None):
     reply_id = public(db,c,'ai',reply,buttons=buttons,selection_version=selection_version,primary_answer=primary_answer)
     if primary_answer and c['mode'] == 'ai':
         p.pop('handoff_addendum', None)
-        db.execute("""
-            UPDATE cases c SET inactivity_due_at=m.created_at+%s*interval '1 minute'
-            FROM messages m WHERE c.id=%s AND m.id=%s
-        """, (cfg['handoff']['tourist_inactivity_minutes'], c['id'], reply_id))
+        tourist_wait.publish(db, c, turn, cfg, reply_id, message_id)
     cards = turn.get('cards', [])
     turn['published_cards'] = []
     for index, card in enumerate(cards):

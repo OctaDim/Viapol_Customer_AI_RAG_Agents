@@ -42,7 +42,6 @@ ROUTES = {"несвиж": "Несвиж", "nesvizh": "Несвиж", "мир": "
           "брест": "Брест", "brest": "Брест", "гродно": "Гродно", "grodno": "Гродно"}
 COUNTS = {"двое": 2, "двоих": 2, "трое": 3, "троих": 3, "четверо": 4, "четверых": 4,
           "пятеро": 5, "two": 2, "three": 3, "four": 4, "five": 5}
-PHONE = re.compile(r'(?<!\w)\+\d[\d ()-]{7,}\d')
 PEOPLE = re.compile(r'(?:нас|group of|there are|we are)\s+(\d+)\b|\b(\d+)\s*(?:чел|взросл|турист|people|adults|guests)', re.IGNORECASE)
 COUNT_WORD = r"\d+|" + "|".join(COUNTS)
 EXTRA_PEOPLE = re.compile(rf"\b(?:(?:ещ[её]|another)\s+(?P<suffix>{COUNT_WORD})|(?P<prefix>{COUNT_WORD})\s+more)\b")
@@ -104,6 +103,7 @@ class Turn(TypedDict, total=False):
     actions: list
     continue_search: bool
     primary_answer: bool
+    asks_tourist: bool
     unavailable: bool
     reply_source: str
     intent_source: str
@@ -394,14 +394,14 @@ def interpret_telegram(t):
     replacements = [[] for _ in messages]
     prepared = approved_fragments(t, fragments, replacements=replacements, parallel=True)
     if prepared is not None:
+        from .contacts import phone_number
+
         contacts = set()
         for (message, _), local in zip(messages, replacements):
             for start, end, kind in local:
                 if kind != "<телефон>":
                     continue
-                candidate = message[start:end].strip()
-                digits = candidate.removeprefix("+").translate(str.maketrans("", "", " ()-."))
-                if 9 <= len(digits) <= 15 and digits.isascii() and digits.isdecimal():
+                if candidate := phone_number(message[start:end].strip()):
                     contacts.add(candidate)
         callback_contact = next(iter(contacts)) if len(contacts) == 1 else None
         dates = [timestamp.astimezone(MINSK).date() for _, timestamp in messages]
@@ -545,8 +545,6 @@ def understand(t):
         else:
             p.pop("party_sizes", None)
             p.pop("party_decision_date", None)
-    phone=PHONE.search(text)
-    if phone: p['phone']=phone[0].strip()
     routes=[dest for word,dest in ROUTES.items() if re.search(r'\b'+word,low)]
     if routes: p['route']=routes[0]
     posted_at = t.get('posted_at') or datetime.now(MINSK)
@@ -594,7 +592,7 @@ def clarify(t):
             return clarifications.ask(t, "Continue planning. Unresolved constraints: " + ", ".join(required))
         return {}
     if p.get('budget') and not p["budget"]["basis"]:
-        return {"reply": tr(t, "Это бюджет на человека или на всех участников?",
+        return {"asks_tourist": True, "reply": tr(t, "Это бюджет на человека или на всех участников?",
                              "Is this your budget per person or for the whole group?"), "profile":p}
     if not required:
         return {}
@@ -611,7 +609,7 @@ def clarify(t):
     if not reply:
         reply = ' '.join(prompts[m] for m in required)
         actions.append({'text':tr(t,'Поговорить с сотрудником','Talk to Viapol staff'),'action':'/staff'})
-    return {'reply':reply,'profile':p,'actions':actions,'reply_source':source}
+    return {'asks_tourist': True, 'reply':reply,'profile':p,'actions':actions,'reply_source':source}
 
 
 def model_clarification(t):
@@ -946,7 +944,8 @@ def build_graph(db, *, on_interpretation=None, on_reply=None):
             warning = tr(t, "Для части выездов не подтверждены длительность или условия отправления.",
                          "Duration or departure details could not be verified for some departures.")
             reply = reply + " " + warning if cards or requested else warning
-        result = {"profile": p, "cards": cards, "reply": reply}
+        asks = bool(rows) and not (requested and cards) and not (incomplete and not (cards or requested))
+        result = {"profile": p, "cards": cards, "reply": reply, "asks_tourist": asks}
         if not rows:
             result["primary_answer"] = False
         if planned:
@@ -1028,14 +1027,14 @@ def build_graph(db, *, on_interpretation=None, on_reply=None):
             reply += tr(t, " Можно уточнить у сотрудника.", " A member of staff can check.")
             if cards:
                 reply += tr(t, " Вот другие подходящие даты.", " Here are other matching dates.")
-            return {"profile": p, "cards": cards, "reply": reply}
+            return {"profile": p, "cards": cards, "reply": reply, "asks_tourist": bool(ambiguous)}
         card = _option(current, p)
         if (previous["price"], previous.get("price_basis", "unknown")) != (card["price"], card.get("price_basis", "unknown")):
             preferences = fare_preferences(p)
             conditions = [preferences, previous["key"], card["key"], card["price"], card.get("price_basis")]
             token = hashlib.sha256(json.dumps(conditions).encode()).hexdigest()[:24]
             p["fare_change"] = {"previous": previous, "current": card, "token": token, "preferences": preferences}
-            return {"profile": p, "reply": fare_change_text(t, previous, card), "actions": [
+            return {"profile": p, "asks_tourist": True, "reply": fare_change_text(t, previous, card), "actions": [
                 {"text": tr(t, "Согласен на передачу", "Agree and contact staff"), "action": "/fare accept " + token},
                 {"text": tr(t, "Вернуться к подбору", "Back to search"), "action": "/fare back " + token},
             ]}
@@ -1093,7 +1092,7 @@ def build_graph(db, *, on_interpretation=None, on_reply=None):
     graph.add_node('tour_choice', tour_choice.respond)
     graph.add_node('fare_decision', fare_decision)
     graph.add_node('resume_assistant', lambda t: {
-        "reply": tr(t, "Какую поездку хотите подобрать или обсудить?", "Which trip would you like to plan or discuss?")})
+        "asks_tourist": True, "reply": tr(t, "Какую поездку хотите подобрать или обсудить?", "Which trip would you like to plan or discuss?")})
     graph.add_node('model_clarification',model_clarification)
     graph.add_node('model_unavailable', unavailable_reply)
     graph.add_node('staff_question', staff_question)

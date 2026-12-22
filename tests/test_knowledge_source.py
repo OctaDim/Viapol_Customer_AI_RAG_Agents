@@ -1,5 +1,5 @@
 from concurrent.futures import Future
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from os import getenv
 from time import monotonic
 from uuid import uuid4
@@ -9,7 +9,7 @@ import pytest
 from psycopg.types.json import Jsonb
 
 from services.api.viapol import knowledge, routing, store
-from tests.test_telegram_isolation import client  # pytest fixture
+from tests.test_telegram_isolation import client as client  # noqa: PLC0414 - pytest fixture
 
 
 @pytest.fixture(scope='module')
@@ -133,7 +133,14 @@ def test_late_knowledge_does_not_postpone_inactivity_handoff(client):
         db.execute("INSERT INTO kb_queries(id,case_id,turn_id,query,state) VALUES(%s,%s,%s,%s,'pending')",
                    (query_id, case_id, tourist, Jsonb(request)))
         db.execute("ALTER TABLE messages ALTER COLUMN created_at SET DEFAULT now()-interval '60 minutes'")
-        routing.publish_turn(db, case, "Is lunch included?", cfg, {"profile": state, "reply": "I will check."})
+        from services.api.viapol import delivery
+
+        answer = routing.publish_turn(db, case, "Is lunch included?", cfg, {
+            "profile": state, "reply": "Are there any dietary restrictions?", "asks_tourist": True,
+        })
+        delivery.record_public_delivery(db, answer, db.execute(
+            "SELECT created_at FROM messages WHERE id=%s", (answer,)
+        ).fetchone()["created_at"])
         db.execute("ALTER TABLE messages ALTER COLUMN created_at SET DEFAULT now()-interval '15 minutes'")
 
     fragment = request | {"document_id": "DOC-19", "title": "June menu",
@@ -145,7 +152,7 @@ def test_late_knowledge_does_not_postpone_inactivity_handoff(client):
         db.execute("ALTER TABLE messages ALTER COLUMN created_at SET DEFAULT now()")
         messages = db.execute("SELECT body, primary_answer FROM messages WHERE author='ai' ORDER BY id").fetchall()
         assert messages == [
-            {"body": "I will check.", "primary_answer": True},
+            {"body": "Are there any dietary restrictions?", "primary_answer": True},
             {"body": fragment["text"], "primary_answer": False},
         ]
         cfg["handoff"]["tourist_inactivity_minutes"] = 120
@@ -207,7 +214,7 @@ def test_resolved_question_updates_both_topics_and_corrected_deadline_uses_origi
     question = 'Is lunch included?'
     checked = {'route':'Nesvizh','date':'2032-06-01','title':'Nesvizh','seats':'5','price':'180 BYN'}
     state = {'chosen':checked,'route':'Nesvizh'}
-    opened = datetime.now(timezone.utc) - timedelta(minutes=25)
+    opened = datetime.now(UTC) - timedelta(minutes=25)
     due_at = opened + timedelta(hours=1)
     with store.connect() as db:
         cfg = store.config(db)

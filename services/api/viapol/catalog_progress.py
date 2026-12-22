@@ -36,7 +36,7 @@ def checkpoint(db, case, item, timeouts, elapsed, stage):
 @contextmanager
 def monitor(case, item, timeouts, budget):
     stop = Event()
-    start = budget.deadline - min(timeouts["dialogue_turn_seconds"], 120)
+    start = budget.turn_start
     offsets = [timeouts[k] for k in ("dialogue_progress_seconds", "dialogue_detail_seconds", "dialogue_wait_seconds")]
 
     def update():
@@ -45,11 +45,7 @@ def monitor(case, item, timeouts, budget):
                 return
             try:
                 with diagnostics.diagnostic_connection() as db:
-                    row = db.execute("""
-                        SELECT event#>>'{diagnostics,attempts,-1,steps,-1,stage}' AS stage
-                        FROM inbox WHERE bot=%s AND seq=%s AND attempt_id=%s
-                            AND phase=ANY(%s) AND NOT done
-                    """, (item["bot"], item["seq"], item["attempt_id"], list(SEARCH_PHASES))).fetchone()
+                    row = diagnostics.current_step(db, item, SEARCH_PHASES)
                     if not row:
                         return
                     checkpoint(db, case, item, timeouts, monotonic() - start, row["stage"])

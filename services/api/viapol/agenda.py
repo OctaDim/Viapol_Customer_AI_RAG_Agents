@@ -55,7 +55,6 @@ class Agenda:
         return task
 
     def stopped(self, task):
-        # A graph node may rebind an accepted plan to a concrete card or date.
         return any(prior.tool == task.tool and prior.arguments.items() <= task.arguments.items()
                    for prior in self.evidence.get("skipped", ()))
 

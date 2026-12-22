@@ -21,6 +21,7 @@ from . import (
     routing,
     source_mcp,
     store,
+    tourist_wait,
     turn_limits,
 )
 
@@ -117,7 +118,7 @@ def bind_turn(db, case, bot, seq, text, *, posted_at=None):
     posted_at = posted_at or datetime.now(UTC)
     message_id = store.message(db, case["id"], "tourist", routing.tourist_turn_text(text, case["lang"]))
     part = {"text": text, "posted_at": posted_at.isoformat(), "message_id": message_id}
-    db.execute("UPDATE cases SET last_tourist=clock_timestamp() WHERE id=%s", (case["id"],))
+    tourist_wait.accepted(db, case["id"], queued=True)
     db.execute("""
         UPDATE inbox SET case_id=%s,work_text=%s,turn_parts=%s,phase='queued',created_at=clock_timestamp(),event=event || jsonb_build_object('public_input_id',%s::bigint)
         WHERE bot=%s AND seq=%s
@@ -373,7 +374,7 @@ def defer_search(db, case, item, turn):
     if not next_item or not assistant_free_form(case | {"state": turn["profile"]}, next_item):
         return False
     diagnostics.publication(db, item, "deferred")
-    result = {key: turn[key] for key in ("unavailable", "reply_source", "intent", "profile", "reply", "primary_answer", "substantive", "cards", "actions", "card_evidence", "fact_candidates", "program_observation") if key in turn}
+    result = {key: turn[key] for key in ("unavailable", "reply_source", "intent", "profile", "reply", "primary_answer", "asks_tourist", "substantive", "cards", "actions", "card_evidence", "fact_candidates", "program_observation") if key in turn}
     db.execute("""
         UPDATE inbox SET event=event || jsonb_build_object('deferred_search', %s::jsonb) WHERE bot=%s AND seq=%s
     """, (Jsonb(result), item["bot"], item["seq"]))

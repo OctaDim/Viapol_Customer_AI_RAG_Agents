@@ -2,7 +2,6 @@
 import asyncio
 import base64
 import json
-from ipaddress import ip_network
 import os
 import re
 import secrets
@@ -12,6 +11,7 @@ import subprocess
 import time
 from contextlib import ExitStack, contextmanager
 from datetime import datetime, timedelta
+from ipaddress import ip_network
 from zoneinfo import ZoneInfo
 
 import httpx
@@ -21,10 +21,16 @@ from psycopg.conninfo import make_conninfo
 from starlette.applications import Starlette
 from starlette.responses import Response
 from starlette.routing import Route
+from viapol_mcp.protocol import Peer, discover, session
 
 from tests.test_mcp_domain import serve
-from tests.test_telegram_processes import Providers, ROOT, TOKENS, free_port, test_providers
-from viapol_mcp.protocol import Peer, discover, session
+from tests.test_telegram_processes import (
+    ROOT,
+    TOKENS,
+    Providers,
+    free_port,
+    test_providers,
+)
 
 pytestmark = pytest.mark.skipif(
     os.environ.get("VIAPOL_RUN_STACK_TEST") != "1",
@@ -97,11 +103,11 @@ def verify_airflow_resume(directory, env, dsn):
         """).fetchone()[0]
         waiting = db.execute("""
             INSERT INTO cases(lang,last_tourist,state,inactivity_due_at)
-            VALUES ('ru',now()-interval '75 minutes','{"phone":"fixture"}',now()-interval '10 minutes') RETURNING id
+            VALUES ('ru',now()-interval '75 minutes','{"phone":"+375 00 000 00 00","pending_clarification":{"question":"Какие даты удобны?"}}',now()-interval '10 minutes') RETURNING id
         """).fetchone()[0]
         db.execute("""
             INSERT INTO messages(case_id,author,body,primary_answer,created_at)
-            VALUES (%s,'ai','Первый ответ',true,now()-interval '70 minutes')
+            VALUES (%s,'ai','Какие даты удобны?',true,now()-interval '70 minutes')
         """, (waiting,))
         resumed_after = db.execute("SELECT clock_timestamp()").fetchone()[0]
     subprocess.run([*command, "start", "scheduler"], cwd=directory, env=env, check=True, timeout=45)
@@ -605,6 +611,7 @@ for suffix in ("empty", "running", "failed", "paused"):
             },
         }
         import tomllib
+
         import tomli_w
         source = root / "services/api/config/defaults/backup.toml"
         defaults = tomllib.loads(source.read_text())["backup"]

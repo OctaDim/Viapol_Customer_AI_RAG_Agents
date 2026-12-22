@@ -181,11 +181,11 @@ def test_recover_scheduled_runs_once_after_airflow_gap_and_keep_saved_observatio
         eligible = store.channel_case(db, "telegram", "111", "ru")["id"]
         answered = store.channel_case(db, "telegram", "112", "ru")["id"]
         db.execute("""
-            UPDATE cases SET state='{"phone":"fixture"}',last_tourist=now()-interval '2 hours',
+            UPDATE cases SET state='{"phone":"+375 00 000 00 00","pending_clarification":{"question":"Какие даты удобны?"}}',last_tourist=now()-interval '2 hours',
                 inactivity_due_at=now()-interval '10 minutes' WHERE id=ANY(%s)
         """, ([eligible, answered],))
         for case in (eligible, answered):
-            message = store.message(db, case, "ai", "Исходный ответ", primary_answer=True)
+            message = store.message(db, case, "ai", "Какие даты удобны?", primary_answer=True)
             db.execute("UPDATE messages SET created_at=now()-interval '70 minutes' WHERE id=%s", (message,))
         db.execute("UPDATE cases SET last_tourist=now()-interval '45 minutes' WHERE id=%s", (answered,))
         db.execute("UPDATE cases SET last_tourist=now()-interval '181 days' WHERE id=%s", (expired,))

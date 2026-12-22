@@ -224,7 +224,7 @@ def request_detail(turn, profile, task, offline_ru, offline_en):
     if turn.get("context_read") or turn.get("model_messages"):
         routes = profile.get("comparison_question", {}).get("routes", [])
         return clarifications.ask(turn | {"profile": profile}, task, evidence=", ".join(routes))
-    return {"profile": profile, "reply": translated(turn, offline_ru, offline_en)}
+    return {"asks_tourist": True, "profile": profile, "reply": translated(turn, offline_ru, offline_en)}
 
 
 def named_cards(turn):
@@ -424,7 +424,7 @@ def confirm(turn, profile, candidates, original):
     if turn.get("context_read") or turn.get("model_messages"):
         return clarifications.ask(turn | {"profile": profile}, "Confirm which program the tourist means",
                                   evidence=names, actions=buttons)
-    return {"reply": question + names + "?", "profile": profile, "actions": buttons}
+    return {"asks_tourist": True, "reply": question + names + "?", "profile": profile, "actions": buttons}
 
 
 def stored_cards(db, turn, url, exact=False):

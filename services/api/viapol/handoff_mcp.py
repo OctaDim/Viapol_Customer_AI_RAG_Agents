@@ -50,7 +50,7 @@ def prepare(case, item, turn, bump, pending, fragment, delayed):
         ticket=key.ticket, attempt=str(item["attempt_id"]), version=case["assignment_version"], selection=case["selection_version"],
         mode=case["mode"], profile=case["state"], bump_selection=bump, query=pending[0] if pending else None,
         fragment=fragment, delayed=delayed, probe_ok=bool(pending and not delayed and pending[1].result()),
-        turn={field: turn[field] for field in ("unavailable", "reply_source", "profile", "reply", "actions", "additional_tour", "primary_answer", "substantive", "intent",
+        turn={field: turn[field] for field in ("unavailable", "reply_source", "profile", "reply", "actions", "additional_tour", "primary_answer", "asks_tourist", "substantive", "intent",
                                                "handoff", "handoff_request", "cards", "card_evidence", "fact_candidates", "company_reply", "same_search", "verification_id", "program_observation") if field in turn},
     )
     return key, prepared

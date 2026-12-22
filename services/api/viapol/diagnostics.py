@@ -139,7 +139,6 @@ def available():
 
 @contextmanager
 def diagnostic_connection():
-    # Keep database contention inside the turn budget even when a lease changes.
     remaining = available()
     timeout = 2.0 if remaining is None else min(2.0, remaining)
     with store.connect(connect_timeout=max(1, ceil(timeout))) as db:
@@ -149,12 +148,20 @@ def diagnostic_connection():
         yield db
 
 
+def current_step(db, item, phases):
+    return db.execute("""
+        SELECT event#>>'{diagnostics,attempts,-1,steps,-1,stage}' AS stage
+        FROM inbox WHERE bot=%s AND seq=%s AND attempt_id=%s
+            AND phase=ANY(%s) AND NOT done
+    """, (item["bot"], item["seq"], item["attempt_id"], list(phases))).fetchone()
+
+
 def identity(model):
     return store.digest(model) if model and safe_name(model) == "configured" else None
 
 
 def append(db, item, step):
-    # The row lock orders parallel tasks. A stale worker cannot write into a newer attempt.
+    # The row lock orders parallel tasks.
     row = db.execute("""
         UPDATE inbox SET event=jsonb_set(event,'{diagnostics,attempts,-1,steps}',
             (event#>'{diagnostics,attempts,-1,steps}') || %s)
@@ -196,7 +203,6 @@ class Operation:
         log(self.step.stage, self.step.model, duration, result)
         if self.item and self.slot:
             # A writing MCP operation commits publication before returning its receipt.
-            # Only the reserved slot can be completed after that commit.
             path = ["diagnostics", "attempts", str(self.slot["attempt"]), "steps", str(self.slot["step"])]
             update = Step.model_validate(self.step.model_dump() | {"duration": duration, "result": result})
             with diagnostic_connection() as db:

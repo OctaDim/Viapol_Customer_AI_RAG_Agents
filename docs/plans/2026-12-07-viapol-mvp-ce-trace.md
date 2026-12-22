@@ -31,6 +31,8 @@
 
 Этап 2. [Ограничения В1, В2 и В2.1](../../harness/project/testing/evidence/work/2026-12-22-viapol-turn-limits.md) охватывают AE17, AE53, AE74–AE75, AE165, AE172–AE174. Проверка ожидания ответа туриста относится к этапу 3.
 
+Этап 3. [Ожидание ответа туриста](../../harness/project/testing/evidence/work/2026-12-22-viapol-tourist-wait.md) связывает В2.1 с AE23–AE26, AE53, AE156, AE171 и AE175.
+
 [2026-12-22-mvp-dialogue-recovery.md](../../harness/project/decisions/2026-12-22-mvp-dialogue-recovery.md) · [Критерии AE172–AE182](2026-12-07-1117-feat-viapol-mvp-full-plan.md#приёмка-решений-в1в7) · [Этапы реализации](2026-12-07-1117-feat-viapol-mvp-full-plan.md#реализация-решений-в1в7) · [Матрица](2026-12-07-1117-feat-viapol-mvp-full-plan.md#acceptance-trace)
 
 | Решение | Наблюдение до изменения | Изменённый контракт | Проверить повторно | Новая проверка |

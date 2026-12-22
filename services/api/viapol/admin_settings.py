@@ -10,7 +10,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from pydantic import BaseModel, ConfigDict, PositiveInt, ValidationError
 
-from . import store, telegram_receivers
+from . import store, telegram_receivers, turn_limits
 from .calendar import DAYS
 
 DYNAMIC = {
@@ -76,8 +76,7 @@ def model_conflicts(cfg):
         if isinstance(values, DialogueTimeouts):
             if values.dialogue_data_seconds > values.dialogue_turn_seconds:
                 yield ("timeouts", "dialogue_data_seconds"), "Время на данные превышает общий срок обработки реплики"
-            # Legacy short turns use a fractional reserve in Budget.
-            if values.dialogue_save_seconds > 5:
+            if values.dialogue_save_seconds > turn_limits.CEILINGS["dialogue_save_seconds"]:
                 yield ("timeouts", "dialogue_save_seconds"), "Резерв не должен превышать 5 секунд"
             stages = ("dialogue_progress_seconds", "dialogue_detail_seconds",
                       "dialogue_wait_seconds", "dialogue_finish_seconds")
@@ -233,8 +232,8 @@ def validate(incoming, old, *, replace):
                     continue
             if (path in {("itinerary",), ("timeouts",)}
                     and (key.startswith(("dialogue_", "llm_")) or key == "viapol_website_seconds")
-                    and value > example):
-                conflict(current, f"Максимальное значение — {example}")
+                    and value > (maximum := turn_limits.CEILINGS.get(key, example))):
+                conflict(current, f"Максимальное значение — {maximum}")
             if type(value) is float and not math.isfinite(value):
                 conflict(current, "Нужно конечное число")
             if isinstance(value, (int, float)) and not isinstance(value, bool) and value < 0:
@@ -273,6 +272,8 @@ def validate(incoming, old, *, replace):
                 not isinstance(fact.get(k), str) or not fact[k].strip()
                 for k in ("text_ru", "text_en", "source", "scope")):
             conflict(("company_facts", fact_id), "Нужны формулировки RU и EN, источник и область применения")
+    if full["handoff"]["tourist_inactivity_minutes"] <= 0:
+        conflict(("handoff", "tourist_inactivity_minutes"), "Нужно положительное число минут")
     limits = full["timeouts"]
     for path, reason in model_conflicts(full):
         conflict(path, reason)

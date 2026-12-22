@@ -137,15 +137,11 @@ def run(db,name,scheduled=False,*,operation=None):
     if name=='health-check':
         from .availability import health_check
         return health_check(db,cfg)
-    cases=db.execute(f"""
-        SELECT c.* FROM cases c WHERE mode='ai' AND NULLIF(state->>'phone','') IS NOT NULL AND inactivity_due_at<=now()
-            AND last_tourist <= (SELECT max(created_at) FROM messages WHERE case_id=c.id AND primary_answer)
-            AND ({CASE_NOT_EXPIRED})
-        FOR UPDATE SKIP LOCKED
-    """, retention_parameters(cfg)).fetchall()
-    for case in cases:
-        routing.handoff(db, case, case["state"], "Callback" if case["lang"] == "en" else "Обратный звонок")
-    return len(cases)
+    if name == "inactivity":
+        from . import tourist_wait
+
+        return tourist_wait.run(db, cfg)
+    raise ValueError("Unknown scheduled job")
 
 
 def alert_cases(db, cfg):

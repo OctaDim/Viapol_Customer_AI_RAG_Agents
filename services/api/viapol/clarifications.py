@@ -182,7 +182,7 @@ def ask(turn, reason, *, evidence="", prefix="", actions=None):
         profile = dict(turn["profile"])
         profile["pending_clarification"] = {"missing": proposal.missing, "question": proposal.question,
                                             "task": turn["intent"]}
-        return {"reply": prefix + proposal.question, "reply_source": source, "profile": profile, "actions": actions or []}
+        return {"asks_tourist": True, "reply": prefix + proposal.question, "reply_source": source, "profile": profile, "actions": actions or []}
     result = unavailable_reply(turn)
     result["reply"] = prefix + result["reply"]
     return result

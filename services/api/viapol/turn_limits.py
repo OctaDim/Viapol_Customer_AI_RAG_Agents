@@ -61,6 +61,11 @@ class TurnLimits(BaseModel):
 CEILINGS = {key: spec["maximum"] for key, spec in TurnLimits.model_json_schema()["properties"].items()}
 
 
+def capped(values, name):
+    maximum = CEILINGS[name]
+    return min(maximum, values.get(name, maximum))
+
+
 class Usage(BaseModel):
     """Server-owned counters, no model output, arguments or tourist text."""
 
@@ -78,13 +83,14 @@ class Budget:
         limits = cfg.get("itinerary", {})
         self.started = monotonic()
         timeouts = cfg.get("timeouts", {})
-        duration = min(120, timeouts.get("dialogue_turn_seconds", 120))
+        duration = capped(timeouts, "dialogue_turn_seconds")
         self.deadline = self.started + duration
         if item and "turn_remaining" in item:
             self.deadline = min(self.deadline, item["turn_remaining"] + item["started_at"])
-        self.write_reserve = min(timeouts.get("dialogue_save_seconds", 5), duration / 10 if duration < 6 else duration)
-        self.finish_at = self.deadline - duration + timeouts.get("dialogue_finish_seconds", 90)
-        self.data_duration = min(60, timeouts.get("dialogue_data_seconds", 60))
+        self.write_reserve = min(capped(timeouts, "dialogue_save_seconds"), duration / 10 if duration < 6 else duration)
+        self.turn_start = self.deadline - duration
+        self.finish_at = self.turn_start + capped(timeouts, "dialogue_finish_seconds")
+        self.data_duration = capped(timeouts, "dialogue_data_seconds")
         self.data_deadline: float | None = None
         self.item = item
         previous = item["event"].get("dialogue_usage", {}) if item else {}
@@ -92,13 +98,13 @@ class Budget:
         if item and item.get("data_remaining") is not None:
             self.data_deadline = item["started_at"] + item["data_remaining"]
         self.used = {"reads": usage.reads, "models": usage.models}
-        self.maximum = min(12, limits.get("dialogue_mcp_calls", 12))
+        self.maximum = capped(limits, "dialogue_mcp_calls")
         self.model_refused = False
         self.privacy_blocked = usage.blocked
-        self.models = min(16, limits.get("dialogue_model_calls", 16))
-        self.parallel = min(4, limits.get("dialogue_parallel_reads", 4))
-        self.repeats = min(1, limits.get("dialogue_repeats", 1))
-        self.max_repairs = min(3, limits.get("dialogue_repairs", 3))
+        self.models = capped(limits, "dialogue_model_calls")
+        self.parallel = capped(limits, "dialogue_parallel_reads")
+        self.repeats = capped(limits, "dialogue_repeats")
+        self.max_repairs = capped(limits, "dialogue_repairs")
         self.repairs = Counter(usage.repairs)
         self.slots = BoundedSemaphore(self.parallel)
         self.lock = Lock()
@@ -207,14 +213,11 @@ class Budget:
             return True
 
     def repair(self, step, reason, *, proposal=None):
-        # A second identical correction is already the third proposal.
         with self.lock:
             key = store.digest(step)
             repeated = store.digest(json.dumps([step, proposal if proposal is not None else reason], sort_keys=True))
             if self.repairs[key] >= self.max_repairs:
                 result = "repair_limit"
-            # A rejected candidate can prompt a different solution even when
-            # identical retries are disabled. Never send it for repair twice.
             elif self.proposed[repeated] or (proposal is None and not self.repeats):
                 result = "repeat_limit"
             else:
@@ -226,7 +229,6 @@ class Budget:
         return False
 
     def proposals(self, tasks):
-        # Task identifiers do not participate in equality.
         tasks = list(tasks)
         if not tasks:
             return []
@@ -256,7 +258,6 @@ class Budget:
             value = value.model_dump(mode="json")
         if not value or not isinstance(value, (dict, list)):
             return
-        # A refresh timestamp alone cannot restart a stopped proposal.
         if isinstance(value, dict):
             value = {k: v for k, v in value.items() if k != "checked_at"}
             if not value:
@@ -270,7 +271,6 @@ class Budget:
 
 
 def begin_attempt(db, saved, cfg):
-    # The first claim establishes the deadline. Neither a retry nor new settings extend it.
     saved["started_at"] = monotonic()
     if "dialogue_limits" in saved["event"]:
         limits = TurnLimits.model_validate(saved["event"]["dialogue_limits"])

@@ -21,6 +21,10 @@ def record_public_delivery(db, ident, delivered_at=None):
     message = db.execute(
         "SELECT case_id,created_at,author FROM messages WHERE id=%s AND public", (ident,)
     ).fetchone()
+    if message and message["author"] == "ai" and delivered_at is not None:
+        from . import tourist_wait
+
+        tourist_wait.sent(db, message["case_id"], ident, delivered_at)
     if not message or message["author"] not in {"staff", "admin"}:
         return
     delivered_at = message["created_at"] if delivered_at is None else delivered_at
