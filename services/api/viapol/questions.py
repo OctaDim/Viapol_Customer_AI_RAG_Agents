@@ -79,12 +79,6 @@ def comparison_lines(turn, card, details, answer=None):
     services = details.get("included") or []
     if turn.get("model_messages") and turn["lang"] == "en":
         services = [s for s in services if not re.search("[а-яё]", s, re.IGNORECASE)]
-        if not services and details.get("included") and answer:
-            unknown_services = "See the program details above"
-        else:
-            unknown_services = unknown
-    else:
-        unknown_services = unknown
     description = details.get("description") or []
     heading = card_name(card, turn["lang"])
     route = card.get("route") or unknown
@@ -93,11 +87,12 @@ def comparison_lines(turn, card, details, answer=None):
         heading, *([answer] if answer else []), translated(turn, "Маршрут: ", "Route: ") + route,
         translated(turn, "Длительность: ", "Duration: ") + (duration or unknown),
         translated(turn, "Цена: ", "Price: ") + (pricing.visible_price(card, turn["lang"]) if card.get("price") else unknown),
-        translated(turn, "Включено: ", "Included: ") + (" · ".join(services)[:360] or unknown_services),
     ]
+    if services or not details.get("included"):
+        lines.append(translated(turn, "Включено: ", "Included: ") + (" · ".join(services)[:360] or unknown))
     if meal == "extra":
         lines.append(translated(turn, "Обед оплачивается отдельно.", "Lunch is paid separately."))
-    if description and not (turn["lang"] == "en" and re.search("[а-яё]", description[0], re.IGNORECASE)):
+    if description and not answer and not (turn["lang"] == "en" and re.search("[а-яё]", description[0], re.IGNORECASE)):
         lines.append(description[0][:220])
     if details.get("cached") and details.get("checked_at"):
         lines.append(translated(turn, "Последняя проверка программы: ", "Program last checked: ") + details["checked_at"])

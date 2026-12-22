@@ -28,8 +28,9 @@ Do not infer prices, accessibility, timing, transfers or participation from a ti
 MATCH = INSTRUCTION + """
 For question=true, give a concise answer in the requested language about the current
 question in that program. For an unknown result explain what is not confirmed.
-For other rows in English, add an answer string to translate each supported result
-into 1 short sentence of at most 100 characters. Otherwise omit answer.
+For other supported rows give one short answer in the requested language (up to 100
+characters) explaining the evidence without repeating the wish or status. Omit the
+answer for unknown. Keep each reason specific to its condition.
 If correction.issues is supplied, return only the disputed ref and condition pairs.
 Do not repeat other rows. Resolve each reason against the same evidence. For
 invalid_output, use a different plain formulation without proper names, labels,
@@ -265,15 +266,23 @@ def rank(card):
 
 
 def shortlist(t, cards, details, requested):
-    eligible = [(card, lines) for card in cards
-                if (lines := evidence_lines(card, details.get(programs.program_url(card["url"]))))]
+    # The model sees only program evidence for regular wishes. Reuse an
+    # identical input within this snapshot, never prices, seats or a question.
+    groups: dict[tuple, list[int]] = {}
+    question = any(item.get("question") for item in requested)
+    for index, card in enumerate(cards):
+        url = programs.program_url(card["url"])
+        if lines := evidence_lines(card, details.get(url)):
+            key = (url, card.get("start_time"), lines, index if question else None)
+            groups.setdefault(key, []).append(index)
+    eligible = [(cards[indices[0]], key[2], indices) for key, indices in groups.items()]
     if not eligible:
         diagnostics.record("semantic", "", monotonic(), "unconfirmed")
         for card in cards:
             card["matches"] = [item | {"status": "unknown", "quote": "", "cached": False}
                                for item in requested]
         return ([] if any(item.get("destination") for item in requested) else cards), True
-    remaining = []
+    remaining: set[int] = set()
     checked = 0
     budget = turn_limits.active.get()
     for group in batched(eligible, max(1, 24 // len(requested))):
@@ -283,25 +292,27 @@ def shortlist(t, cards, details, requested):
         # require both a proposal and an independent check of its wording.
         if budget and (not budget.remaining_models or checked and (budget.finishing or budget.remaining_models < 2)):
             break
-        batch, evidence = zip(*group, strict=True)
+        batch, evidence, indices_by_program = zip(*group, strict=True)
         if not evaluate(t, batch, details, requested, list(evidence)):
             if remaining and budget and not budget.privacy_blocked:
                 break
             return None, True
-        checked += len(batch)
+        for representative, indices in zip(batch, indices_by_program, strict=True):
+            checked += len(indices)
+            matches = representative["matches"]
+            for index in indices[1:]:
+                cards[index]["matches"] = [row | {"date": cards[index]["date"]} for row in matches]
+            if all((row["status"] == "confirmed" if row.get("destination")
+                    else row["kind"] == "preferred" or row["status"] != "contradicted") for row in matches):
+                remaining.update(indices)
         required = {row["status"] for card in batch for row in card["matches"] if row["kind"] != "preferred"}
         if "contradicted" in required:
             diagnostics.record("semantic", "", monotonic(), "mandatory_conflict")
         if required & {"partial", "unknown"}:
             diagnostics.record("semantic", "", monotonic(), "unconfirmed")
-        remaining.extend(card for card in batch if all(
-            (row["status"] == "confirmed" if row.get("destination")
-             else row["kind"] == "preferred" or row["status"] != "contradicted")
-            for row in card["matches"]
-        ))
     if not checked:
         return None, True
-    return sorted(remaining, key=rank), checked < len(cards)
+    return sorted((cards[i] for i in sorted(remaining)), key=rank), checked < len(cards)
 
 
 def condition_label(item, lang):
@@ -339,7 +350,9 @@ def lines(card, lang):
         if not (condition := condition_label(item, lang)):
             continue
         detail = item.get("answer") or item["quote"]
-        if not preferences.passes_public_text_filter(detail) or len(detail) > 600 or (lang == "en" and re.search("[а-яё]", detail, re.IGNORECASE)):
+        if (not preferences.passes_public_text_filter(detail) or len(detail) > 240
+                or detail.strip(" .").casefold() == condition.strip(" .").casefold()
+                or (lang == "en" and re.search("[а-яё]", detail, re.IGNORECASE))):
             detail = ""
         yield f"{label} — {condition}" + (f" · {detail}" if detail else "")
     if any(row["cached"] for row in card.get("matches", [])):
@@ -431,8 +444,8 @@ def guide(t, cards, details):
     from .dialogue import tr
 
     question = tr(t,
-                  "Что отличает эту поездку, чем она интересна с учётом пожеланий и что входит в цену?",
-                  "What makes this trip distinctive for my preferences and what is included in the price?")
+                  "Кратко назовите одну особенность поездки с учётом пожеланий и главную включённую услугу. Не повторяйте одно и то же.",
+                  "Briefly give one distinctive feature relevant to my preferences and the main included service. Avoid repetition.")
     result = explain(t, cards, details, question, guidance=True)
     if not result:
         return None

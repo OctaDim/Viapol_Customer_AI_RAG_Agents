@@ -107,11 +107,12 @@ def relevant(turn, proposal):
     from .dialogue import approved_fragments
 
     p = turn["profile"]
-    if turn.get("intent") != "practical_need" and not p.get("departure_city") and not p.get("pending_clarification"):
-        return True
-    known = current_preferences(p)
     history = [row.body for row in turn.get("conversation") or []
                if row.author in {"ai", "tourist"} and row.id < (turn.get("message_id") or 0)]
+    if (not history and turn.get("intent") != "practical_need"
+            and not p.get("departure_city") and not p.get("pending_clarification")):
+        return True
+    known = current_preferences(p)
     parts = approved_fragments(turn, [json.dumps(known, ensure_ascii=False), *history[-4:],
                                       turn["text"], proposal.question],
                                parallel=True)

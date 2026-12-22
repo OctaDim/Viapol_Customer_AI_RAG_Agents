@@ -235,3 +235,66 @@ def test_comparison_needs_explicit_party_edit(monkeypatch, explicit):
     with provider(monkeypatch, answer=json.dumps(proposal)):
         profile = dialogue.interpret_telegram(t)["profile"]
     assert profile["people"] == profile["adults"] == (2 if explicit else 1)
+
+
+@pytest.mark.parametrize("question", [False, True])
+def test_share_only_identical_program_evidence_within_one_search(monkeypatch, question):
+    from services.api.viapol import assessment
+
+    url = "https://viapol.by/park.htm"
+    other = "https://viapol.by/trail.htm"
+    cards = [{"url": link, "start_time": start, "date": f"2026-12-{day}"}
+             for day, (link, start) in enumerate(
+                 [(url, "09:00"), (other, "09:00"), (url, "09:00"), (url, "10:00")], 20)]
+    details = {link: {"source": link, "checked_at": STAMP, "cached": False, "included": ["Прогулка"]}
+               for link in (url, other)}
+    request = [{"description": "Прогулка", "kind": "required", "question": question}]
+    calls = []
+
+    def answer(settings, role, instruction, content):
+        rows = json.loads(content)["candidates"]
+        calls.extend(rows)
+        return json.dumps({"results": [{"ref": row["ref"], "condition": 1, "quote": 1,
+                                        "status": "confirmed"} for row in rows]})
+
+    monkeypatch.setattr(dialogue, "_call_model", answer)
+    monkeypatch.setattr(dialogue, "approved_fragments", lambda _, parts, **kw: parts)
+    t = {"lang": "ru", "cfg": store.local_defaults(include_local=False), "text": "Есть прогулка?"}
+    found, limited = assessment.shortlist(t, cards, details, request)
+    assert len(calls) == (4 if question else 3)
+    assert not limited and found == cards
+    for card in found:
+        match, = card["matches"]
+        assert match["source"] == card["url"] and match["date"] == card["date"]
+    cards[0]["matches"][0]["status"] = "unknown"
+    assert cards[2]["matches"][0]["status"] == "confirmed"
+
+
+def test_comparison_avoids_placeholder_and_repeated_verified_answer():
+    from services.api.viapol import questions
+
+    answer = "Entry to the museum is included."
+    turn = {"lang": "en", "model_messages": True}
+    card = {"title": "Walk", "route": "Park"}
+    details = {"included": ["Вход в музей"], "description": [answer]}
+    text = questions.comparison_lines(turn, card, details, answer)
+    assert "See the program details above" not in text and "Included: not stated" not in text
+    assert text.count(answer) == 1
+
+
+def test_refuse_semantic_repeat_even_without_a_departure_city(monkeypatch):
+    from types import SimpleNamespace
+
+    from services.api.viapol import assessment, clarifications
+
+    turn = {"lang": "en", "profile": {}, "message_id": 3, "text": "I have no preference",
+            "conversation": [SimpleNamespace(id=1, author="ai", body="Any special wishes?")]}
+    proposal = clarifications.Proposal(missing=["activities"], question="What would you enjoy?")
+    monkeypatch.setattr(dialogue, "approved_fragments", lambda _, parts, **kw: parts)
+
+    def check(turn, instruction, content, validate):
+        assert "Any special wishes?" in content and "I have no preference" in content
+        return assessment.Verdict(supported=False)
+
+    monkeypatch.setattr(assessment, "propose", check)
+    assert not clarifications.relevant(turn, proposal)
