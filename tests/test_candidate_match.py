@@ -17,7 +17,7 @@ from tests.test_dialogue_graph import DAY, STAMP, observation
 from tests.test_model_privacy import provider
 
 
-@pytest.mark.parametrize("mode", ["fourth", "none", "foreign", "stale", "partial", "unknown", "blocked"])
+@pytest.mark.parametrize("mode", ["fourth", "none", "foreign", "stale", "partial", "unknown", "blocked", "route", "incomplete"])
 def test_evaluate_every_departure_before_shortlisting(monkeypatch, mode):
     cfg = store.local_defaults(include_local=False)
     cfg["models"]["primary"].update(name="dialogue", url="http://primary.invalid/v1")
@@ -35,7 +35,10 @@ def test_evaluate_every_departure_before_shortlisting(monkeypatch, mode):
         if name == "read_catalog":
             return domain_mcp.CatalogResult(rows=rows, complete_sources=[base.source])
         last = args["url"] == rows[-1].url
-        line = "Без посещения музеев" if last and mode != "none" else "Посещение музея"
+        if mode == "route":
+            line = "Обзорная экскурсия по Минску" if last else "Отправление из Минска"
+        else:
+            line = "Без посещения музеев" if last and mode != "none" else "Посещение музея"
         return domain_mcp.ProgramObservation.model_validate({
             "source": args["url"], "checked_at": STAMP, "cached": False,
             "data": {"title": "Экскурсия", "description": [line], "included": []}})
@@ -44,6 +47,13 @@ def test_evaluate_every_departure_before_shortlisting(monkeypatch, mode):
     text = "Музеи не предлагать"
     proposal = {"intent": "plan", "people": 2, "date_options": [{"start": DAY, "end": DAY}],
                 "condition_edits": [{"op": "add", "kind": "forbidden", "description": "Посещение музеев"}]}
+
+    if mode == "incomplete":
+        proposal["departure_city"] = "Минск"
+    if mode == "route":
+        text = "Minsk city tour"
+        proposal.pop("condition_edits")
+        proposal["route"] = text
 
     def model(body):
         payload = json.loads(body["messages"][-1]["content"])
@@ -57,6 +67,9 @@ def test_evaluate_every_departure_before_shortlisting(monkeypatch, mode):
             ref = candidate["ref"]
             quote = candidate["evidence"].splitlines()[-1]
             status = "confirmed" if "Без" in quote else "contradicted"
+            if mode == "route":
+                assert payload["conditions"][0]["description"] == text
+                status = "confirmed" if "Обзорная" in quote else "unknown"
             if mode == "foreign":
                 ref = candidates[0]["ref"]
             if mode == "stale":
@@ -77,16 +90,24 @@ def test_evaluate_every_departure_before_shortlisting(monkeypatch, mode):
             "case_id": 1, "text": text, "lang": "ru", "cfg": cfg, "context_read": True,
             "model_messages": [(text, datetime.now(UTC))], "profile": {}})
     cards = result.get("cards", [])
+    if mode == "incomplete":
+        assert not cards and "музеев" in result["reply"] and "отправления" in result["reply"]
+        return
     if mode == "blocked":
         assert not batches and not cards and result["primary_answer"] is False
         return
     assert len(batches[0]) == 4
-    if mode == "fourth":
+    if mode == "route":
+        assert [card["url"] for card in cards] == [rows[3].url]
+        assert result["profile"]["route"] == text
+    elif mode == "fourth":
         assert [card["url"] for card in cards] == [rows[3].url]
         assert "Без посещения" in str(cards[0]["matches"])
     elif mode in ("partial", "unknown"):
         assert cards and all(card["matches"][0]["status"] == mode for card in cards)
         assert "уточн" in result["reply"]
+        assert "важнее" not in result["reply"]
+        assert "Посещение музеев" in result["reply"]
     else:
         assert not cards
         if mode == "none":

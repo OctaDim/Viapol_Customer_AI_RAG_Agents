@@ -277,6 +277,18 @@ def question(db, turn):
         if len(named) == 1:
             return answer(db, turn, profile, named[0], text)
         return confirm(turn, profile, named, text)
+    if not pending and (subject := turn.get("program_name")) and question_state(turn):
+        catalogue = stored_cards(db, turn, None)
+        matching = [card for card in catalogue if programs.matches_route(card, subject)]
+        exact = [card for card in matching
+                 if programs.normalized_name(card["title"]) == programs.normalized_name(subject)]
+        matching = exact or matching
+        if len(matching) == 1:
+            return answer(db, turn, profile, matching[0], text)
+        if matching:
+            return confirm(turn, profile, matching[:3], text)
+        return request_detail(turn, profile, "Resolve an unidentified program name",
+                              "Уточните название программы.", "Which program did you mean?")
     if pending:
         selected = selected_card(text, pending.get("cards", []))
         if selected:
@@ -343,6 +355,9 @@ def question(db, turn):
         if candidates:
             return confirm(turn, profile, candidates, text)
     if selected:
+        if (not page and turn.get("model_messages") and options
+                and all(choice_key(card) != choice_key(selected) for card in options)):
+            return confirm(turn, profile, distinct_cards([*options, selected]), text)
         return answer(db, turn, profile, selected, text)
     if len(options) == 1:
         return answer(db, turn, profile, options[0], text)
@@ -462,7 +477,9 @@ def compare_links(db, turn, profile, links):
             identified = {"url": canonical, "title": data["title"]}
         cards.append(identified)
     if cards:
-        return compare(db, turn | {"profile": {"options": cards}}, offer)
+        context = profile | {"options": cards}
+        context.pop("chosen", None)
+        return compare(db, turn | {"profile": context}, offer)
     return follow_link(db, turn, profile, links[0])
 
 

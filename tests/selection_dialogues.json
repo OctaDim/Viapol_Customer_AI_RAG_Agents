@@ -7,6 +7,33 @@
       "Меняем только направление поиска на Дудутки. Прежнюю программу больше не рассматриваем. Подберите выезды в Дудутки на 27.12.2026 для двух взрослых, по 180 BYN на человека.",
       "Дудутки. Нас двое, 27 декабря 2026 года. Покажи, пожалуйста, доступные экскурсии.",
       "В программе «Музей материальной культуры \"Дудутки\"» я сам смогу поработать на гончарном круге или только посмотрю на мастера?"
+    ],
+    "channel": "telegram",
+    "expected": [
+      {
+        "answer": "Дудутки, явное участие в лепке отделено от показа мастера",
+        "people": 2,
+        "date": "2026-12-27",
+        "budget_byn": 180
+      },
+      {
+        "answer": "Сменить направление поиска, сохранить прежний выбор отдельно",
+        "people": 2,
+        "date": "2026-12-27",
+        "budget_byn": 180
+      },
+      {
+        "answer": "Сохранить бюджет и пожелание, предложить актуальные выезды",
+        "people": 2,
+        "date": "2026-12-27",
+        "budget_byn": 180
+      },
+      {
+        "answer": "Ответить именно о гончарном круге по условиям программы",
+        "people": 2,
+        "date": "2026-12-27",
+        "budget_byn": 180
+      }
     ]
   },
   {
@@ -19,6 +46,36 @@
       "Нас двое взрослых. Только 25 декабря 2026 года, из Минска на один день, до 220 BYN на человека. Обязательно без лестниц, с возможностью присесть. Покажите конкретные экскурсии и скажите, где это подтверждено.",
       "В туре «Легенды старого Заславля» точно можно обойтись без лестниц и делать перерывы сидя? Если информации нет, скажите прямо.",
       "Теперь наш предел — 100 BYN на человека. Остальные условия прежние. Подберите заново, пожалуйста."
+    ],
+    "channel": "pwa",
+    "expected": [
+      {
+        "answer": "Приветствие без предложения контакта"
+      },
+      {
+        "answer": "Помочь определиться без повторной анкеты"
+      },
+      {
+        "answer": "Сохранить ограничение по лестницам и долгому стоянию"
+      },
+      {
+        "answer": "За один день из Минска. По каждой программе отдельно проверить лестницы и сидячие места",
+        "people": 2,
+        "date": "2026-12-25",
+        "budget_byn": 220
+      },
+      {
+        "answer": "Для Заславля явно указать непроверенные сведения о доступности",
+        "people": 2,
+        "date": "2026-12-25",
+        "budget_byn": 220
+      },
+      {
+        "answer": "Сменить только бюджет на 100 BYN, превышения обозначить отдельно",
+        "people": 2,
+        "date": "2026-12-25",
+        "budget_byn": 100
+      }
     ]
   },
   {
@@ -31,6 +88,41 @@
       "Please try again. One adult from Minsk on 2026-12-27. Show me one-day group excursions with pottery. My budget is 190 BYN per person.",
       "Please drop the one-day duration filter. Show me excursions to Dudutki on 27 December 2026 for one adult, even if you cannot confirm the clay workshop. Please flag what is uncertain.",
       "Compare these two departures for 27 December. Can I actually make pottery in either one? https://viapol.by/assembly/2.6.1.htm?t=30617 https://viapol.by/assembly/2.6.10.htm?t=30729"
+    ],
+    "channel": "widget",
+    "expected": [
+      {
+        "answer": "Уточнить интерес к мастерским и участию"
+      },
+      {
+        "answer": "Один человек, групповой выезд из Минска, гончарное дело"
+      },
+      {
+        "answer": "Один день. Самостоятельное участие обязательно",
+        "people": 1,
+        "date": "2026-12-27",
+        "budget_byn": 190
+      },
+      {
+        "answer": "Сохранить состав и длительность, бюджет на человека",
+        "people": 1,
+        "date": "2026-12-27",
+        "budget_byn": 190
+      },
+      {
+        "answer": "Снять длительность, разрешить неуверенность в участии с оговоркой",
+        "people": 1,
+        "date": "2026-12-27",
+        "budget_byn": 190,
+        "duration_removed": true
+      },
+      {
+        "answer": "Сравнить два выезда по лепке, оставить одного участника",
+        "people": 1,
+        "date": "2026-12-27",
+        "budget_byn": 190,
+        "duration_removed": true
+      }
     ]
   },
   {
@@ -43,6 +135,50 @@
       "Место отправления — Минск. Нас двое. Нужны выезды 25 декабря 2026 года без музеев, до 250 BYN с человека. Длительность не ограничиваю. Покажите карточки.",
       "Любые направления. Покажите варианты на 25 декабря 2026 для двоих. Исключите экскурсии с посещением музея.",
       "Сравните эти выезды на 25 декабря. Куда можно поехать без посещения музеев? https://viapol.by/assembly/2.29.1.htm?t=30779 https://viapol.by/assembly/5.1.htm?t=30112"
+    ],
+    "channel": "widget",
+    "expected": [
+      {
+        "answer": "Сохранить пожелание поезда и отношение к музеям"
+      },
+      {
+        "answer": "Исключить музеи, поезд предпочтителен, один день",
+        "people": 2,
+        "date": "2026-12-25",
+        "budget_byn": 250,
+        "museum_forbidden": true
+      },
+      {
+        "answer": "Повторить проверку запрета по программам",
+        "people": 2,
+        "date": "2026-12-25",
+        "budget_byn": 250,
+        "museum_forbidden": true
+      },
+      {
+        "answer": "Снять только длительность, сохранить город и запрет",
+        "people": 2,
+        "date": "2026-12-25",
+        "budget_byn": 250,
+        "museum_forbidden": true,
+        "duration_removed": true
+      },
+      {
+        "answer": "Любые направления с сохранением запрета",
+        "people": 2,
+        "date": "2026-12-25",
+        "budget_byn": 250,
+        "museum_forbidden": true,
+        "duration_removed": true
+      },
+      {
+        "answer": "Сравнить два выезда, явно назвать несовместимость при наличии музея",
+        "people": 2,
+        "date": "2026-12-25",
+        "budget_byn": 250,
+        "museum_forbidden": true,
+        "duration_removed": true
+      }
     ]
   },
   {
@@ -54,6 +190,42 @@
       "Minsk, Belarus. A city tour of Minsk, please. Show departures for two adults on 2026-12-25 at 10:00 or later. We want to stay dry.",
       "Remove the limit on trip duration. Show available tours of Minsk on 25 December 2026 starting at or after 10:00 for two adults. Keep our budget and preference for indoor activities.",
       "Compare these departures. Can we join either after our train arrives at 09:15, with minimal time outside? https://viapol.by/assembly/5.1.htm?t=30112 https://viapol.by/assembly/1.1.1.htm?t=29632"
+    ],
+    "channel": "pwa",
+    "expected": [
+      {
+        "answer": "Сохранить состав, дождь и поезд"
+      },
+      {
+        "answer": "Один день, отправление от 10 часов, прибытие в 09:15, помещения",
+        "people": 2,
+        "date": "2026-12-25",
+        "budget_byn": 200,
+        "earliest_departure": "10:00"
+      },
+      {
+        "answer": "Обзорная по Минску с прежней нижней границей",
+        "people": 2,
+        "date": "2026-12-25",
+        "budget_byn": 200,
+        "earliest_departure": "10:00"
+      },
+      {
+        "answer": "Снять длительность, сохранить бюджет и время",
+        "people": 2,
+        "date": "2026-12-25",
+        "budget_byn": 200,
+        "earliest_departure": "10:00",
+        "duration_removed": true
+      },
+      {
+        "answer": "Сравнить начало в 09 и 10 часов без обещания стыковки и сухой прогулки",
+        "people": 2,
+        "date": "2026-12-25",
+        "budget_byn": 200,
+        "earliest_departure": "10:00",
+        "duration_removed": true
+      }
     ]
   },
   {
@@ -64,6 +236,33 @@
       "190 BYN per person including the excursion, transport and admission. Please show me the actual trips on December 27, even if the hands-on activity is not confirmed.",
       "Dudutki on 2026-12-27. One adult. Show the departures, please.",
       "Same trip, just spelling the name in Russian: Дудутки. Show me the departures on 27 December 2026 for one adult for up to 190 BYN per person."
+    ],
+    "channel": "widget",
+    "expected": [
+      {
+        "answer": "Найти Дудутки по латинице, отличить участие от демонстрации",
+        "people": 1,
+        "date": "2026-12-27",
+        "budget_byn": 190
+      },
+      {
+        "answer": "Бюджет на человека, оговорить непроверенное участие и включённые услуги",
+        "people": 1,
+        "date": "2026-12-27",
+        "budget_byn": 190
+      },
+      {
+        "answer": "Сохранить параметры поиска",
+        "people": 1,
+        "date": "2026-12-27",
+        "budget_byn": 190
+      },
+      {
+        "answer": "Те же выезды при написании кириллицей",
+        "people": 1,
+        "date": "2026-12-27",
+        "budget_byn": 190
+      }
     ]
   },
   {
@@ -73,6 +272,30 @@
       "Show me excursions from Minsk on 25 December 2026 starting at 10:00 or later for two adults. Budget 200 BYN per person. We prefer indoor activities in case of heavy rain.",
       "In the Minsk city tour you suggested, which parts are outdoors and can we avoid walking in the rain?",
       "What about the walking tour in Trinity Suburb specifically? I need to know if walking outdoors is part of the tour."
+    ],
+    "channel": "pwa",
+    "expected": [
+      {
+        "answer": "Из Минска от 10 часов, учесть предпочтение крытых помещений",
+        "people": 2,
+        "date": "2026-12-25",
+        "budget_byn": 200,
+        "earliest_departure": "10:00"
+      },
+      {
+        "answer": "Объяснить открытые участки и возможность отказаться от них по программе",
+        "people": 2,
+        "date": "2026-12-25",
+        "budget_byn": 200,
+        "earliest_departure": "10:00"
+      },
+      {
+        "answer": "Ответить о пешей части на Троицком предместье",
+        "people": 2,
+        "date": "2026-12-25",
+        "budget_byn": 200,
+        "earliest_departure": "10:00"
+      }
     ]
   },
   {
@@ -83,6 +306,37 @@
       "Покажите выезды 25.12.2026 для двоих. Музеи не предлагать.",
       "Разве в программе «Легенды старого Заславля» нет посещения музея? Проверьте, пожалуйста.",
       "Проверьте именно «Музей маляванки» в программе «Легенды старого Заславля». Он входит в экскурсию?"
+    ],
+    "channel": "widget",
+    "expected": [
+      {
+        "answer": "Исключить визиты в музей, поезд предпочтителен",
+        "people": 2,
+        "date": "2026-12-25",
+        "budget_byn": 250,
+        "museum_forbidden": true
+      },
+      {
+        "answer": "Сохранить запрет при повторном запросе и прежний бюджет",
+        "people": 2,
+        "date": "2026-12-25",
+        "budget_byn": 250,
+        "museum_forbidden": true
+      },
+      {
+        "answer": "Проверить музей именно по программе Заславля",
+        "people": 2,
+        "date": "2026-12-25",
+        "budget_byn": 250,
+        "museum_forbidden": true
+      },
+      {
+        "answer": "Отдельно ответить о включении Музея маляванки",
+        "people": 2,
+        "date": "2026-12-25",
+        "budget_byn": 250,
+        "museum_forbidden": true
+      }
     ]
   }
 ]

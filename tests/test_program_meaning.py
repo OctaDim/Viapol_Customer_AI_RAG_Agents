@@ -75,7 +75,8 @@ def test_failed_clarification_does_not_spend_contact_offer(client, tools, monkey
     assert "номер для звонка" not in replies[-1] and not profile.get("contact_offered")
 
 
-def test_train_comparison_preserves_departure_times_and_rejects_connection_promise(monkeypatch):
+@pytest.mark.parametrize("supported", [True, False])
+def test_train_comparison_preserves_departure_times_and_rejects_connection_promise(monkeypatch, supported):
     from services.api.viapol import questions, turn_limits
     from tests.test_model_privacy import turn
 
@@ -90,18 +91,21 @@ def test_train_comparison_preserves_departure_times_and_rejects_connection_promi
     def model(body):
         payload = json.loads(body["messages"][-1]["content"])
         if "claims" in payload:
-            return '{"supported":true}'
+            return json.dumps({"supported": supported})
         assert payload["earliest_departure"] == "10:00"
         first, second = payload["candidates"]
         return json.dumps({"results": [
             {"ref": first["ref"], "condition": 1, "status": "contradicted", "quote": "09:00",
              "answer": "Too early for your train."},
             {"ref": second["ref"], "condition": 1, "status": "partial", "quote": "10:00",
-             "answer": "The time fits but the transfer is unconfirmed."}]})
+             "answer": "The time fits but the transfer is unconfirmed." if supported
+             else "The transfer is guaranteed."}]})
 
     with provider(monkeypatch, answer=model), turn_limits.scope(t["cfg"]):
         reply = questions.render_comparison(t, cards, None, details)
-    assert "Too early" in reply and "transfer is unconfirmed" in reply
+    assert "guaranteed" not in reply
+    if supported:
+        assert "Too early" in reply and "transfer is unconfirmed" in reply
     assert "09:00" in reply and "10:00" in reply
 
 
@@ -144,3 +148,70 @@ def test_english_visitor_sees_only_verified_service_translation(monkeypatch, sup
     assert not limited
     visible = " ".join(assessment.lines(cards[0], "en"))
     assert (translation in visible) == supported and quote not in visible
+
+
+@pytest.mark.parametrize("blocked", [False, True])
+def test_masked_wording_needs_new_answer_and_fresh_verification(monkeypatch, blocked):
+    from services.api.viapol import assessment, turn_limits
+    from tests.test_model_privacy import turn
+
+    t = turn("en")
+    t.update(profile={})
+    card = observation().rows[0].model_dump()
+    quote = "Walking along the river."
+    details = {URL: {"source": URL, "checked_at": STAMP, "included": [quote]}}
+    first = "Riverside Quarter is a walking tour."
+    clean = "The walk follows the river."
+    attempts = []
+
+    def screen(text, *_):
+        return [(0, 17, "LOCATION")] if text == first else []
+
+    def model(body):
+        payload = json.loads(body["messages"][-1]["content"])
+        assert first not in str(payload)
+        if "claims" in payload:
+            attempts.append("verify")
+            assert clean in str(payload)
+            return '{"supported":true}'
+        attempts.append("answer")
+        return json.dumps({"results": [{"ref": payload["candidates"][0]["ref"], "condition": 1,
+                                        "quote": quote, "status": "confirmed",
+                                        "answer": first if len(attempts) == 1 else clean}]})
+
+    def controller(body):
+        return "BLOCK" if blocked and "<данные>" in body["messages"][-1]["content"] else "SAFE"
+
+    monkeypatch.setattr(privacy, "entity_spans", screen)
+    with provider(monkeypatch, verdict=controller, answer=model), turn_limits.scope(t["cfg"]):
+        result = assessment.explain(t, [card], details, "Where is the walk?")
+    assert attempts == (["answer"] if blocked else ["answer", "answer", "verify"])
+    assert result == (None if blocked else [clean])
+
+
+@pytest.mark.parametrize("blocked", [False, True])
+def test_redacted_question_may_only_be_regenerated_after_approval(monkeypatch, blocked):
+    from services.api.viapol import clarifications, turn_limits
+    from tests.test_model_privacy import turn
+
+    t = turn("en")
+    t.update(intent="clarify", profile={}, text="Hello", clarification=clarifications.Proposal(
+        missing=["interest"], question="Would you like to discover Northern Quarter?"))
+    fresh = "What sort of trip would you enjoy?"
+    calls = []
+
+    def respond(body):
+        calls.append(body)
+        assert "Northern Quarter" not in str(body)
+        return json.dumps({"missing": ["interest"], "question": fresh})
+
+    def controller(body):
+        return "BLOCK" if blocked and "<данные>" in body["messages"][-1]["content"] else "SAFE"
+
+    monkeypatch.setattr(privacy, "entity_spans", lambda text, *_: (
+        [(text.index("Northern Quarter"), text.index("Northern Quarter") + 16, "LOCATION")] if "Northern Quarter" in text else []))
+    with provider(monkeypatch, verdict=controller, answer=respond), turn_limits.scope(t["cfg"]):
+        result = clarifications.ask(t, "Resolve interest")
+    assert "Northern Quarter" not in result["reply"]
+    assert len(calls) == (0 if blocked else 1)
+    assert (result["reply"] == fresh) is not blocked

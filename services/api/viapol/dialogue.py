@@ -75,6 +75,7 @@ class Turn(TypedDict, total=False):
     program_context: dict | None
     program_card: dict | None
     program_detail: str
+    program_name: str
     linked_comparison: bool
     read_card_facts: bool
     card_evidence: dict
@@ -461,6 +462,14 @@ def interpret_telegram(t):
                 ):
                     result["intent"] = "plan"
                 result["profile"].pop("fallback_question", None)
+                if (result["intent"] == "plan" and "departures" in result.get("requested_results", [])
+                        and not result.get("tour_choice")):
+                    # A search can proceed while an order decision remains pending.
+                    # Neither the previous choice nor permission to replace it changes.
+                    for key in ("chosen", "tour_choice"):
+                        if key in profile:
+                            result["profile"][key] = profile[key]
+                    return result
                 return tour_choice.resolve(t, result, ROUTES)
             if answer:
                 code = rejection[0] if rejection else "business_rejected"
@@ -835,12 +844,16 @@ def build_graph(db, *, on_interpretation=None, on_reply=None):
         limit = t["cfg"]["itinerary"]["recommended_options"]
         interests = [item.casefold() for item in p.get("interests", [])]
         requested = assessment.wishes(t) if planned else []
+        filters = p
+        if planned and (destination := state.get("route_question")):
+            requested.insert(0, {"description": destination, "kind": "required", "destination": True})
+            filters = {k: v for k, v in p.items() if k != "route"}
         exhaustive = requested or interests or p.get("budget") or p.get("reference_price")
         details = related_tasks.program_details(t["agenda"]) if planned else {}
         incomplete = False
         constraints = ("duration_days", "departure_city", "earliest_departure")
         if any(p.get(field) for field in constraints):
-            preliminary = _matching(rows, {k: v for k, v in p.items() if k not in constraints}, len(rows))
+            preliminary = _matching(rows, {k: v for k, v in filters.items() if k not in constraints}, len(rows))
             missing = [r for r in preliminary if programs.needs_details(r, p)]
             if missing:
                 if not planned:
@@ -854,7 +867,7 @@ def build_graph(db, *, on_interpretation=None, on_reply=None):
                     observed = programs.with_program(r, evidence)
                     if programs.needs_details(observed, p):
                         incomplete = True
-        cards = _matching(rows, p, len(rows) if exhaustive else limit)
+        cards = _matching(rows, filters, len(rows) if exhaustive else limit)
         if p.get("budget") or interests:
             def rank(card):
                 groups = card.get("party_availability")
@@ -928,14 +941,15 @@ def build_graph(db, *, on_interpretation=None, on_reply=None):
                                     f" {shortage['seats']} places on {day}. A matching departure is on {cards[0]['date']}.")
         if requested:
             if cards:
-                if any(assessment.rank(card)[0] for card in cards):
-                    reply = tr(t, "Часть условий нужно уточнить. Что для вас важнее всего?",
-                               "Some conditions still need checking. Which matters most to you?")
+                if gaps := assessment.unresolved(cards, t["lang"]):
+                    missing = ", ".join(f"«{label}»" for label in gaps)
+                    reply = tr(t, f"Для части выездов нужно уточнить у сотрудника {missing}.",
+                               f"Staff need to check {missing} for some departures.")
                 else:
                     reply = tr(t, "Вот что подтверждено для каждого выезда.",
                                "Here is what I could confirm for each departure.")
             elif rows:
-                needs = ", ".join(item["description"] for item in requested)
+                needs = ", ".join(assessment.condition_label(item, t["lang"]) for item in requested)
                 reply = tr(t, f"Не удалось подтвердить выезд по всем условиям ({needs}). Проверить другие даты?",
                            f"I could not verify a departure meeting all your conditions ({needs}). Try other dates?")
             if limited:
@@ -946,7 +960,7 @@ def build_graph(db, *, on_interpretation=None, on_reply=None):
         if incomplete:
             warning = tr(t, "Для части выездов не подтверждены длительность или условия отправления.",
                          "Duration or departure details could not be verified for some departures.")
-            reply = reply + " " + warning if cards else warning
+            reply = reply + " " + warning if cards or requested else warning
         result = {"profile": p, "cards": cards, "reply": reply}
         if not rows:
             result["primary_answer"] = False
@@ -976,7 +990,14 @@ def build_graph(db, *, on_interpretation=None, on_reply=None):
         if previous is None:
             return {"reply": tr(t, "Откройте актуальную подборку.", "Please open your latest shortlist.")}
         choice = p.get("tour_choice", {})
-        if choice.get("pending") or (choice.get("here") and not tour_choice.matches(previous, choice["here"], ROUTES)):
+        here = choice.get("here")
+        # In a separate discussion the only name can be a destination, not
+        # the full catalogue title. A current button identifies one departure.
+        direct = (here and choice.get("names") == [here]
+                  and not (p.get("chosen") or t.get("booking") or t.get("booking_confirmed"))
+                  and previous in p.get("options", []) and key == previous.get("key")
+                  and programs.matches_route(previous, here))
+        if not direct and (choice.get("pending") or (here and not tour_choice.matches(previous, here, ROUTES))):
             return tour_choice.respond(t | {"intent": "tour_choice", "profile": dict(p, tour_choice=choice | {"pending": True})})
         p.pop("pending_clarification", None)
         if choice:
@@ -995,7 +1016,9 @@ def build_graph(db, *, on_interpretation=None, on_reply=None):
         if current is None or too_few(current["seats"], p["people"]):
             limit = t["cfg"]["itinerary"]["recommended_options"]
             candidates = [row for row in rows if row["date"] != previous["date"]] if ambiguous else rows
-            cards = _matching(candidates, p, limit)
+            # A retained card may outlive a cleared date filter.
+            search = p if p.get("start") else p | {"start": previous["date"]}
+            cards = _matching(candidates, search, limit)
             if not cards and not ambiguous and previous.get("source") in getattr(rows, "complete_sources", ()):
                 expanded = p | {"start": datetime.now(MINSK).date().isoformat(), "date_options": [], "end": None}
                 candidates = [row for row in rows if row["date"] != previous["date"]]

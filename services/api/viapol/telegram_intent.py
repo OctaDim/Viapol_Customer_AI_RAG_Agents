@@ -41,6 +41,7 @@ class Interpretation(BaseModel):
     tasks: list[tool_plan.Proposal] = Field(default_factory=list)
     intent: Literal["plan", "staff", "compare", "program", "program_availability", "company", "move", "clarify"]
     route: str | None = None
+    program_name: TravelPreference | None = None
     program_detail: TravelPreference | None = None
     people: PositiveInt | None = None
     adults: PositiveInt | None = None
@@ -86,9 +87,13 @@ booking date.
 For a greeting or an undecided traveller, use clarify. Respond warmly in the visitor's
 language with a natural question of your own. If they cannot choose, help them discover
 what appeals to them by offering contrasting possibilities based on their context.
+This is a Belarusian tour operator. Focus on outings in Belarus unless asked otherwise.
 Avoid a questionnaire or a repeated question. Do not infer a destination, dates,
 a new booking or a handoff from past turns. Do not claim that any tour is available.
-Discussion and comparison of several tours are allowed. Only one tour can be ordered
+Discussion and comparison of several tours are allowed. A request to change only
+the search or show departures is independent of any earlier order decision, even
+when tour_choice is pending. Use plan with departures and omit tour_choice in that
+case. Preserve the order until an explicit decision. Only one tour can be ordered
 per conversation. If asked to order multiple tours, use intent clarify and include
 tour_choice with action clarify and tours (an array of the exact tour names). In your
 clarification ask which tour to keep here and whether to replace the current choice or
@@ -108,6 +113,8 @@ For trip queries specify requested_results independently of any tools needed:
   A destination, date, group size or seat check does not imply a question about contents.
   "Подберите экскурсию в Несвиж" is plan even when a date and two adults are specified.
 - Questions about itinerary or inclusions alone use program, requested_results ["program"].
+  Supply program_name with the exact program title from the current message when explicitly
+  named, even if it is not among the shown cards. Do not change route to discuss a program.
   If asking about one specific activity or feature, include program_detail with the
   shortest exact phrase from the current question naming it. Also include it for a
   specific detail combined with availability. Do not include the
@@ -130,9 +137,11 @@ route (the place or program name, or an empty string for any route), people (tot
 adults, children, party_sizes (alternative headcounts), party_decision_date, date_options,
 budget, budget_basis, duration_days (when it is the required tour duration, not the traveller's
 stay), interests (an array of places or activities), accommodation, departure_city, and
-condition_edits. Each new constraint has the shape {"op":"add","description":"no stairs",
-"kind":"required"} with kind required, forbidden or preferred, optionally priority (positive integer,
-1 highest). Use the traveller's language. Keep independent preferences separate. For an explicit
+condition_edits. Each new constraint has the shape {"op":"add","description":"stairs",
+"kind":"forbidden"} with kind required, forbidden or preferred, optionally priority (positive integer,
+1 highest). For explicit exclusions use forbidden with the positive name of the excluded
+activity. Never negate the description twice. Treat a dislike as a preference until the
+traveller rules the activity out, then replace that preference. Use the traveller's language. Keep independent preferences separate. For an explicit
 replacement use op replace with target (the existing condition id), description and kind. To remove
 one condition use {"op":"remove","target":1}. Use only active ids from the current search.
 Never weaken a requirement without an explicit request. For a specific cancelled field use clear,
@@ -159,7 +168,9 @@ If search_knowledge is available and supplemental facts could answer the questio
 specific departure, propose it with just question: a short, anonymous question in the tourist's
 language. Any subject is allowed. Never include names, contacts, links or personal data.
 The API checks dates, prices and availability against the published timetable.
-References identify links by position only. Use compare when asked to contrast departures,
+References identify links by position only. When a URL is hidden, omit the read_program
+and read_comparison tasks entirely. The API resolves official links by position.
+Never propose placeholder URLs or reference numbers as tool arguments. Use compare when asked to contrast departures,
 including two links. Their number, dates, subjects and names do not change travel preferences.
 For comparisons specify party_change true only if the tourist explicitly changes the group as well.
 Use program for a question about a linked departure. A referenced_program identifies the card being discussed. It does not imply a booking request.
@@ -266,6 +277,12 @@ def apply(reply, profile, today, routes, *, independent_profile=None, contact=No
         result["party_change"] = True
     if goals:
         result["requested_results"] = data.requested_results
+    if intent == "program" and (subject := data.program_name or data.route):
+        result["program_name"] = subject
+        if data.route is not None:
+            p.pop("route", None)
+            if "route" in profile:
+                p["route"] = profile["route"]
     if data.program_detail and intent in ("program", "program_availability"):
         result["program_detail"] = data.program_detail
     if data.tour_choice:

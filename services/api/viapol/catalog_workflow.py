@@ -125,6 +125,7 @@ def resolve_question(t, db):
         known = [t["profile"].get("chosen") or {}, *t["profile"].get("options", [])]
         official = [url for url in links if programs.program_url(url)]
         if (any(not any(c.get("url") == url and c.get("date") for c in known) for url in official)
+                or (t.get("program_name") and not links and not questions.named_cards(t))
                 or t.get("program_context") or t["profile"].get("program_question", {}).get("unknown")):
             related_tasks.bind(t, "read_catalog", {})
         for url in links:
@@ -165,6 +166,13 @@ def schedule_programs(t, key, value):
     preliminary = {k: v for k, v in profile.items()
                    if k not in ("duration_days", "departure_city", "earliest_departure")}
     candidates = _matching(rows, preliminary, len(rows))
+    # An untranslated or descriptive name may not occur literally in the timetable.
+    # Check the actual itinerary, requiring positive evidence before showing a card.
+    if not candidates and preliminary.get("route") and not any(
+        programs.matches_route(row, preliminary["route"]) for row in rows
+    ):
+        flow.evidence["route_question"] = preliminary.pop("route")
+        candidates = _matching(rows, preliminary, len(rows))
     if not candidates:
         return
     if ("company_facts" in t["cfg"] and t.get("read_card_facts")
@@ -176,7 +184,7 @@ def schedule_programs(t, key, value):
         if url := programs.program_url(card["url"]):
             unique.setdefault(url, card)
     limit = t["cfg"]["itinerary"]["recommended_options"]
-    if not any(programs.needs_details(card, profile) for card in candidates) and not (
+    if not flow.evidence.get("route_question") and not any(programs.needs_details(card, profile) for card in candidates) and not (
         "program" in t.get("requested_results", []) or profile.get("budget") or profile.get("interests")
         or profile.get("special_conditions") or profile.get("accommodation") or profile.get("conditions") or profile.get("reference_price")
     ):

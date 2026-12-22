@@ -9,7 +9,6 @@ import sys
 import time
 from contextlib import ExitStack, closing, contextmanager
 from datetime import date, datetime, timedelta
-from zoneinfo import ZoneInfo
 from email import policy
 from email.parser import BytesParser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -17,12 +16,12 @@ from pathlib import Path
 from threading import Condition, Event, Thread
 from urllib.parse import parse_qs
 from uuid import uuid4
+from zoneinfo import ZoneInfo
 
 import httpx
 import psycopg
 import pytest
 from psycopg import sql
-
 
 ROOT = Path(__file__).resolve().parents[1]
 TOKENS = {"public": "100000:A-test-token", "staff": "200000:B-test-token"}
@@ -54,8 +53,8 @@ class Providers:
         with self.changed:
             self.update_ids[role] += 1
             seq = self.update_ids[role]
-            author = dict(id=chat, first_name="Tester", is_bot=False,
-                          language_code="en" if chat == 102 else "ru")
+            author = {"id": chat, "first_name": "Tester", "is_bot": False,
+                          "language_code": "en" if chat == 102 else "ru"}
             msg = {"message_id": seq, "from": author, "chat": {"id": chat, "type": "private"},
                    "date": int(time.time())}
             if topic:
@@ -92,7 +91,7 @@ class Providers:
                     "can_manage_bots": False, "supports_join_request_queries": False,
                 }
             if method == "getWebhookInfo":
-                return dict(url=self.webhooks[role].get("url", ""), has_custom_certificate=False, pending_update_count=0)
+                return {"url": self.webhooks[role].get("url", ""), "has_custom_certificate": False, "pending_update_count": 0}
             if method in {"setWebhook", "deleteWebhook"}:
                 assert args.get("drop_pending_updates") not in {True, "true", "True", "1"}
                 self.webhooks[role] = {key: args[key] for key in ("url", "secret_token")} if method == "setWebhook" else {}
@@ -114,17 +113,19 @@ class Providers:
             self.sent.append((role, method, entry))
             self.changed.notify_all()
             if method == "createForumTopic":
-                return dict(message_thread_id=message_id, name=args["name"], icon_color=7322096)
+                return {"message_thread_id": message_id, "name": args["name"], "icon_color": 7322096}
             if method in {"sendMessage", "editMessageText", "sendPhoto"}:
                 message_id = int(entry.get("message_id", message_id))
-                return dict(message_id=message_id, date=int(time.time()),
-                            chat={"id": entry["chat_id"], "type": "private"}, text=args.get("text", args.get("caption")))
+                return {"message_id": message_id, "date": int(time.time()),
+                            "chat": {"id": entry["chat_id"], "type": "private"}, "text": args.get("text", args.get("caption"))}
             return True
 
     def wait_for(self, role, chat, predicate, count=1):
         def matches():
             return [args for sender, method, args in self.sent
-                    if sender == role and method == "sendMessage" and args["chat_id"] == chat and predicate(args)]
+                    if sender == role and (method == "sendMessage" or
+                                           (role == "public" and method == "editMessageText"))
+                    and args["chat_id"] == chat and predicate(args)]
         with self.changed:
             assert self.changed.wait_for(lambda: len(matches()) >= count, timeout=40), (
                 role, chat, [(sender, method, msg) for sender, method, msg in self.sent])
@@ -222,7 +223,7 @@ def test_providers(state):
                     if isinstance(payload, dict) and "fragments" in payload:
                         request = payload["fragments"][0]
                         details = {"intent": "plan"}
-                        match = re.search(r"(Несвиж|Мир|Mir)", request, re.I)
+                        match = re.search(r"(Несвиж|Мир|Mir)", request, re.IGNORECASE)
                         if match:
                             details["route"] = "Несвиж" if match[0].lower() == "несвиж" else "Мир"
                         group = re.search(r"(?:нас[ ,]+(\d+)|(\d+) (?:adults|человека))", request)
@@ -280,7 +281,7 @@ def test_providers(state):
             thread.join()
 
 
-test_providers.__test__ = False
+vars(test_providers)["__test__"] = False
 
 
 def free_port():
@@ -437,15 +438,15 @@ name = "controller"
         topics = {}
         summaries = {}
         for chat, route in [(101, "Несвиж"), (102, "Мир")]:
-            cards = state.wait_for("public", chat, lambda msg: "reply_markup" in msg and route in msg["text"], 3)
+            cards = state.wait_for("public", chat, lambda msg, route=route: "reply_markup" in msg and route in msg["text"], 3)
             pick = cards[0]["reply_markup"]["inline_keyboard"][0][0]
             assert pick["text"] == ("Хочу поехать" if chat == 101 else "I want to go")
             state.push("public", chat, callback=pick["callback_data"])
-            summary = state.wait_for("staff", 700, lambda msg: route in msg["text"] and
+            summary = state.wait_for("staff", 700, lambda msg, route=route: route in msg["text"] and
                     msg["text"].startswith(("Просьба", "Request")))[0]
             topics[chat] = summary["message_thread_id"]
             summaries[chat] = summary
-            card = state.wait_for("staff", 700, lambda msg: msg.get("message_thread_id") == topics[chat]
+            card = state.wait_for("staff", 700, lambda msg, chat=chat: msg.get("message_thread_id") == topics[chat]
                                   and "Последнее сообщение туриста:" in msg["text"])[0]
             assert "pick:" not in card["text"]
             assert f"Последнее сообщение туриста: {pick['text']}" in card["text"]
@@ -503,10 +504,10 @@ name = "controller"
             buttons = {button["text"]: button["callback_data"]
                        for row in summaries[chat]["reply_markup"]["inline_keyboard"] for button in row}
             state.push("staff", 700, callback=buttons["👤 Взять диалог"], topic=topic)
-            state.wait_for("staff", 700, lambda msg: msg.get("message_thread_id") == topic
+            state.wait_for("staff", 700, lambda msg, topic=topic: msg.get("message_thread_id") == topic
                            and msg["text"].startswith("Вы ведёте этот диалог."))
             state.push("staff", 700, callback=buttons["💬 Переписка"], topic=topic)
-            history = state.wait_for("staff", 700, lambda msg: msg.get("message_thread_id") == topic
+            history = state.wait_for("staff", 700, lambda msg, topic=topic, request=request: msg.get("message_thread_id") == topic
                                      and f" · {request} {state.day}" in msg["text"])[0]["text"]
             other_request = "Mir, 2 adults" if chat == 101 else "Несвиж, нас 4"
             assert other_request not in history
@@ -543,7 +544,7 @@ name = "controller"
         for chat, answer in [(101,"Семь лет"), (102,"At the station?")]:
             state.push("public", chat, answer)
             try:
-                received = state.wait_for("staff", 700, lambda msg: msg["text"] == answer)
+                received = state.wait_for("staff", 700, lambda msg, answer=answer: msg["text"] == answer)
             except AssertionError:
                 with pg.cursor() as cur:
                     cur.execute(sql.SQL("SET search_path TO {}").format(sql.Identifier(schema)))
