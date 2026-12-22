@@ -234,6 +234,9 @@ def publication(db, item, result, message=None, source="api", *, cards=None, suc
 
 
 def publish(db, item, turn, message):
+    from . import unfinished
+
+    unfinished.finish(db, item, turn, message)
     failed = turn.get("unavailable") or turn.get("intent") == "model_unavailable"
     question = turn.get("profile", {}).get("pending_clarification", {}).get("question")
     substantive = not failed and turn.get("substantive", turn.get("primary_answer", True)) and (

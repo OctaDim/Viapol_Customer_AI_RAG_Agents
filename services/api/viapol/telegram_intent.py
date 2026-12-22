@@ -66,6 +66,7 @@ class Interpretation(BaseModel):
     special_conditions: TravelPreference | list[TravelPreference] | None = None
     condition_edits: list[preferences.Edit] = Field(default_factory=list)
     clear: list[preferences.ClearField] = Field(default_factory=list)
+    resume_request: PositiveInt | None = None
     same_search: bool | None = None
     declined_clarification: bool = False
     callback_contact: bool = False
@@ -85,6 +86,9 @@ class Interpretation(BaseModel):
 
 
 INSTRUCTION = """
+If the current message asks to retry or continue prior unfinished work, set resume_request
+to the matching ref in unfinished_requests and intent to plan. Omit tasks and edits on a pure
+retry. New questions take precedence. Never resume on a new question or changed conditions.
 Return message_language (ru or en) for the current substantive question, by meaning
 in mixed speech. Ignore proper names and earlier turns. Use null for a number,
 date, bare URL or selection alone. Set requested_language only for an explicit
@@ -318,6 +322,8 @@ def apply(reply, profile, today, routes, *, independent_profile=None, contact=No
         p.pop("pending_clarification", None)
     result = {"profile": p, "intent": intent, "tasks": data.tasks, "clarification": data.clarification,
               "same_search": data.same_search}
+    if data.resume_request:
+        result["resume_request"] = data.resume_request
     if lang := data.requested_language or data.message_language:
         p["communication_lang"] = result["lang"] = lang
     if data.party_change:

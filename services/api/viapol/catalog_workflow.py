@@ -215,6 +215,9 @@ def prepare(t):
             flow.missing.append("exact departure day")
     catalog.phase("searching")
     url = program_identity(t)
+    if (work := t.get("resuming")) and work.parts.get("program") == "completed" and work.program_url:
+        url = work.program_url
+        flow.evidence.update(availability_only=True, program=None, ticket=None)
     flow.evidence.update(day=day, group=p.get("people"))
     flow.tasks = {}
     if not url and p.get("route"):
@@ -240,6 +243,8 @@ def bind_program(t, url):
     # identity lookup is a distinct prerequisite, never a seat confirmation.
     bound = []
     for name, args in (("read_program", {"url": url}), ("read_catalog", {"start": day, "end": day})):
+        if name == "read_program" and flow.evidence.get("availability_only"):
+            continue
         if flow.missing and name == "read_catalog":
             continue
         proposal = next((task for task in t.get("tasks", []) if task.tool == name
@@ -250,6 +255,8 @@ def bind_program(t, url):
         else:
             task = flow.add(name, args)
         bound.append(task)
+    if not bound:
+        return answer(t)
     for task in bound:
         task.depends_on = [k for k in task.depends_on if k in flow.tasks]
         if lookup := flow.evidence.get("lookup"):
@@ -389,7 +396,9 @@ def answer(t):
     url, day = evidence["url"], evidence["day"]
     program = evidence["program"]
     source = "api"
-    if program:
+    if evidence.get("availability_only"):
+        reply = ""
+    elif program:
         details = "\n".join([*program.data.included, *program.data.description[:1]])
         if t.get("program_detail") or t.get("topics"):
             from .dialogue import unavailable_reply
@@ -435,6 +444,6 @@ def answer(t):
     answer_basis = {"program": url} if program else {}
     if program and (meal := questions.official_meal(program.data.model_dump())):
         answer_basis["published_meal"] = meal
-    return {"profile": p, "cards": cards, "reply": reply, "answer_basis": answer_basis, "reply_source": source,
+    return {"profile": p, "cards": cards, "reply": reply.strip(), "answer_basis": answer_basis, "reply_source": source,
             "fact_candidates": evidence.get("facts", []),
             "program_observation": program.model_dump() if program else None}

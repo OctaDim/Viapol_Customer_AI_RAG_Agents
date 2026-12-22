@@ -13,7 +13,7 @@ from pydantic import Field, JsonValue, PositiveInt
 from typing_extensions import TypedDict
 from viapol_mcp.models import DepartureDate, MCPModel
 
-from . import handoff_mcp, store
+from . import handoff_mcp, store, unfinished
 from .delivery import CASE_NOT_EXPIRED, retention_parameters
 from .preferences import Condition
 
@@ -118,6 +118,7 @@ class Snapshot(MCPModel):
     chosen_departure: Record | None = None
     pending_questions: Questions | None = None
     conversation: list[Message] | None = None
+    unfinished_requests: list[unfinished.Pending] = Field(default_factory=list)
     case_mode: str | None = None
     booking_confirmed: bool | None = None
     booking: Record | None = None
@@ -243,6 +244,8 @@ def read(command):
         if "conversation" in command.sections:
             channel = "telegram" if item["bot"] == "public" else "web"
             scope, params = routing.message_scope_filter(channel, case["origin_identity"], cfg)
+            if "pending_questions" in command.sections:
+                extras["unfinished_requests"] = unfinished.backlog(db, case, item, scope, params)
             rows = db.execute(
                 f"""
                 SELECT m.id,m.author,m.body FROM messages m WHERE m.case_id=%s AND m.public

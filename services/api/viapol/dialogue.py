@@ -33,6 +33,7 @@ from . import (
     telegram_intent,
     tour_choice,
     turn_limits,
+    unfinished,
     wish_review,
 )
 from .diagnostics import record as _record
@@ -64,6 +65,13 @@ DECISION_DATE = re.compile(
 
 
 class Turn(TypedDict, total=False):
+    unfinished: list[unfinished.Pending]
+    resuming: unfinished.Work
+    confirm_departure: dict
+    accepted_search: bool
+    interrupted: bool
+    completed_parts: list[str]
+    resume_url: str | None
     channel: str
     versions: dict
     program_observation: dict | None
@@ -167,7 +175,7 @@ def limited_answer(state, flow):
         return state | {"intent": "model_unavailable", "agenda": flow} | unavailable_reply(state)
     flow.missing.append("remaining evidence")
     parts = []
-    program = flow.evidence.get("program")
+    program = flow.evidence.get("program") if not flow.evidence.get("specific_topic") else None
     if program:
         parts.extend([program.data.title, *program.data.included, *program.data.description[:1]])
         if program.cached:
@@ -179,9 +187,17 @@ def limited_answer(state, flow):
     for row in flow.evidence.get("confirmed", []):
         parts.append(tr(state, f"На {row.date} свободных мест — {row.seats}.",
                         f"Available places on {row.date} — {row.seats}."))
-    parts.append(tr(state, "Остальные сведения проверить не удалось. Сотрудник может помочь с уточнением.",
-                    "I could not verify all the details. A member of staff can help."))
+    if program and not cards:
+        parts.append(tr(state, "Наличие мест проверить не удалось. Попросите повторить проверку или обратитесь к сотруднику.",
+                        "I could not verify availability. Ask me to try again or contact staff."))
+    elif cards and not program:
+        parts.append(tr(state, "Описание программы проверить не удалось. Могу повторить проверку.",
+                        "I could not verify the program details. I can try again."))
+    else:
+        parts.append(tr(state, "Остальные сведения проверить не удалось. Могу попробовать ещё раз или передать вопрос сотруднику.",
+                        "I could not verify all the details. I can try again or pass your question to staff."))
     return state | {"intent": "plan", "agenda": flow, "profile": profile, "cards": cards,
+                    "resume_url": flow.evidence.get("url"), "interrupted": True, "completed_parts": (["program"] if program else []) + (["availability"] if cards else []),
                     "substantive": bool(program or cards),
                     "reply": "\n".join(parts),
                     "actions": [{"text": tr(state, "Поговорить с сотрудником", "Talk to Viapol staff"),
@@ -399,6 +415,10 @@ def interpret_telegram(t):
             {"ref": index, "title": card["title"], "date": card.get("date"), "start": card.get("start_time"),
              "discussed": questions.choice_key(card) in discussed, "chosen": card == profile.get("chosen")}
             for index, card in enumerate(visible, 1)]
+    if pending_work := t.get("unfinished"):
+        remembered["unfinished_requests"] = [
+            {"ref": i, "remaining": [k for k, v in p.work.parts.items() if v != "completed"],
+             "topics": p.work.topics} for i, p in enumerate(pending_work, 1)]
     messages = t["model_messages"]
     fragments = [message for message, _ in messages]
     if remembered:
@@ -471,6 +491,15 @@ def interpret_telegram(t):
                     candidate.feedback = {"field": "condition_edits", "reason": "lost_condition",
                                           "expected": "safe practical label preserving meaning and obligation"}
                     continue
+                if not unfinished.resume(t, result):
+                    candidate.rejection = "business_rejected"
+                    continue
+                if original := result.pop("reinterpret", None):
+                    retry = interpret_telegram(t | {"unfinished": [], "text": original,
+                                                    "model_messages": [(original, t["posted_at"])]})
+                    if retry["intent"] in ("plan", "program", "program_availability", "company", "compare"):
+                        return retry | {"resuming": result["resuming"], "text": original}
+                    return {"profile": profile, "intent": "model_unavailable"}
                 _record("intent", model, started, "success", role=role)
                 for title, reference in aliases.items():
                     if result.get("program_name") == reference and any(reference in part for part in prepared):
@@ -497,6 +526,14 @@ def interpret_telegram(t):
                         if key in profile:
                             result["profile"][key] = profile[key]
                     return result
+                departure_key = profile.get("pending_clarification", {}).get("departure_key")
+                if (departure_key and result["intent"] == "plan" and not result.get("requested_results")
+                        and result.get("same_search") is not False and result["profile"].get("people")
+                        and not profile.get("people") and not t.get("booking_confirmed")):
+                    for card in profile.get("options", []):
+                        if card["key"] == departure_key:
+                            result["confirm_departure"] = card
+                            break
                 resolved = tour_choice.resolve(t, result, ROUTES)
                 if lang := result.get("lang"):
                     resolved["profile"]["communication_lang"] = resolved["lang"] = lang
@@ -636,6 +673,12 @@ def understand(t):
 
 def clarify(t):
     p=t['profile']
+    if card := t.get("confirm_departure"):
+        name = questions.card_name(card, t["lang"])
+        count = p["people"]
+        return {"asks_tourist": True, "reply": tr(t, f"{name}. Проверить места на {count} человек и передать заявку?",
+                                                f"{name}. Check places for {count} travellers and pass on the request?"),
+                "actions": [{"action": "pick:" + card["key"], "text": tr(t, "Выбрать выезд", "Select departure")}]}
     required=[]
     if not p.get('people'): required.append('group size')
     if not p.get('start'): required.append('dates or flexible dates')
@@ -839,6 +882,10 @@ def reference_order(cards, reference, limit):
 def build_graph(db, *, on_interpretation=None, on_reply=None):
     def interpret(t):
         if t.get("model_messages"):
+            if t.get("accepted_search"):
+                if approved_fragments(t, [text for text, _ in t["model_messages"]]) is None:
+                    return {"intent": "model_unavailable"}
+                return {"intent": "plan", "requested_results": ["departures"], "tasks": []}
             result = interpret_telegram(t)
             if on_interpretation:
                 on_interpretation(result)

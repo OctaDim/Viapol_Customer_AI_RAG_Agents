@@ -117,6 +117,7 @@ def plan(turn):
     flow = turn["agenda"]
     flow.definitions = turn.get("available_tools", [])
     flow.evidence["preferences"] = turn["profile"]
+    flow.evidence["specific_topic"] = bool(turn.get("topics") or turn.get("program_detail"))
     flow.tasks = {task.id: task for task in turn.get("tasks", [])}
     if turn["intent"] not in ("staff", "staff_question", "choose", "fare_decision"):
         accepted = flow.budget.proposals(flow.tasks.values())

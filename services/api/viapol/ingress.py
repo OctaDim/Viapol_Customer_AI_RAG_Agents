@@ -24,6 +24,7 @@ from . import (
     store,
     tourist_wait,
     turn_limits,
+    unfinished,
 )
 
 SEARCH_FIELDS = ("route", "start", "end", "date_options", "people", "party_sizes",
@@ -45,7 +46,7 @@ def fields(update):
 def accept(db, bot, update):
     update = {key: value for key, value in update.items() if key not in {
         "diagnostics", "dialogue_limits", "dialogue_usage", "dialogue_deadline", "dialogue_data_deadline",
-        "context_stage", "context_command", "staff_handoff", "departure_proof", "deferred_search",
+        "work", "preference_acknowledged", "context_stage", "context_command", "staff_handoff", "departure_proof", "deferred_search",
     }}
     seq = str(update["update_id"])
     _, message, chat, _, _ = fields(update)
@@ -128,6 +129,7 @@ def bind_turn(db, case, bot, seq, text, *, posted_at=None):
         UPDATE inbox SET case_id=%s,work_text=%s,turn_parts=%s,phase='queued',created_at=clock_timestamp(),event=event || jsonb_build_object('public_input_id',%s::bigint)
         WHERE bot=%s AND seq=%s
     """, (case["id"], text, Jsonb([part]), message_id, bot, seq))
+    unfinished.save(db, {"bot": bot, "seq": seq}, unfinished.initial(case, message_id))
     if bot == "public":
         catalog_progress.wait_in_queue(db, case, seq)
     if source_mcp.enabled() or bot == "public" or case["mode"] != "ai" or text.startswith(("/", "pick:")):
@@ -211,6 +213,7 @@ def claim(bot, *, stream=None, case_id=None):
             # A process may crash on its final permitted attempt without being
             # able to call fail(). Expiry must consume that attempt as well.
             record_failure(db, row, store.config(db), exhausted=True)
+        unfinished.transition(db, row, "running")
         diagnostics.begin(db, row)
         attempt = uuid4()
         reply_stream.finish(db, row)
@@ -313,9 +316,8 @@ def authorized_turn(db, case, item):
 
 def acknowledge_preferences(case, context, item, provisional, result):
     before, after = context["state"], result["profile"]
-    if (result["intent"] not in ("plan", "program_availability") or result.get("same_search") is False
-            or not (before.get("options") or provisional) or not preferences_changed(before, after)):
-        return
+    acknowledge = (result["intent"] in ("plan", "program_availability") and result.get("same_search") is not False
+                   and (before.get("options") or provisional) and preferences_changed(before, after))
     with store.connect() as db:
         current = db.execute("SELECT * FROM cases WHERE id=%s FOR UPDATE", (case["id"],)).fetchone()
         saved = held(db, item) if current else None
@@ -325,6 +327,11 @@ def acknowledge_preferences(case, context, item, provisional, result):
                 or current["state"] != case["state"]):
             return
         if source_mcp.enabled() and not authorized_turn(db, current, saved):
+            return
+        values = case_context.project(after).model_dump(mode="json")["preferences"]
+        changed = [key for key in case_context.Preferences.__annotations__ if before.get(key) != values.get(key)]
+        if not acknowledge:
+            unfinished.start(db, current, saved, result, changed)
             return
         t = {"lang": after.get("communication_lang", case["lang"])}
         sizes = after.get("party_sizes")
@@ -347,6 +354,13 @@ def acknowledge_preferences(case, context, item, provisional, result):
                                "I’ve updated your preferences. I’ll check matching departures.")
         routing.public(db, current, "ai", note)
         increase_selection_version(db, case)
+        # Acknowledgement and accepted preferences have the same commit point.
+        state = {k: v for k, v in current["state"].items() if k not in case_context.Preferences.__annotations__}
+        if lang := after.get("communication_lang"):
+            state["communication_lang"] = lang
+        case["state"] = state | values
+        db.execute("UPDATE cases SET state=%s WHERE id=%s", (Jsonb(case["state"]), case["id"]))
+        unfinished.start(db, case, saved, result, changed)
         db.execute("""
             UPDATE inbox SET event=event || '{"preference_acknowledged": true}'::jsonb WHERE bot=%s AND seq=%s
         """, (item["bot"], item["seq"]))
@@ -382,8 +396,9 @@ def defer_search(db, case, item, turn):
     """, (case["id"], item["created_at"], item["seq"], item["bot"])).fetchone()
     if not next_item or not assistant_free_form(case | {"state": turn["profile"]}, next_item):
         return False
+    unfinished.transition(db, item, "waiting")
     diagnostics.publication(db, item, "deferred")
-    result = {key: turn[key] for key in ("unavailable", "reply_source", "intent", "profile", "reply", "primary_answer", "asks_tourist", "substantive", "cards", "actions", "card_evidence", "fact_candidates", "program_observation") if key in turn}
+    result = {key: turn[key] for key in ("resume_url", "interrupted", "completed_parts", "unavailable", "reply_source", "intent", "profile", "reply", "primary_answer", "asks_tourist", "substantive", "cards", "actions", "card_evidence", "fact_candidates", "program_observation") if key in turn}
     db.execute("""
         UPDATE inbox SET event=event || jsonb_build_object('deferred_search', %s::jsonb) WHERE bot=%s AND seq=%s
     """, (Jsonb(result), item["bot"], item["seq"]))
@@ -414,6 +429,7 @@ def finish_previous(db, current, deferred, item, turn, cfg):
                     if field in earlier["profile"]:
                         turn["profile"][field] = earlier["profile"][field]
         else:
+            unfinished.transition(db, deferred, "cancelled")
             diagnostics.publication(db, deferred, "combined", successor=item["event"]["public_input_id"])
         clear_deferred(db, deferred)
     return model_turn and defer_search(db, current, item, turn)
@@ -447,6 +463,8 @@ def calculate(case, cfg, item, *, published_profile=None, on_interpretation=None
             on_reply = reply_stream.reporter(io, origin, item)
         with catalog.report_progress(progress):
             return dialogue.build_graph(io, on_interpretation=on_interpretation, on_reply=on_reply).invoke({
+                "accepted_search": unfinished.accepted_search(case, item),
+                "unfinished": case["snapshot"].unfinished_requests if case.get("snapshot") else [],
                 "previous_program": case["snapshot"].previous_program if case.get("snapshot") else None,
                 "channel": case.get("origin_channel", item["bot"]),
                 "versions": {"context": case["snapshot"].context_version if case.get("snapshot") else 0,
@@ -488,6 +506,7 @@ def execute(item):
             item["work_text"]=row["work_text"]
             item["turn_parts"]=row["turn_parts"]
             item["event"]=row["event"]
+            unfinished.transition(db, row, "running")
             diagnostics.begin(db, row)
     if case_id is None or item["bot"] == "staff":
         with store.connect() as db:
@@ -568,6 +587,7 @@ def execute(item):
 
 
 def stop_turn(db, case, item, reason):
+    unfinished.transition(db, item, "interrupted")
     diagnostics.action(db, item, reason)
     text = ("I couldn’t finish the checks. Your question is saved. A staff member can help."
             if case["lang"] == "en" else "Не удалось завершить проверку. Ваш вопрос сохранён. Можно обратиться к сотруднику.")
@@ -617,7 +637,7 @@ def execute_dialogue(item, case, cfg, deferred, retry):
             nonlocal pending
             if pending is None and not use_context and result["intent"] in ("program", "company"):
                 pending = knowledge.begin(cfg, context | {"lang": result.get("lang", context["lang"])}, item["work_text"])
-            if result["intent"] in ("plan", "program_availability"):
+            if result["intent"] in ("plan", "program_availability") or use_context:
                 acknowledge_preferences(case, context, item, earlier, result)
 
         turn=calculate(context,cfg,item,published_profile=published if earlier else None,
@@ -747,6 +767,7 @@ def fail(item):
 
 
 def record_failure(db, row, cfg, exhausted):
+    unfinished.transition(db, row, "interrupted")
     diagnostics.action(db, row, "exhausted" if exhausted else "retry")
     limits=cfg["telegram_ingress"]
     db.execute("""UPDATE inbox SET failed=%s,attempt_id=NULL,attempt_until=NULL,
