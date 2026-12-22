@@ -61,7 +61,10 @@ def test_semantic_answer_requires_support(monkeypatch, mode):
         assert result["reply_source"] == "primary"
     else:
         assert answer not in result["reply"] and result["primary_answer"] is False
-    assert len(calls) <= 4
+    if mode == "promise":
+        assert [c.get("correction") for c in calls if "candidates" in c] == [None, "unsupported_claim"]
+        assert "unavailable" not in result["reply"].lower()
+    assert len(calls) <= 5
     if mode == "blocked":
         assert len(calls) == 1
 

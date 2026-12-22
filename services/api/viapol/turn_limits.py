@@ -82,6 +82,7 @@ class Usage(BaseModel):
 class Budget:
     def __init__(self, cfg, item=None):
         limits = cfg.get("itinerary", {})
+        self.semantic_rejected = False
         self.started = monotonic()
         timeouts = cfg.get("timeouts", {})
         duration = capped(timeouts, "dialogue_turn_seconds")
@@ -388,6 +389,8 @@ class Candidate:
     role: str
     text: str
     rejection: str | None = None
+    feedback: dict | None = None
+    revised_input: str | None = None
 
 
 TECHNICAL = {"timeout", "network_error", "provider_unavailable", "rate_limit"}
@@ -404,6 +407,7 @@ def candidates(call, settings, stage, instruction, content, *, reserve=0, check=
             check()
         if not budget.model(reserve):
             return
+        feedback = None
         result = call(settings, role, instruction, request)
         if isinstance(result, Failure) and result.reason in TECHNICAL:
             if role == "primary":
@@ -418,6 +422,9 @@ def candidates(call, settings, stage, instruction, content, *, reserve=0, check=
             candidate = Candidate(role, result)
             yield candidate
             reason = candidate.rejection
+            feedback = candidate.feedback
+            if candidate.revised_input is not None:
+                content = candidate.revised_input
         else:
             return
         if not reason or budget.privacy_blocked:
@@ -432,5 +439,5 @@ def candidates(call, settings, stage, instruction, content, *, reserve=0, check=
         payload = json.loads(content)
         if not isinstance(payload, dict):
             payload = {"fragments": payload}
-        request = json.dumps(payload | {"correction": reason}, ensure_ascii=False)
+        request = json.dumps(payload | {"correction": feedback or reason}, ensure_ascii=False)
         role = "primary"

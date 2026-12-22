@@ -145,7 +145,7 @@ def test_choice_without_group_does_not_start_transfer(monkeypatch):
 
 
 @pytest.mark.parametrize("channel", ["widget", "pwa", "telegram"])
-def test_open_search_survives_both_mcp_levels_and_publication(client, tools, monkeypatch, channel):
+def test_open_search_survives_domain_mcp_and_publication(client, tools, monkeypatch, channel):
     ident, send = channel_session(client, channel, "ru")
 
     def respond(role, data):

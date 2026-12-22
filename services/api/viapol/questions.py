@@ -596,6 +596,13 @@ def answer(db, turn, profile, card, text):
         url = programs.program_url(card["url"])
         answers = assessment.explain(turn, [card], {url: data}, text)
         if not answers:
+            budget = turn["agenda"].budget
+            if budget.semantic_rejected and not budget.privacy_blocked:
+                gap = translated(turn, "Эту деталь программы подтвердить не удалось. Уточнить у сотрудника?",
+                                 "I could not verify this detail in the program. Would you like staff to check?")
+                return {"profile": profile, "reply": name + "\n" + gap, "reply_source": "api",
+                        "asks_tourist": True, "primary_answer": False, "substantive": False,
+                        "actions": [{"action": "/staff", "text": translated(turn, "Уточнить у сотрудника", "Ask staff")}]}
             return unavailable_reply(turn)
         lines, source = answers
         reply = name + "\n" + lines[0]

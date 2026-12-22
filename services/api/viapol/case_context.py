@@ -279,13 +279,15 @@ def update_command(case, key, turn):
 
 
 def resume(db, case, item):
+    from . import programs
+
     event = item["event"]
     if not event.get("context_stage"):
         return None
     prepared = handoff_mcp.HandoffStage.model_validate(event["context_stage"])
     key = handoff_mcp.HandoffKey(case=case["id"], bot=item["bot"], sequence=item["seq"], ticket=prepared.ticket)
     command = update_command(case, key, prepared.turn)
-    if event.get("context_command") != fingerprint(command.model_dump()) or (
+    if not programs.current_versions(db, prepared.turn) or event.get("context_command") != fingerprint(command.model_dump()) or (
         prepared.query and not knowledge_source_current(db, prepared.query)
     ):
         db.execute(
@@ -324,7 +326,7 @@ def stage(db, case, item, turn, bump, pending, fragment, delayed):
 
 
 def update(command):
-    from . import ingress, turn_limits
+    from . import ingress, programs, turn_limits
 
     with store.connect() as db:
         store.require_operational(db)
@@ -353,7 +355,7 @@ def update(command):
             or prepared.turn.get("handoff")
         ):
             raise ToolError("Expired context operation")
-        if version(case) != command.expected_version:
+        if version(case) != command.expected_version or not programs.current_versions(db, prepared.turn):
             return Receipt(
                 status="conflict",
                 context_version=version(case),

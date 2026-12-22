@@ -167,18 +167,16 @@ def _segmented_entities(text, lang, cfg, boundaries):
             yield left + start, left + end, kind
 
 
-def _title_matches(text, title, cfg):
+def _title_matches(text, title, cfg, document):
     matches = list(re.finditer(r"(?<!\w)" + re.escape(title) + r"(?!\w)", text, re.IGNORECASE))
     for match in matches:
         yield match.span()
-    # Only compare inflected phrases against a complete multiword catalogue
-    # name. A shared personal name alone must never be enough.
     if (len(title.split()) < 2 or not re.search("[а-яё]", title, re.IGNORECASE)
             or not any(word.casefold() in text.casefold() for word in title.split() if len(word) >= 4)):
         return
     engine = _analyzer(cfg["ru_model"], cfg["en_model"]).nlp_engine
     words = tuple(engine.process_text(title, "ru").lemmas)
-    doc = engine.process_text(text, "ru")
+    doc = document()
     for i in range(len(doc.lemmas) - len(words) + 1):
         if tuple(doc.lemmas[i:i + len(words)]) == words:
             span = doc.tokens[i:i + len(words)]
@@ -188,8 +186,12 @@ def _title_matches(text, title, cfg):
 def _catalog_spans(text, titles, aliases, cfg):
     # Only the server can supply titles from published cards. A private clause
     # always takes precedence, including a name that coincides with a title.
+    @lru_cache(maxsize=1)
+    def document():
+        return _analyzer(cfg["ru_model"], cfg["en_model"]).nlp_engine.process_text(text, "ru")
+
     for title in titles:
-        for start, end in set(_title_matches(text, title, cfg)):
+        for start, end in set(_title_matches(text, title, cfg, document)):
             clause = re.split(r"[;,.!?\n]", text[:start])[-1]
             if _PRIVATE_CONTEXT.search(clause):
                 continue

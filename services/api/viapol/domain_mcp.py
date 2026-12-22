@@ -134,6 +134,7 @@ class RecheckResult(CatalogResult):
 
 class ProgramObservation(ProgramResult):
     cached: bool
+    snapshot: bool = False
 
 
 class ToolResultUnavailable(ValueError):
@@ -162,7 +163,7 @@ def published_program(query: ProgramQuery) -> ProgramObservation:
         result = programs.observation(db, query.url, store.config(db))
     if result is None:
         raise ToolError("Published program is unavailable")
-    return ProgramObservation.model_validate(result)
+    return ProgramObservation.model_validate(result | {"snapshot": True})
 
 
 def rechecked_departure(reference: DepartureReference) -> RecheckResult:

@@ -47,6 +47,20 @@ def upcoming_urls(db, cfg):
     return sorted({url for row in sources if (url := program_url(row["url"]))})
 
 
+def current_versions(db, turn):
+    versions = turn.get("program_versions")
+    if not versions:
+        return True
+    # The program reader stores the observation before returning it. Lock
+    # any later refresh out until the publication transaction is committed.
+    rows = db.execute("""
+        SELECT url, checked FROM program_snapshots WHERE url=ANY(%s) ORDER BY url FOR SHARE
+    """, (list(versions),)).fetchall()
+    return len(rows) == len(versions) and all(
+        row["checked"] == datetime.fromisoformat(versions[row["url"]]) for row in rows
+    )
+
+
 def cached_urls(db, urls):
     return {row["url"] for row in db.execute("SELECT url FROM program_snapshots WHERE url=ANY(%s)", (urls,))}
 

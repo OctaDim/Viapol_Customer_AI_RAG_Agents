@@ -280,8 +280,25 @@ def details(db, case_id):
         yield detail
 
 
-def schema_reason(error: ValidationError):
-    code = error.errors(include_url=False, include_context=False, include_input=False)[0]["type"]
+def schema_feedback(issue, schema, output):
+    path = issue["loc"]
+    if not path or path[0] not in schema.model_fields:
+        return
+    field = path[0]
+    definition = schema.model_json_schema()["properties"][field]
+    types = {item.get("type") for item in definition.get("anyOf", [definition])} - {None, "null"}
+    if len(types) == 1:
+        output.update(reason=_schema_code(issue["type"]), field=field, expected=types.pop())
+
+
+def schema_reason(error: ValidationError, schema=None, feedback=None):
+    issue = error.errors(include_url=False, include_context=False, include_input=False)[0]
+    if schema and feedback is not None:
+        schema_feedback(issue, schema, feedback)
+    return _schema_code(issue["type"])
+
+
+def _schema_code(code):
     if code == "json_invalid":
         return "invalid_json"
     if code == "missing":

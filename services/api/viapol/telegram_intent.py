@@ -190,12 +190,12 @@ Propose tasks only for advertised tools and known arguments. Never copy an examp
 """.strip() + "\n" + clarifications.INSTRUCTION
 
 
-def apply(reply, profile, today, routes, *, independent_profile=None, contact=None, definitions=(), rejection=None, message_id=None):
+def apply(reply, profile, today, routes, *, independent_profile=None, contact=None, definitions=(), rejection=None, message_id=None, feedback=None):
     try:
         data = Interpretation.model_validate_json(reply, strict=True)
     except ValidationError as error:
         if rejection is not None:
-            rejection.append(diagnostics.schema_reason(error))
+            rejection.append(diagnostics.schema_reason(error, Interpretation, feedback))
         return None
     try:
         tool_plan.validate(data.tasks, definitions)
@@ -256,12 +256,13 @@ def apply(reply, profile, today, routes, *, independent_profile=None, contact=No
         if len(p["date_options"]) == 1 and p["date_options"][0]["end"]:
             p["end"] = p["date_options"][0]["end"]
     intent = "staff" if data.intent == "move" else data.intent
-    goals = set(data.requested_results)
-    if len(goals) != len(data.requested_results):
+    goals = list(data.requested_results)
+    if len(set(goals)) != len(goals):
         return None
     if data.declined_clarification and intent in {"plan", "clarify"} and not data.tour_choice:
         intent = "plan"
-        goals.add("departures")
+        if "departures" not in goals:
+            goals.append("departures")
     if goals and intent in {"plan", "program", "program_availability"}:
         if "program" in goals and "departures" not in goals:
             intent = "program_availability" if len(goals) > 1 else "program"
@@ -287,9 +288,7 @@ def apply(reply, profile, today, routes, *, independent_profile=None, contact=No
     if data.party_change:
         result["party_change"] = True
     if goals:
-        result["requested_results"] = list(dict.fromkeys([
-            *data.requested_results, *(["departures"] if "departures" in goals else [])
-        ]))
+        result["requested_results"] = goals
     if data.declined_clarification:
         result["declined_clarification"] = True
     if intent == "program" and (subject := data.program_name or data.route):

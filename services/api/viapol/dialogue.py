@@ -425,9 +425,10 @@ def interpret_telegram(t):
             model = t["cfg"]["models"][role]["name"]
             started = monotonic()
             rejection: list[str] = []
+            feedback: dict = {}
             if answer and (result := telegram_intent.apply(
                     answer, profile, dates[-1], ROUTES, independent_profile=t.get("published_profile"),
-                    contact=callback_contact, rejection=rejection, message_id=t.get("message_id"),
+                    contact=callback_contact, rejection=rejection, message_id=t.get("message_id"), feedback=feedback,
                     definitions=request.get("available_tools", []))):
                 _record("intent", model, started, "success", role=role)
                 for title, reference in aliases.items():
@@ -465,6 +466,7 @@ def interpret_telegram(t):
                 code = rejection[0] if rejection else "business_rejected"
                 _record("intent", model, started, code, role=role)
                 candidate.rejection = code
+                candidate.feedback = feedback
         budget = turn_limits.active.get()
         if budget and budget.model_refused:
             _record("graph", "", budget.started, "limit_reached")

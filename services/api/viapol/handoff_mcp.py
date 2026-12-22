@@ -46,6 +46,8 @@ class HandoffStage(MCPModel):
 def prepare(case, item, turn, bump, pending, fragment, delayed):
     key = HandoffKey(case=case["id"], bot=item["bot"], sequence=item["seq"], ticket=uuid4().hex,
                      verification_id=turn.get("verification_id"))
+    flow = turn.get("agenda")
+    versions = flow.program_versions if flow else {}
     prepared = HandoffStage(
         ticket=key.ticket, attempt=str(item["attempt_id"]), version=case["assignment_version"], selection=case["selection_version"],
         mode=case["mode"], profile=case["state"], bump_selection=bump, query=pending[0] if pending else None,
@@ -53,6 +55,8 @@ def prepare(case, item, turn, bump, pending, fragment, delayed):
         turn={field: turn[field] for field in ("unavailable", "reply_source", "profile", "reply", "actions", "additional_tour", "primary_answer", "asks_tourist", "substantive", "intent",
                                                "handoff", "handoff_request", "cards", "card_evidence", "fact_candidates", "company_reply", "same_search", "verification_id", "program_observation") if field in turn},
     )
+    if versions:
+        prepared.turn["program_versions"] = versions
     return key, prepared
 
 
@@ -110,7 +114,7 @@ def publish(db, cfg, case, item, prepared):
 
 
 def execute(key):
-    from . import ingress, turn_limits, verification
+    from . import ingress, programs, turn_limits, verification
 
     with store.connect() as db:
         store.require_operational(db)
@@ -136,6 +140,8 @@ def execute(key):
             case["assignment_version"], case["selection_version"], case["mode"], case["state"],
         ) or case["mode"] == "human":
             raise ToolError("The conversation changed before handoff")
+        if not programs.current_versions(db, prepared.turn):
+            raise ToolError("Program evidence changed")
         verification.require(case, item, prepared, key)
         query_id = publish(db, cfg, case, item, prepared)
         transfer = db.execute("SELECT id FROM transfers WHERE case_id=%s ORDER BY opened DESC,id DESC LIMIT 1",

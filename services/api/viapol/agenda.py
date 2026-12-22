@@ -90,6 +90,13 @@ class Agenda:
         self.budget.progress(self.completed[key])
         return key
 
+    @property
+    def program_versions(self):
+        from .domain_mcp import ProgramObservation
+
+        return {row.source: row.checked_at for row in self.completed.values()
+                if isinstance(row, ProgramObservation) and row.snapshot}
+
     def decide(self):
         if self.ready():
             self.next_step = "dispatch"

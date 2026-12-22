@@ -37,6 +37,8 @@
 
 Этап 5. [Подбор при открытых условиях](../../harness/project/testing/evidence/work/2026-12-22-viapol-open-selection.md) связывает В5 с AE2–AE4, AE11, AE22, AE165 и AE178.
 
+Этап 6. [Проверка и исправление утверждений](../../harness/project/testing/evidence/work/2026-12-22-viapol-answer-repair.md) связывает В6 с AE21, AE31, AE79–AE80, AE165–AE169 и AE179.
+
 [2026-12-22-mvp-dialogue-recovery.md](../../harness/project/decisions/2026-12-22-mvp-dialogue-recovery.md) · [Критерии AE172–AE182](2026-12-07-1117-feat-viapol-mvp-full-plan.md#приёмка-решений-в1в7) · [Этапы реализации](2026-12-07-1117-feat-viapol-mvp-full-plan.md#реализация-решений-в1в7) · [Матрица](2026-12-07-1117-feat-viapol-mvp-full-plan.md#acceptance-trace)
 
 | Решение | Наблюдение до изменения | Изменённый контракт | Проверить повторно | Новая проверка |
