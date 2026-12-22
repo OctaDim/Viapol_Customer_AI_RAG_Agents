@@ -133,3 +133,64 @@ def test_result_arrived_in_time_while_graph_was_assessing_a_sibling(monkeypatch)
 def test_invalid_goal_combinations_cannot_create_extra_actions(goals):
     payload = {"intent": "plan", "requested_results": goals}
     assert telegram_intent.apply(json.dumps(payload), {}, date.today(), {}) is None
+
+
+def test_waiting_for_read_slot_does_not_spend_a_call_or_bypass_privacy_stop():
+    async def run():
+        entered, release = asyncio.Event(), asyncio.Event()
+        active = set()
+
+        async def read(index):
+            async with turn_limits.operation("read_program"):
+                active.add(index)
+                if len(active) == 4:
+                    entered.set()
+                await release.wait()
+
+        with turn_limits.scope({}) as budget:
+            tasks = [asyncio.create_task(read(i)) for i in range(5)]
+            try:
+                await asyncio.wait_for(entered.wait(), timeout=1)
+                await asyncio.sleep(0.04)
+                assert len(active) == 4 and budget.remaining_calls == 8
+                budget.block_privacy()
+            finally:
+                release.set()
+                results = await asyncio.gather(*tasks, return_exceptions=True)
+            assert len(active) == 4
+            assert sum(isinstance(result, turn_limits.Reached) for result in results) == 1
+            assert budget.remaining_calls == 8
+    asyncio.run(run())
+
+
+def test_no_read_debit_after_data_phase_expired(monkeypatch):
+    now = [0.0]
+    monkeypatch.setattr(turn_limits, "monotonic", lambda: now[0])
+
+    async def read():
+        async with turn_limits.operation("read_program"):
+            pytest.fail("Data phase is over")
+
+    with turn_limits.scope({}) as budget:
+        assert budget.data_seconds() == 60
+        now[0] = 60
+        with pytest.raises(turn_limits.Reached):
+            asyncio.run(read())
+        assert budget.remaining_calls == 12
+
+
+@pytest.mark.parametrize("role", ["primary", "controller", "fallback"])
+def test_model_deadline_covers_entire_call_and_never_extends_the_turn(monkeypatch, role):
+    from services.api.viapol import model_transport, store
+
+    cfg = store.local_defaults(include_local=False)
+    clock = [0.0]
+    monkeypatch.setattr(turn_limits, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(model_transport, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(model_transport, "configured", lambda *_: True)
+    with turn_limits.scope(cfg):
+        for elapsed in (0.0, 29.99, 30.0, 30.01):
+            clock[0] = elapsed
+            assert model_transport.deadline(cfg, role, 0.0) == 30
+        clock[0] = 111.0
+        assert model_transport.deadline(cfg, role, 111.0) == (115 if role == "fallback" else 113)

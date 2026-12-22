@@ -57,6 +57,12 @@ const copy = {
   forward_unknown: ['Не удалось подтвердить отправку сотруднику. Дождитесь уточнения в этом чате.', 'We couldn’t confirm delivery to staff. Please wait for an update here.'],
   sessionEnded: ['Сеанс завершён. Можно начать новый подбор.', 'This session has ended. You can start a new conversation.'],
   storageUnavailable: ['Браузер не сохраняет данные в этом окне.', 'This browser cannot store data in this window.'],
+  checking: ['Проверка продолжается…', 'Still checking…'],
+  checking_program: ['Проверяю программу поездки…', 'Checking the itinerary…'],
+  checking_catalog: ['Сверяю расписание…', 'Checking the schedule…'],
+  checking_privacy: ['Проверяю данные запроса…', 'Checking the request details…'],
+  checking_answer: ['Готовлю ответ…', 'Preparing your reply…'],
+  still_checking: ['Проверка занимает больше времени…', 'This check is taking longer…'],
   searching: ['Проверяю ваш запрос…', 'Checking your request…'],
   delayed: ['Ответ задерживается. Ваши сообщения сохранены.', 'The reply is delayed. Your messages are saved.'],
 };

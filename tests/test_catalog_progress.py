@@ -493,6 +493,17 @@ def test_web_status_restores_history_and_follows_sse(browser, web_servers, chann
             publish(saved)
             expect(view.locator("#status")).to_have_text(LABELS[lang])
         page.evaluate("0")  # Dispatch the intercepted reconnect before fulfilling it.
+        for phase, label in (
+            ("checking", "Проверка продолжается…" if lang == "ru" else "Still checking…"),
+            ("checking_program", "Проверяю программу поездки…" if lang == "ru" else "Checking the itinerary…"),
+            ("still_checking", "Проверка занимает больше времени…" if lang == "ru" else "This check is taking longer…"),
+        ):
+            with page.expect_request(lambda request: "/v1/events?" in request.url and request.method == "GET"):
+                publish(searching | {"phase": phase})
+                expect(view.locator("#status")).to_have_text(label)
+                expect(view.locator("#status")).to_be_visible()
+                assert view.locator("#status").evaluate("(s) => s.scrollWidth <= s.clientWidth")
+            page.evaluate("0")
         reply = {"id": 2, "author": "ai", "body": "Нашёл выезд." if lang == "ru" else "Found a departure."}
         publish(idle, f"id: 2\ndata: {json.dumps(reply)}\n\n")
         view.locator('article[data-id="2"]').filter(has_text=reply["body"]).wait_for()
@@ -521,3 +532,68 @@ def test_unknown_status_is_not_duplicated_by_recovery_and_accepts_late_receipt(c
         ingress.complete(db, retry)
     cleanup = telegram_command(client)
     assert cleanup["method"] == "deleteMessage" and cleanup["args"]["message_id"] == 125
+
+
+def test_updates_at_thresholds_change_only_existing_message(client):
+    item = incoming()
+    with store.connect() as db:
+        case = db.execute("SELECT * FROM cases WHERE id=%s", (item["case_id"],)).fetchone()
+        catalog_progress.report(db, case, item, "searching")
+        timeouts = store.config(db)["timeouts"]
+    resolve_telegram(client, telegram_command(client), message_id=123)
+    for elapsed, expected in ((14.99, None), (15, "checking"), (29.99, None), (30, "checking_program"),
+                              (59.99, None), (60, "still_checking"), (90, None)):
+        with store.connect() as db:
+            catalog_progress.checkpoint(db, case, item, timeouts, elapsed, "read_program")
+            if expected:
+                assert catalog_progress.current(db, case["id"])["phase"] == expected
+        command = telegram_command(client)
+        if expected:
+            assert command["method"] == "editMessageText" and command["args"]["message_id"] == 123
+            resolve_telegram(client, command)
+        else:
+            assert not command
+    with store.connect() as db:
+        ingress.complete(db, item)
+        catalog_progress.checkpoint(db, case, item, timeouts, 60, "read_catalog")
+    cleanup = telegram_command(client)
+    assert cleanup["method"] == "deleteMessage"
+    resolve_telegram(client, cleanup)
+    assert not telegram_command(client)
+
+
+def test_running_monitor_reads_the_active_step_and_stops_with_turn(client, monkeypatch):
+    from time import monotonic
+
+    from services.api.viapol import diagnostics, turn_limits
+
+    item = incoming()
+    with store.connect() as db:
+        case = db.execute("SELECT * FROM cases WHERE id=%s", (item["case_id"],)).fetchone()
+        catalog_progress.report(db, case, item, "searching")
+        cfg = store.config(db)
+    timeouts = cfg["timeouts"] | {"dialogue_progress_seconds": 1, "dialogue_detail_seconds": 2,
+                                  "dialogue_wait_seconds": 3}
+    finished = Event()
+    observed = []
+    report = catalog_progress.report
+
+    def observe(db, case, item, phase):
+        report(db, case, item, phase)
+        observed.append(phase)
+        if phase == "still_checking":
+            finished.set()
+
+    monkeypatch.setattr(catalog_progress, "report", observe)
+    with diagnostics.processing(item), turn_limits.scope(cfg) as budget:
+        diagnostics.record("read_program", "", monotonic(), "received", kind="tool")
+        with catalog_progress.monitor(case, item, timeouts, budget):
+            assert finished.wait(6)
+    assert observed == ["checking", "checking_program", "still_checking"]
+    with store.connect() as db:
+        # observe() fires inside the monitor transaction. Synchronize on the
+        # inbox lock before reading the committed phase, as completion does.
+        assert ingress.held(db, item)
+        assert catalog_progress.current(db, case["id"])["phase"] == "still_checking"
+        ingress.complete(db, item)
+        assert catalog_progress.current(db, case["id"])["phase"] == "idle"

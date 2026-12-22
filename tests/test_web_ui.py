@@ -425,7 +425,7 @@ excursions = "{provider_url}/schedule"
 tours = "{provider_url}/schedule"
 seasonal = "{provider_url}/schedule"
 [timeouts]
-viapol_website_seconds = 40
+viapol_website_seconds = 10
 [transport]
 assignment_wait_seconds = 1
 lease_seconds = 8
@@ -936,3 +936,22 @@ def test_second_tour_button_switches_history_without_submitting_a_command(browse
         expect(view.locator("#history")).to_contain_text("В Мир втроём")
         expect(view.locator("#history")).not_to_contain_text("Несвиж")
         assert fixture.active["session-100"] == 101 and len(fixture.calls) == 1
+
+
+@pytest.mark.parametrize("channel", ["pwa", "widget"])
+def test_progress_reconciles_lost_receipt_before_background_retry(browser, web_servers, channel):
+    from playwright.sync_api import expect
+
+    fixture = ApiFixture()
+    fixture.drop_receipt_once = True
+    with browser.new_context(service_workers="block") as context:
+        # Browsers can suspend periodic work in a background tab.
+        context.add_init_script("window.setInterval = () => 0;")
+        fixture.install(context)
+        # Hold SSE open so reconnect cannot mask a lost acknowledgement.
+        context.route("**/v1/events?*", lambda route: None)
+        _, view = open_website(context, web_servers, channel, "ru")
+        send_text(view, "Ваше сообщение", "Отправить", "Нас трое, интересует Гродно")
+        expect(view.locator("#history article.ai")).to_have_count(1)
+        expect(view.locator("#pending article")).to_have_count(0)
+        assert len(fixture.calls) == len(fixture.attempts) == 1

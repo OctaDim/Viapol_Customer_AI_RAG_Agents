@@ -158,6 +158,8 @@ class _PrivateGraph:
 
 def limited_answer(state, flow):
     flow.next_step = "publish"
+    if flow.budget.privacy_blocked:
+        return state | {"intent": "model_unavailable", "agenda": flow} | unavailable_reply(state)
     flow.missing.append("remaining evidence")
     parts = []
     program = flow.evidence.get("program")
@@ -274,7 +276,7 @@ def stream_public_reply(t, report):
 
     for role in ("primary", "fallback"):
         budget = turn_limits.active.get()
-        if budget and not budget.model():
+        if budget and (budget.finishing or not budget.model()):
             break
         if _call_model(t["cfg"], role, instruction, approved, report=publish) == approved:
             return {"reply": approved}
@@ -318,7 +320,7 @@ def approved_fragments(t, fragments, *, replacements=None, parallel=False):
                                                          ROUTES, replacements=redactions))
         except Exception:  # noqa: BLE001 - any local screening failure blocks all external calls
             if budget:
-                budget.privacy_blocked = True
+                budget.block_privacy()
             _record("privacy", "", monotonic(), "local_failure")
             local.result = "unavailable"
             return None
@@ -328,7 +330,7 @@ Redaction placeholders like <телефон>, <ID: 1235>, <секрет>, <па�
     with measure("privacy_batch") as batch:
         if not asyncio.run(_controllers_approve(settings, check, prepared, parallel)):
             if budget:
-                budget.privacy_blocked = True
+                budget.block_privacy()
             batch.result = "refused"
             return None
     return prepared

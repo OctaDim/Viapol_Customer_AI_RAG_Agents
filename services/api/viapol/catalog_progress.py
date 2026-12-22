@@ -1,11 +1,68 @@
 """Project one tourist request status into web and transient Telegram delivery."""
+from contextlib import contextmanager
+from threading import Event, Thread
+from time import monotonic
+
 from psycopg.types.json import Jsonb
 
-from . import routing
+from . import diagnostics, routing
 
 MARKER = "catalog_progress"
-SEARCH_PHASES = {"searching", "saved_schedule"}
+UPDATES = {
+    "checking": {"ru": "Проверка продолжается…", "en": "Still checking…"},
+    "checking_program": {"ru": "Проверяю программу поездки…", "en": "Checking the itinerary…"},
+    "checking_catalog": {"ru": "Сверяю расписание…", "en": "Checking the schedule…"},
+    "checking_privacy": {"ru": "Проверяю данные запроса…", "en": "Checking the request details…"},
+    "checking_answer": {"ru": "Готовлю ответ…", "en": "Preparing your reply…"},
+    "still_checking": {"ru": "Проверка занимает больше времени…", "en": "This check is taking longer…"},
+}
+SEARCH_PHASES = {"searching", "saved_schedule", *UPDATES}
 LABELS = {"ru": "Проверяю ваш запрос…", "en": "Checking your request…"}
+
+
+def checkpoint(db, case, item, timeouts, elapsed, stage):
+    if elapsed >= timeouts["dialogue_wait_seconds"]:
+        phase = "still_checking"
+    elif elapsed >= timeouts["dialogue_detail_seconds"]:
+        phase = {"read_program": "checking_program", "read_catalog": "checking_catalog",
+                 "controller": "checking_privacy", "privacy": "checking_privacy"}.get(stage, "checking_answer")
+    elif elapsed >= timeouts["dialogue_progress_seconds"]:
+        phase = "checking"
+    else:
+        return
+    report(db, case, item, phase)
+
+
+@contextmanager
+def monitor(case, item, timeouts, budget):
+    stop = Event()
+    start = budget.deadline - min(timeouts["dialogue_turn_seconds"], 120)
+    offsets = [timeouts[k] for k in ("dialogue_progress_seconds", "dialogue_detail_seconds", "dialogue_wait_seconds")]
+
+    def update():
+        for offset in offsets:
+            if stop.wait(max(0, start + offset - monotonic())) or not budget.work_seconds():
+                return
+            try:
+                with diagnostics.diagnostic_connection() as db:
+                    row = db.execute("""
+                        SELECT event#>>'{diagnostics,attempts,-1,steps,-1,stage}' AS stage
+                        FROM inbox WHERE bot=%s AND seq=%s AND attempt_id=%s
+                            AND phase=ANY(%s) AND NOT done
+                    """, (item["bot"], item["seq"], item["attempt_id"], list(SEARCH_PHASES))).fetchone()
+                    if not row:
+                        return
+                    checkpoint(db, case, item, timeouts, monotonic() - start, row["stage"])
+            except Exception:  # noqa: BLE001 - a transient indicator must not interrupt publication
+                return
+
+    worker = Thread(target=update, daemon=True)
+    worker.start()
+    try:
+        yield
+    finally:
+        stop.set()
+        worker.join(timeout=0.1)
 
 
 def current(db, case_id):
@@ -87,7 +144,7 @@ def may_deliver(db, command):
     phase = _active_phase(db, command, context)
     if command["method"] == "sendMessage":
         return phase in SEARCH_PHASES or phase == "queued"
-    return command["method"] == "editMessageText" and phase in SEARCH_PHASES
+    return command["method"] == "editMessageText" and phase in SEARCH_PHASES and phase == context["phase"]
 
 
 def _status_commands(db, case_id, attempt):
@@ -102,8 +159,8 @@ def _queue_change(db, command, context, phase):
     message_id = context.get("message_id")
     if phase == context["phase"]:
         return
-    if context["phase"] == "queued" and phase in SEARCH_PHASES:
-        label = LABELS[context["lang"]]
+    if phase in SEARCH_PHASES and (context["phase"] == "queued" or phase in UPDATES):
+        label = UPDATES.get(phase, LABELS)[context["lang"]]
         if message_id:
             routing.queue(db, "public", command["target"], "editMessageText", {
                 "text": label, "message_id": message_id,
@@ -132,8 +189,10 @@ def report(db, case, item, phase):
         active = db.execute("""
             UPDATE inbox SET phase=%s WHERE bot=%s AND seq=%s AND attempt_id=%s
                 AND NOT done AND attempt_until>now() AND phase IS DISTINCT FROM %s
+                AND (%s OR NOT (phase=ANY(%s)))
             RETURNING seq
-        """, (phase, item["bot"], item["seq"], item["attempt_id"], phase)).fetchone()
+        """, (phase, item["bot"], item["seq"], item["attempt_id"], phase,
+              phase in UPDATES, list(UPDATES))).fetchone()
         if not active:
             return
         channels = db.execute("""
@@ -152,7 +211,7 @@ def report(db, case, item, phase):
                 _queue_change(db, command, command["args"][MARKER], phase)
             else:
                 routing.queue(db, "public", target, "sendMessage", {
-                    "text": LABELS[case["lang"]], MARKER: context,
+                    "text": UPDATES.get(phase, LABELS)[case["lang"]], MARKER: context,
                 }, case["id"])
 
 

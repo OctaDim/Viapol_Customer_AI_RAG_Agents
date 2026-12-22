@@ -9,7 +9,7 @@ from threading import BoundedSemaphore, Lock
 from time import monotonic
 
 from psycopg.types.json import Jsonb
-from pydantic import BaseModel
+from pydantic import BaseModel, ConfigDict, Field, NonNegativeInt, PositiveInt
 
 from . import diagnostics, store
 
@@ -22,32 +22,89 @@ WRITES = {"handoff_case", "update_case_context"}
 MANDATORY = WRITES | {"read_case_context", "recheck_departure"}
 
 
+class TurnLimits(BaseModel):
+    """Freeze only processing parameters, never permissions or provider credentials."""
+
+    model_config = ConfigDict(strict=True, extra="forbid")
+    dialogue_model_calls: PositiveInt = Field(le=16)
+    dialogue_mcp_calls: PositiveInt = Field(ge=3, le=12)
+    dialogue_parallel_reads: PositiveInt = Field(le=4)
+    dialogue_repeats: NonNegativeInt = Field(le=1)
+    dialogue_repairs: NonNegativeInt = Field(le=3)
+    dialogue_turn_seconds: PositiveInt = Field(le=120)
+    dialogue_data_seconds: PositiveInt = Field(le=60)
+    dialogue_save_seconds: PositiveInt = Field(le=5)
+    dialogue_progress_seconds: PositiveInt = Field(le=15)
+    dialogue_detail_seconds: PositiveInt = Field(le=30)
+    dialogue_wait_seconds: PositiveInt = Field(le=60)
+    dialogue_finish_seconds: PositiveInt = Field(le=90)
+    llm_primary_seconds: PositiveInt = Field(le=30)
+    llm_fallback_seconds: PositiveInt = Field(le=30)
+    llm_privacy_controller_seconds: PositiveInt = Field(le=30)
+    viapol_website_seconds: PositiveInt = Field(le=10)
+
+    @staticmethod
+    def section(key):
+        return "timeouts" if key.endswith("_seconds") else "itinerary"
+
+    @classmethod
+    def capture(cls, cfg):
+        values = {key: cfg[cls.section(key)][key] for key in cls.model_fields}
+        # Earlier releases accepted larger values. Keep the administrator's
+        # original settings in PostgreSQL, but enforce current hard ceilings.
+        for key, value in values.items():
+            if type(value) is int:
+                values[key] = min(value, CEILINGS[key])
+        return cls.model_validate(values)
+
+
+CEILINGS = {key: spec["maximum"] for key, spec in TurnLimits.model_json_schema()["properties"].items()}
+
+
+class Usage(BaseModel):
+    """Server-owned counters, no model output, arguments or tourist text."""
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+    models: NonNegativeInt = 0
+    reads: NonNegativeInt = 0
+    proposed: dict[str, NonNegativeInt] = Field(default_factory=dict)
+    repairs: dict[str, NonNegativeInt] = Field(default_factory=dict)
+    evidence: list[str] = Field(default_factory=list)
+    blocked: bool = False
+
+
 class Budget:
     def __init__(self, cfg, item=None):
         limits = cfg.get("itinerary", {})
         self.started = monotonic()
         timeouts = cfg.get("timeouts", {})
-        duration = timeouts.get("dialogue_turn_seconds", 90)
+        duration = min(120, timeouts.get("dialogue_turn_seconds", 120))
         self.deadline = self.started + duration
         if item and "turn_remaining" in item:
             self.deadline = min(self.deadline, item["turn_remaining"] + item["started_at"])
-        self.write_reserve = min(5.0, duration / 10)
-        self.data_duration = timeouts.get("dialogue_data_seconds", 40)
+        self.write_reserve = min(timeouts.get("dialogue_save_seconds", 5), duration / 10 if duration < 6 else duration)
+        self.finish_at = self.deadline - duration + timeouts.get("dialogue_finish_seconds", 90)
+        self.data_duration = min(60, timeouts.get("dialogue_data_seconds", 60))
         self.data_deadline: float | None = None
         self.item = item
         previous = item["event"].get("dialogue_usage", {}) if item else {}
-        self.used = {"reads": previous.get("reads", 0), "models": previous.get("models", 0)}
-        self.maximum = limits.get("dialogue_mcp_calls", 12)
+        usage = Usage.model_validate(previous)
+        if item and item.get("data_remaining") is not None:
+            self.data_deadline = item["started_at"] + item["data_remaining"]
+        self.used = {"reads": usage.reads, "models": usage.models}
+        self.maximum = min(12, limits.get("dialogue_mcp_calls", 12))
         self.model_refused = False
-        self.privacy_blocked = False
-        self.models = limits.get("dialogue_model_calls", 4)
-        self.parallel = limits.get("dialogue_parallel_reads", 4)
-        self.repeats = limits.get("dialogue_repeats", 1)
+        self.privacy_blocked = usage.blocked
+        self.models = min(16, limits.get("dialogue_model_calls", 16))
+        self.parallel = min(4, limits.get("dialogue_parallel_reads", 4))
+        self.repeats = min(1, limits.get("dialogue_repeats", 1))
+        self.max_repairs = min(3, limits.get("dialogue_repairs", 3))
+        self.repairs = Counter(usage.repairs)
         self.slots = BoundedSemaphore(self.parallel)
         self.lock = Lock()
         self.mandatory: set[str] = set()
-        self.proposed: Counter = Counter()
-        self.observed: set[str] = set()
+        self.proposed = Counter(usage.proposed)
+        self.observed = set(usage.evidence)
         self.booking = bool(item and item["work_text"].startswith(("pick:", "/fare accept ")))
 
     def remaining_seconds(self, reserve=0.0) -> float:
@@ -56,10 +113,25 @@ class Budget:
     def work_seconds(self, reserve=0.0) -> float:
         return self.remaining_seconds(self.write_reserve + reserve)
 
+    @property
+    def finishing(self):
+        return monotonic() >= self.finish_at
+
     def data_seconds(self) -> float:
         with self.lock:
             if self.data_deadline is None:
                 self.data_deadline = monotonic() + self.data_duration
+                if self.item:
+                    with diagnostics.diagnostic_connection() as db:
+                        updated = db.execute("""
+                            UPDATE inbox SET event=event || jsonb_build_object('dialogue_data_deadline',
+                                extract(epoch FROM clock_timestamp()) + %s)
+                            WHERE bot=%s AND seq=%s AND attempt_id=%s AND attempt_until>clock_timestamp()
+                                AND NOT done AND NOT event ? 'dialogue_data_deadline'
+                        """, (max(0.0, self.data_deadline - monotonic()), self.item["bot"],
+                              self.item["seq"], self.item["attempt_id"]))
+                        if not updated.rowcount:
+                            raise ValueError("Inactive data phase")
             seconds = min(self.work_seconds(), self.data_deadline - monotonic())
         if seconds <= 0:
             self.stop("deadline" if not self.remaining_seconds() else "insufficient_time")
@@ -67,7 +139,7 @@ class Budget:
 
     @property
     def remaining_calls(self):
-        return max(0, self.maximum - self.used["reads"] - len(self.mandatory))
+        return max(0, self.maximum - self.used["reads"])
 
     @property
     def remaining_models(self):
@@ -75,15 +147,18 @@ class Budget:
 
     def debit(self, field):
         self.used[field] += 1
+        self.persist()
+
+    def persist(self):
         if self.item is None:
             return
-        # A renewed lease must still authorize
-        # its own context read, departure verification and idempotent write.
-        with store.connect() as db:
+        usage = Usage(**self.used, proposed=dict(self.proposed), repairs=dict(self.repairs),
+                      evidence=sorted(self.observed), blocked=self.privacy_blocked)
+        with diagnostics.diagnostic_connection() as db:
             updated = db.execute("""
                 UPDATE inbox SET event=jsonb_set(event,'{dialogue_usage}',%s)
-                WHERE bot=%s AND seq=%s AND attempt_id=%s AND attempt_until>now() AND NOT done
-            """, (Jsonb(self.used), self.item["bot"], self.item["seq"], self.item["attempt_id"]))
+                WHERE bot=%s AND seq=%s AND attempt_id=%s AND attempt_until>clock_timestamp() AND NOT done
+            """, (Jsonb(usage.model_dump()), self.item["bot"], self.item["seq"], self.item["attempt_id"]))
             if not updated.rowcount:
                 raise ValueError("Inactive turn")
 
@@ -95,71 +170,133 @@ class Budget:
         if self.remaining_seconds() <= 0:
             self.stop("deadline")
         with self.lock:
+            if self.privacy_blocked and name != "read_case_context" and name not in WRITES:
+                self.stop("controller_refused")
+            if not self.remaining_calls:
+                self.stop("tool_limit")
             if name in MANDATORY:
                 if name in self.mandatory or (name in WRITES and self.mandatory & WRITES):
                     self.stop("repeat_limit")
                 self.mandatory.add(name)
+                self.debit("reads")
                 return
             reserve = 1 + int(self.booking and "recheck_departure" not in self.mandatory)
             if self.remaining_calls <= reserve:
                 self.stop("tool_limit")
             self.debit("reads")
 
-    def model(self):
+    def block_privacy(self):
+        with self.lock:
+            self.privacy_blocked = True
+            self.persist()
+
+    def model(self, reserve=0):
         with self.lock:
             if self.privacy_blocked:
                 return False
-            if not self.remaining_models:
+            if not self.work_seconds():
+                result = "deadline" if not self.remaining_seconds() else "insufficient_time"
+                diagnostics.record("graph", "", monotonic(), result, kind="action")
+                self.model_refused = True
+                return False
+            if self.remaining_models <= reserve:
                 diagnostics.record("graph", "", monotonic(), "model_limit", kind="action")
                 self.model_refused = True
                 return False
             self.debit("models")
             return True
 
+    def repair(self, step, reason, *, proposal=None):
+        # A second identical correction is already the third proposal.
+        with self.lock:
+            key = store.digest(step)
+            repeated = store.digest(json.dumps([step, proposal if proposal is not None else reason], sort_keys=True))
+            if self.repairs[key] >= self.max_repairs:
+                result = "repair_limit"
+            # A rejected candidate can prompt a different solution even when
+            # identical retries are disabled. Never send it for repair twice.
+            elif self.proposed[repeated] or (proposal is None and not self.repeats):
+                result = "repeat_limit"
+            else:
+                self.repairs[key] += 1
+                self.proposed[repeated] += 1
+                self.persist()
+                return True
+        diagnostics.record("graph", "", monotonic(), result, kind="action")
+        return False
+
     def proposals(self, tasks):
-        # Identifiers are supplied by a model. Renaming the same proposal
-        # without receiving new evidence cannot reset the repetition count.
-        for task in tasks:
-            key = (task.tool, json.dumps(task.arguments, sort_keys=True))
-            self.proposed[key] += 1
-            if self.proposed[key] > self.repeats + 1:
-                self.stop("repeat_limit")
+        # Task identifiers do not participate in equality.
+        tasks = list(tasks)
+        if not tasks:
+            return []
+        blocked = set()
+        keyed = {task.id: store.digest(json.dumps([task.tool, task.arguments], sort_keys=True)) for task in tasks}
+        with self.lock:
+            for task in tasks:
+                key = keyed[task.id]
+                if self.proposed[key] > self.repeats:
+                    blocked.add(key)
+                else:
+                    self.proposed[key] += 1
+            self.persist()
+        if not blocked:
+            return tasks
+        skipped = {ident for ident, key in keyed.items() if key in blocked}
+        while downstream := {t.id for t in tasks if t.id not in skipped and skipped.intersection(t.depends_on)}:
+            skipped.update(downstream)
+        remaining = [t for t in tasks if t.id not in skipped]
+        if not remaining:
+            self.stop("repeat_limit")
+        diagnostics.record("graph", "", monotonic(), "repeat_limit", kind="action")
+        return remaining
 
     def progress(self, value):
         if isinstance(value, BaseModel):
             value = value.model_dump(mode="json")
         if not value or not isinstance(value, (dict, list)):
             return
+        # A refresh timestamp alone cannot restart a stopped proposal.
+        if isinstance(value, dict):
+            value = {k: v for k, v in value.items() if k != "checked_at"}
+            if not value:
+                return
         fingerprint = store.digest(json.dumps(value, sort_keys=True))
-        if fingerprint not in self.observed:
-            self.observed.add(fingerprint)
-            self.proposed.clear()
+        with self.lock:
+            if fingerprint not in self.observed:
+                self.observed.add(fingerprint)
+                self.proposed.clear()
+                self.persist()
 
 
 def begin_attempt(db, saved, cfg):
-    # Use database time across services. The monotonic clock remains local.
+    # The first claim establishes the deadline. Neither a retry nor new settings extend it.
     saved["started_at"] = monotonic()
-    seconds = cfg["timeouts"]["dialogue_turn_seconds"]
-    current = db.execute("""
-        SELECT (event->>'dialogue_deadline')::double precision - extract(epoch FROM clock_timestamp()) AS left
-        FROM inbox WHERE bot=%s AND seq=%s
-    """, (saved["bot"], saved["seq"])).fetchone()["left"]
-    if current is not None and current > 0:
-        saved["turn_remaining"] = current
-        return
-    # Recovery after an outage must repeat the read and recheck, never
-    # resurrect a staged answer with a fresh deadline.
-    if current is not None:
-        for name in ("context_stage", "context_command", "staff_handoff", "departure_proof"):
+    if "dialogue_limits" in saved["event"]:
+        limits = TurnLimits.model_validate(saved["event"]["dialogue_limits"])
+    else:
+        limits = TurnLimits.capture(cfg)
+    for key, value in limits.model_dump().items():
+        cfg[limits.section(key)][key] = value
+    seconds = limits.dialogue_turn_seconds
+    row = db.execute("""
+        UPDATE inbox SET event=jsonb_set(CASE WHEN event ? 'dialogue_deadline' THEN event ELSE
+            event || jsonb_build_object('dialogue_deadline',extract(epoch FROM clock_timestamp()) + %s) END,
+            '{dialogue_limits}',%s)
+        WHERE bot=%s AND seq=%s AND attempt_id=%s AND NOT done
+        RETURNING (event->>'dialogue_deadline')::double precision - extract(epoch FROM clock_timestamp()) AS left,
+            (event->>'dialogue_data_deadline')::double precision - extract(epoch FROM clock_timestamp()) AS data_left
+    """, (seconds, Jsonb(limits.model_dump()), saved["bot"], saved["seq"], saved["attempt_id"])).fetchone()
+    if not row:
+        raise ValueError("Inactive turn")
+    saved["turn_remaining"] = max(0.0, row["left"])
+    saved["data_remaining"] = row["data_left"]
+    if row["left"] <= 0:
+        stale = ["context_stage", "context_command", "staff_handoff", "departure_proof"]
+        for name in stale:
             saved["event"].pop(name, None)
-    db.execute("""
-        UPDATE inbox SET event=(event - CASE WHEN %s THEN
-            ARRAY['context_stage','context_command','staff_handoff','departure_proof']
-            ELSE ARRAY[]::text[] END)
-            || jsonb_build_object('dialogue_deadline',extract(epoch FROM clock_timestamp()) + %s)
-        WHERE bot=%s AND seq=%s AND attempt_id=%s
-    """, (current is not None, seconds, saved["bot"], saved["seq"], saved["attempt_id"]))
-    saved["turn_remaining"] = seconds
+        db.execute("UPDATE inbox SET event=event-%s::text[] WHERE bot=%s AND seq=%s AND attempt_id=%s",
+                   (stale, saved["bot"], saved["seq"], saved["attempt_id"]))
 
 
 def require_current_write(db, item):
@@ -207,9 +344,9 @@ async def operation(name):
     if not budget:
         yield
         return
-    budget.tool(name)
     if name in WRITES:
         async with bounded(budget.remaining_seconds()):
+            await asyncio.to_thread(budget.tool, name)
             yield
         return
     # R80 keeps its own background request beyond the interactive wait.
@@ -218,19 +355,20 @@ async def operation(name):
     elif name == "read_case_context":
         seconds = budget.work_seconds()
     else:
-        seconds = budget.data_seconds()
+        seconds = await asyncio.to_thread(budget.data_seconds)
     async with bounded(seconds):
         # A cancelled to_thread(acquire) can take a slot after its caller has gone.
         while not budget.slots.acquire(blocking=False):
             await asyncio.sleep(0.01)
         try:
+            await asyncio.to_thread(budget.tool, name)
             yield
         finally:
             budget.slots.release()
 
 
-def invoke(call, settings, role, instruction, content):
+def invoke(call, settings, role, instruction, content, *, reserve=0):
     budget = active.get()
-    if role in {"primary", "fallback"} and budget and not budget.model():
+    if role in {"primary", "fallback"} and budget and not budget.model(reserve):
         return None
     return call(settings, role, instruction, content)

@@ -2,11 +2,17 @@
 # Значения в секундах.
 [timeouts]
 # Абсолютные сроки с учётом получения последнего фрагмента.
-dialogue_turn_seconds = 90
-dialogue_data_seconds = 40
-llm_primary_seconds = 15
-llm_fallback_seconds = 15
-llm_privacy_controller_seconds = 10
+dialogue_turn_seconds = 120
+dialogue_data_seconds = 60
+dialogue_save_seconds = 5
+# С начала обработки реплики, без ожидания ответа туриста.
+dialogue_progress_seconds = 15
+dialogue_detail_seconds = 30
+dialogue_wait_seconds = 60
+dialogue_finish_seconds = 90
+llm_primary_seconds = 30
+llm_fallback_seconds = 30
+llm_privacy_controller_seconds = 30
 viapol_website_seconds = 10
 telegram_api_seconds = 10
 airflow_api_seconds = 10

@@ -117,7 +117,9 @@ def proposal_with_source(t, instruction, content, validate):
 
     for role in ("primary", "fallback"):
         case_context.check_active()
-        answer = turn_limits.invoke(dialogue._call_model, t["cfg"], role, instruction, content)
+        # Never generate public wording without a remaining verification call.
+        answer = turn_limits.invoke(dialogue._call_model, t["cfg"], role, instruction, content,
+                                    reserve=int(instruction == EXPLAIN))
         if not answer:
             continue
         start = monotonic()

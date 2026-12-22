@@ -199,7 +199,7 @@ def test_refusal_before_launch_is_not_a_timeout(monkeypatch, caplog, reason):
                 budget.tool("read_catalog")
         elif reason == "repeat_limit":
             with pytest.raises(turn_limits.Reached):
-                budget.proposals([SimpleNamespace(tool="read_program", arguments={})] * 3)
+                budget.proposals([SimpleNamespace(id="program", tool="read_program", arguments={}, depends_on=[])] * 3)
         else:
             budget.deadline = budget.started + (0 if reason == "deadline" else 0.05)
             assert not dialogue._call_model(t["cfg"], "primary", "instruction", "content")

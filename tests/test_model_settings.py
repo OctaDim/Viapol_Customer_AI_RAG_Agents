@@ -37,8 +37,10 @@ def test_openai_profile_is_importable_without_credentials(panel):
 def test_deadline_defaults_and_upgrade_preserve_existing_limits(panel):
     defaults = store.local_defaults(include_local=False)
     assert defaults["timeouts"].items() >= {
-        "llm_primary_seconds": 15, "llm_fallback_seconds": 15, "llm_privacy_controller_seconds": 10,
-        "dialogue_turn_seconds": 90, "dialogue_data_seconds": 40,
+        "llm_primary_seconds": 30, "llm_fallback_seconds": 30, "llm_privacy_controller_seconds": 30,
+        "dialogue_turn_seconds": 120, "dialogue_data_seconds": 60, "dialogue_save_seconds": 5,
+        "dialogue_progress_seconds": 15, "dialogue_detail_seconds": 30, "dialogue_wait_seconds": 60,
+        "dialogue_finish_seconds": 90,
     }.items()
     with store.connect() as db:
         old = store.config(db)
@@ -50,7 +52,7 @@ def test_deadline_defaults_and_upgrade_preserve_existing_limits(panel):
     with TestClient(app) as restarted:
         current = restarted.get("/admin/config", auth=CHIEF).raise_for_status().json()["values"]
         assert current["timeouts"]["llm_primary_seconds"] == 29
-        assert current["timeouts"]["dialogue_turn_seconds"] == 90
+        assert current["timeouts"]["dialogue_turn_seconds"] == 120
         assert current["generation"] == defaults["generation"]
 
 
@@ -59,7 +61,11 @@ def test_model_limits_reject_bad_values_and_round_trip(panel):
     for section, key, value in (
         ("timeouts", "viapol_website_seconds", 0),
         ("timeouts", "llm_primary_seconds", 0), ("timeouts", "llm_fallback_seconds", -1),
-        ("timeouts", "llm_privacy_controller_seconds", True), ("timeouts", "dialogue_data_seconds", 91),
+        ("timeouts", "llm_privacy_controller_seconds", True), ("timeouts", "dialogue_data_seconds", 121),
+        ("timeouts", "dialogue_save_seconds", 120), ("timeouts", "dialogue_turn_seconds", 121),
+        ("timeouts", "dialogue_progress_seconds", 30), ("timeouts", "dialogue_wait_seconds", 29),
+        ("itinerary", "dialogue_repairs", 4), ("itinerary", "dialogue_repeats", 2),
+        ("itinerary", "dialogue_model_calls", 17), ("itinerary", "dialogue_mcp_calls", 13),
         ("timeouts", "dialogue_turn_seconds", 0), ("generation", "intent_max_tokens", "1"),
         ("generation", "controller_max_tokens", 0), ("generation", "semantic_max_tokens", 0),
         ("generation", "semantic_effort", "unknown"), ("generation", "reply_max_tokens", False),
@@ -88,3 +94,25 @@ def test_model_limits_reject_bad_values_and_round_trip(panel):
         exported = tomllib.loads(restarted.get("/admin/export", auth=CHIEF).raise_for_status().text)
         for section, values in patch.items():
             assert exported[section].items() >= values.items()
+
+
+def test_restart_preserves_short_preexisting_deadline_and_case(panel):
+    from services.api.viapol import turn_limits
+
+    with store.connect() as db:
+        case_id = store.channel_case(db, "telegram", "315", "en")["id"]
+        old = store.config(db)
+        old["timeouts"].update(dialogue_turn_seconds=3, dialogue_data_seconds=2)
+        old["timeouts"].pop("dialogue_save_seconds")
+        old["itinerary"].pop("dialogue_repairs")
+        old["itinerary"]["dialogue_model_calls"] = 2
+        db.execute("UPDATE settings SET value=%s", (Jsonb(old),))
+    with TestClient(app) as restarted:
+        saved = tomllib.loads(restarted.get("/admin/export", auth=CHIEF).raise_for_status().text)
+        assert saved["timeouts"]["dialogue_turn_seconds"] == 3
+        assert saved["itinerary"]["dialogue_model_calls"] == 2
+        assert saved["itinerary"]["dialogue_repairs"] == 3
+        budget = turn_limits.Budget(saved)
+        assert 0 < budget.work_seconds() < budget.remaining_seconds() <= 3
+        with store.connect() as db:
+            assert db.execute("SELECT FROM cases WHERE id=%s", (case_id,)).fetchone() is not None

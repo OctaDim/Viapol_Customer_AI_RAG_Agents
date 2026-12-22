@@ -3,6 +3,7 @@ import math
 import re
 import tomllib
 from datetime import date, time
+from itertools import pairwise
 from typing import Literal
 from urllib.parse import parse_qsl, urlsplit
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
@@ -49,6 +50,11 @@ class DialogueTimeouts(BaseModel):
     llm_privacy_controller_seconds: PositiveInt
     dialogue_turn_seconds: PositiveInt
     dialogue_data_seconds: PositiveInt
+    dialogue_save_seconds: PositiveInt
+    dialogue_progress_seconds: PositiveInt
+    dialogue_detail_seconds: PositiveInt
+    dialogue_wait_seconds: PositiveInt
+    dialogue_finish_seconds: PositiveInt
 
 
 def model_conflicts(cfg):
@@ -67,8 +73,18 @@ def model_conflicts(cfg):
                 else:
                     yield path, "Нужно положительное целое число"
             continue
-        if isinstance(values, DialogueTimeouts) and values.dialogue_data_seconds > values.dialogue_turn_seconds:
-            yield ("timeouts", "dialogue_data_seconds"), "Время на данные превышает общий срок обработки реплики"
+        if isinstance(values, DialogueTimeouts):
+            if values.dialogue_data_seconds > values.dialogue_turn_seconds:
+                yield ("timeouts", "dialogue_data_seconds"), "Время на данные превышает общий срок обработки реплики"
+            # Legacy short turns use a fractional reserve in Budget.
+            if values.dialogue_save_seconds > 5:
+                yield ("timeouts", "dialogue_save_seconds"), "Резерв не должен превышать 5 секунд"
+            stages = ("dialogue_progress_seconds", "dialogue_detail_seconds",
+                      "dialogue_wait_seconds", "dialogue_finish_seconds")
+            for left, right in pairwise(stages):
+                if getattr(values, left) >= getattr(values, right):
+                    for key in (left, right):
+                        yield ("timeouts", key), "Этапы ожидания должны идти в порядке возрастания времени"
 
 
 def secret_key(name):
@@ -211,10 +227,14 @@ def validate(incoming, old, *, replace):
                 conflict(current, "Недопустимый тип значения")
                 continue
             if path == ("itinerary",) and key.startswith("dialogue_"):
-                minimum = {"dialogue_mcp_calls": 3, "dialogue_repeats": 0}.get(key, 1)
+                minimum = {"dialogue_mcp_calls": 3, "dialogue_repeats": 0, "dialogue_repairs": 0}.get(key, 1)
                 if value < minimum:
                     conflict(current, f"Минимальное значение — {minimum}")
                     continue
+            if (path in {("itinerary",), ("timeouts",)}
+                    and (key.startswith(("dialogue_", "llm_")) or key == "viapol_website_seconds")
+                    and value > example):
+                conflict(current, f"Максимальное значение — {example}")
             if type(value) is float and not math.isfinite(value):
                 conflict(current, "Нужно конечное число")
             if isinstance(value, (int, float)) and not isinstance(value, bool) and value < 0:
@@ -303,5 +323,5 @@ def validate_hours(values, path, conflict):
             conflict(path, "Рабочий интервал имеет формат ЧЧ:ММ-ЧЧ:ММ, начало раньше конца")
             return
     ordered = sorted(parsed)
-    if any(end > next_start for (_, end), (next_start, _) in zip(ordered, ordered[1:])):
+    if any(end > next_start for (_, end), (next_start, _) in pairwise(ordered)):
         conflict(path, "Рабочие интервалы пересекаются")

@@ -28,7 +28,7 @@ def configured(settings, role):
 def deadline(settings, role, started):
     limits = settings["timeouts"]
     name = "privacy_controller" if role == "controller" else role
-    end = started + limits[f"llm_{name}_seconds"]
+    end = started + min(30, limits[f"llm_{name}_seconds"])
     budget = turn_limits.active.get()
     if budget:
         reserve = 0

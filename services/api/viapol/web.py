@@ -92,6 +92,8 @@ class ConversationMode(BaseModel):
 
 class Progress(BaseModel):
     phase: Literal["idle", "queued", "delayed", "working", "searching", "saved_schedule", "responding",
+                   "checking", "checking_program", "checking_catalog", "checking_privacy", "checking_answer",
+                   "still_checking",
                    "forwarding", "forwarded", "forward_delay", "forward_unknown"]
     operation: str | None
     request: int | None

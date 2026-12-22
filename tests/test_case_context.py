@@ -334,6 +334,7 @@ def test_retry_shares_the_deadline_and_never_resumes_an_expired_result(tools):
         db.execute("""UPDATE inbox SET event=event || '{"dialogue_deadline":1}'::jsonb""")
         expired = ingress.held(db, original)
         turn_limits.begin_attempt(db, expired, cfg)
+        assert turn_limits.Budget(cfg, expired).remaining_seconds() == 0
         case = db.execute("SELECT * FROM cases WHERE id=%s", (original["case_id"],)).fetchone()
         assert case_context.resume(db, case, expired) is None
         assert "context_stage" not in ingress.held(db, original)["event"]

@@ -139,9 +139,9 @@ def ask(turn, reason, *, evidence="", prefix="", actions=None):
 
     proposal = turn.get("clarification")
     source = turn.get("intent_source", "unknown")
-    retry = False
+    retry = None
     if proposal and (problem := check(proposal)):
-        retry = True
+        retry = proposal.model_dump(mode="json")
         _record("question", "", check_started, problem)
         # Never forward the rejected text or relax the controller. Generate a fresh question.
         proposal = None
@@ -155,6 +155,9 @@ def ask(turn, reason, *, evidence="", prefix="", actions=None):
         if safe is not None:
             content = json.dumps({"language": turn["lang"], "task": reason, "fragments": safe}, ensure_ascii=False)
             if retry:
+                budget = turn_limits.active.get()
+                if budget and not budget.repair("question", problem, proposal=retry):
+                    return unavailable_reply(turn)
                 _record("question", "", monotonic(), "repair", kind="action")
             for role in ("primary", "fallback"):
                 reply = turn_limits.invoke(_call_model, turn["cfg"], role, INSTRUCTION, content)

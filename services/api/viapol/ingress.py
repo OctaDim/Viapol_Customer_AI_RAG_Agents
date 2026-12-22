@@ -41,7 +41,10 @@ def fields(update):
 
 
 def accept(db, bot, update):
-    update = {key: value for key, value in update.items() if key != "diagnostics"}
+    update = {key: value for key, value in update.items() if key not in {
+        "diagnostics", "dialogue_limits", "dialogue_usage", "dialogue_deadline", "dialogue_data_deadline",
+        "context_stage", "context_command", "staff_handoff", "departure_proof", "deferred_search",
+    }}
     seq = str(update["update_id"])
     _, message, chat, _, _ = fields(update)
     stream = str(chat.get("id", seq))
@@ -513,19 +516,58 @@ def execute(item):
             return True
         settings = db.execute("SELECT value,revision FROM settings WHERE id").fetchone()
         cfg = settings["value"]
-        if source_mcp.enabled():
-            turn_limits.begin_attempt(db, saved, cfg)
+        turn_limits.begin_attempt(db, saved, cfg)
+        if not saved["turn_remaining"]:
+            return stop_turn(db, case, saved, "deadline")
         retry = case_context.resume(db, case, saved) if source_mcp.enabled() else None
+        if source_mcp.enabled():
+            budget = turn_limits.Budget(cfg, saved)
+            required = 1 if retry or item["work_text"] == "/staff" and not deferred else 2 + int(budget.booking)
+            if budget.remaining_calls < required:
+                return stop_turn(db, case, saved, "tool_limit")
+            if not retry and not budget.work_seconds():
+                return stop_turn(db, case, saved, "insufficient_time")
         if (assistant_free_form(case, item) or item["event"].get("callback_query")
                 or item["work_text"].startswith(("/staff", "pick:", "/fare ", "staff-question:"))
                 or item["bot"] == "web" and not item["work_text"].startswith("/")):
             catalog_progress.report(db, case, item, "searching")
     with (measure("dialogue_turn") as timing, diagnostics.processing(item, settings["revision"]),
-          turn_limits.scope(cfg, saved if source_mcp.enabled() else None)):
-        result = execute_dialogue(item, case, cfg, deferred, retry)
+          turn_limits.scope(cfg, saved) as budget,
+          catalog_progress.monitor(case, item, cfg["timeouts"], budget)):
+        try:
+            result = execute_dialogue(item, case, cfg, deferred, retry)
+        except turn_limits.Reached as limit:
+            # A timed-out write might already have committed its receipt.
+            with store.connect() as db:
+                current = db.execute("SELECT * FROM cases WHERE id=%s FOR UPDATE", (case_id,)).fetchone()
+                saved = held(db, item) if current else None
+                if not saved:
+                    return False
+                if source_mcp.enabled() and not authorized_turn(db, current, saved):
+                    diagnostics.publication(db, saved, "stopped")
+                    complete(db, saved)
+                    return True
+                if current["mode"] == "human":
+                    route_to_owner(db, current, deferred_search(db, current), saved)
+                    diagnostics.publication(db, saved, "forwarded")
+                    complete(db, saved)
+                    return True
+                reason = str(limit) if str(limit) in ("repeat_limit", "tool_limit", "model_limit") else (
+                    "insufficient_time" if budget.remaining_seconds() else "deadline")
+                return stop_turn(db, current, saved, reason)
         if result is not True:
             timing.result = "refused"
         return result
+
+
+def stop_turn(db, case, item, reason):
+    diagnostics.action(db, item, reason)
+    text = ("I couldn’t finish the checks. Your question is saved. A staff member can help."
+            if case["lang"] == "en" else "Не удалось завершить проверку. Ваш вопрос сохранён. Можно обратиться к сотруднику.")
+    message = routing.public(db, case, "system", text)
+    diagnostics.publication(db, item, "stopped", message)
+    complete(db, item)
+    return True
 
 
 def execute_dialogue(item, case, cfg, deferred, retry):
@@ -654,6 +696,7 @@ def execute_dialogue(item, case, cfg, deferred, retry):
                     increase_selection_version(db, current)
                 answer = routing.publish_turn(db, current, item["work_text"], cfg, turn,
                                               message_id=item["event"].get("public_input_id"))
+                turn_limits.require_current_write(db, item)
                 diagnostics.publish(db, item, turn, answer)
                 catalog_progress.replace_answer(db, item, answer)
                 after_publish = knowledge.persist(db,current,cfg,pending,fragment,delayed,answer,

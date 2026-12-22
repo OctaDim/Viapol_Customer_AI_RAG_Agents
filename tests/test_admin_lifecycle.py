@@ -608,6 +608,7 @@ def test_admin_import_browser_round_trip(panel, width):
             ("Лимит обращений к диалоговой модели", "dialogue_model_calls"),
             ("Одновременные чтения для одной реплики", "dialogue_parallel_reads"),
             ("Повторы предложения без новых данных", "dialogue_repeats"),
+            ("Исправления одного шага", "dialogue_repairs"),
         ):
             control = page.get_by_role("spinbutton", name=label)
             expect(control).to_be_visible()
@@ -616,6 +617,11 @@ def test_admin_import_browser_round_trip(panel, width):
         for label, key in (
             ("Общий срок обработки реплики", "dialogue_turn_seconds"),
             ("Срок получения данных в пределах реплики", "dialogue_data_seconds"),
+            ("Резерв на сохранение ответа", "dialogue_save_seconds"),
+            ("Обновление статуса", "dialogue_progress_seconds"),
+            ("Сообщение об этапе проверки", "dialogue_detail_seconds"),
+            ("Сообщение о продолжении проверки", "dialogue_wait_seconds"),
+            ("Приоритет завершения ответа", "dialogue_finish_seconds"),
             ("Основная модель", "llm_primary_seconds"),
             ("Резервная модель", "llm_fallback_seconds"),
             ("Проверка одного фрагмента контроллером", "llm_privacy_controller_seconds"),
@@ -672,6 +678,23 @@ def test_admin_import_browser_round_trip(panel, width):
         }))""")
         assert observed == expected
         assert "itinerary.minimum_connection_minutes" not in expected and "timeouts.exchange_rates_seconds" not in expected
+        for name, value in (("Лимит обращений к диалоговой модели", 12),
+                            ("Лимит вызовов MCP на реплику", 8), ("Одновременные чтения для одной реплики", 3),
+                            ("Исправления одного шага", 2), ("Повторы предложения без новых данных", 0)):
+            page.get_by_role("spinbutton", name=name).fill(str(value))
+        section = page.locator("details").filter(has=selection)
+        section.get_by_role("button", name="Сравнить изменения").click()
+        dialog = page.get_by_role("dialog", name="Сравнение настроек")
+        for key in ("dialogue_model_calls", "dialogue_repairs", "dialogue_repeats",
+                    "dialogue_mcp_calls", "dialogue_parallel_reads"):
+            expect(dialog.get_by_text(f"itinerary.{key}")).to_be_visible()
+        dialog.get_by_label("Подтвердите пароль").fill(CHIEF[1])
+        dialog.get_by_role("button", name="Применить").click()
+        expect(page.get_by_role("status").filter(has_text="Сохранена версия")).to_be_visible()
+        with store.connect() as db:
+            values = store.config(db)["itinerary"]
+            assert (values["dialogue_mcp_calls"], values["dialogue_parallel_reads"]) == (8, 3)
+            assert (values["dialogue_model_calls"], values["dialogue_repairs"], values["dialogue_repeats"]) == (12, 2, 0)
         page.get_by_role("button", name="Рабочий график").click()
         expect(page.get_by_label("Часовой пояс", exact=False)).to_have_value(current["work_calendar"]["timezone"])
         expect(page.get_by_label("Проверка сотрудников до открытия", exact=False)).to_have_value(
@@ -692,7 +715,10 @@ def test_admin_import_browser_round_trip(panel, width):
         preview.get_by_role("button", name="Применить").click()
         expect(page.get_by_role("status").filter(has_text="Сохранена версия")).to_be_visible()
         page.get_by_role("button", name="История версий").click()
-        expect(page.get_by_text("chief", exact=False)).to_be_visible()
+        versions = page.locator("summary").filter(has_text="chief")
+        expect(versions).to_have_count(2)
+        for index in range(2):
+            expect(versions.nth(index)).to_be_visible()
         assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
         page.get_by_role("button", name="Выйти").click()
         expect(page.get_by_role("heading", name="Вход в панель")).to_be_visible()

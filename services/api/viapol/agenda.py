@@ -54,9 +54,14 @@ class Agenda:
         self.tasks[key] = task
         return task
 
+    def stopped(self, task):
+        # A graph node may rebind an accepted plan to a concrete card or date.
+        return any(prior.tool == task.tool and prior.arguments.items() <= task.arguments.items()
+                   for prior in self.evidence.get("skipped", ()))
+
     def ready(self):
         return [task for key, task in self.tasks.items()
-                if key not in self.completed and key not in self.pending
+                if key not in self.completed and key not in self.pending and not self.stopped(task)
                 and set(task.depends_on) <= self.completed.keys()]
 
     def dispatch(self, execute):
@@ -91,6 +96,8 @@ class Agenda:
             self.next_step = "dispatch"
         elif self.pending:
             self.next_step = "receive"
+        elif any(self.stopped(task) for task in self.tasks.values()):
+            raise turn_limits.Reached("repeat_limit")
         else:
             self.next_step = "answer"
 
@@ -106,7 +113,10 @@ def plan(turn):
     flow.evidence["preferences"] = turn["profile"]
     flow.tasks = {task.id: task for task in turn.get("tasks", [])}
     if turn["intent"] not in ("staff", "staff_question", "choose", "fare_decision"):
-        flow.budget.proposals(flow.tasks.values())
+        accepted = flow.budget.proposals(flow.tasks.values())
+        if len(accepted) != len(flow.tasks):
+            flow.evidence["skipped"] = [task for task in flow.tasks.values() if task not in accepted]
+            flow.tasks = {task.id: task for task in accepted}
     intent = turn["intent"]
     # Mandatory confirmations and user actions cannot be replaced by proposals.
     if (turn.get("previous_program") and intent == "plan" and turn.get("same_search") is not False
@@ -129,7 +139,10 @@ def plan(turn):
         flow.next_step = "program"
     elif turn.get("context_read") and intent in ("compare", "company"):
         flow.next_step = "related"
-    return {"intent": intent, "agenda": flow}
+    result = {"intent": intent, "agenda": flow}
+    if flow.evidence.get("skipped"):
+        result["tasks"] = list(flow.tasks.values())
+    return result
 
 
 def ready_for_publication(turn):

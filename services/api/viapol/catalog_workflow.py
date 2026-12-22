@@ -179,6 +179,8 @@ def schedule_programs(t, key, value):
             and not any(task.tool == "read_facts" for task in flow.tasks.values())):
         related_tasks.bind(t, "read_facts", {}, [key])
     room = max(0, flow.remaining_calls - 1 - len(flow.ready()))
+    if flow.budget.finishing:
+        room = min(room, t["cfg"]["itinerary"]["recommended_options"])
     unique = {}
     for card in candidates:
         if url := programs.program_url(card["url"]):

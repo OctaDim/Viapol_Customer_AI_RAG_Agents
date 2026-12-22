@@ -51,6 +51,9 @@ function status(key) {
   renderStatus();
 }
 
+const searchPhases = new Set(['searching', 'saved_schedule', 'checking', 'checking_program',
+  'checking_catalog', 'checking_privacy', 'checking_answer', 'still_checking']);
+
 function renderStatus() {
   const modeText = mode ? t(mode + 'Mode') : '';
   if ($('mode').textContent !== modeText) {
@@ -85,7 +88,7 @@ function applyProgress(data) {
     store.patch('pending', data.operation);
     renderPending();
   }
-  if (responseDraft && ['searching', 'saved_schedule'].includes(phase)) applyResponseDraft(null);
+  if (responseDraft && searchPhases.has(phase)) applyResponseDraft(null);
   else renderStatus();
   renderOptions();
 }
@@ -126,7 +129,7 @@ function append(message) {
 }
 
 function applyResponseDraft(draft) {
-  if (!draft || ['searching', 'saved_schedule'].includes(progress?.phase)) {
+  if (!draft || searchPhases.has(progress?.phase)) {
     responseDraft?.remove();
     responseDraft = null;
     renderStatus();
@@ -162,7 +165,7 @@ function renderNotices() {
 }
 
 function renderOptions() {
-  const searching = ['searching', 'saved_schedule'].includes(progress?.phase);
+  const searching = searchPhases.has(progress?.phase);
   showOptions(searching ? [] : options, comparing, settings, lang, t, option => submit(`pick:${option.key}`, t('pick')));
 }
 
@@ -336,15 +339,23 @@ async function flushPending() {
       .sort(([, a], [, b]) => a.createdAt - b.createdAt);
     for (const [operation] of records) {
       sending = operation;
-      let accepted = (await api.json(`/v1/messages/${operation}?${caseQuery(id)}`)).accepted;
+      const receipt = () => api.json(`/v1/messages/${operation}?${caseQuery(id)}`);
+      let {accepted} = await receipt();
       expireLocalText();
       const live = store.read('pending', {})[operation];
       if (!live) continue;
       const sendable = live.text && Date.now() < deadline(live);
       if (!accepted && sendable) {
-        accepted = (await api.json('/v1/messages', {
-          text: live.text, lang: live.lang, operation, case: id, context: live.context,
-        })).accepted;
+        try {
+          accepted = (await api.json('/v1/messages', {
+            text: live.text, lang: live.lang, operation, case: id, context: live.context,
+          })).accepted;
+        } catch (error) {
+          // The server may have accepted the message before the connection failed.
+          if (error.status || !navigator.onLine || activeCase !== id) throw error;
+          accepted = (await receipt()).accepted;
+          if (!accepted) throw error;
+        }
       }
       if (accepted || !sendable) {
         store.patch('pending', operation);
