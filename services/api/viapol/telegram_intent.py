@@ -179,7 +179,10 @@ condition_edits. Each new constraint has the shape {"op":"add","description":"st
 "kind":"forbidden"} with kind required, forbidden or preferred, optionally priority (positive integer,
 1 highest). For explicit exclusions use forbidden with the positive name of the excluded
 activity. Never negate the description twice. Treat a dislike as a preference until the
-traveller rules the activity out, then replace that preference. Use the traveller's language. Keep independent preferences separate. For an explicit
+traveller rules the activity out, then replace that preference. Use the traveller's language. Keep independent preferences separate. When one clause qualifies the same
+interest in more detail, express both together in a single practical wish. For
+a refinement of a saved wish, replace the original instead of adding a second
+version. For an explicit
 replacement use op replace with target (the existing condition id), description and kind. To remove
 one condition use {"op":"remove","target":1}. Use only active ids from the current search.
 When correction.issue is supplied, redo the interpretation against the current request,

@@ -341,7 +341,11 @@ async def _request(name, command, output_model, timeout, progress):
         if name not in {tool.name for tool in await discover(client)}:
             raise ValueError("MCP tool is unavailable")
         await asyncio.to_thread(case_context.check_active)
-        response = await client.call_tool(name, command.model_dump(exclude_none=True), progress_callback=progress)
+        # Omit absent optional tool arguments only. Nested nulls are part of
+        # the prepared context (e.g. a required open-ended travel period).
+        arguments = {key: value for key, value in command.model_dump().items()
+                     if value is not None or type(command).model_fields[key].is_required()}
+        response = await client.call_tool(name, arguments, progress_callback=progress)
     try:
         return decode(response, output_model).structured_content
     except ValueError as error:

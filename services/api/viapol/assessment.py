@@ -304,7 +304,7 @@ def condition_label(item, lang):
     if item.get("question"):
         return ""
     text = item.get("public_description") or item["description"]
-    if not preferences.passes_public_text_filter(text):
+    if not preferences.passes_public_text_filter(text) or not preferences.has_label_script(text, lang):
         return ""
     if item["kind"] == "forbidden":
         return ("Исключить " if lang == "ru" else "Avoid ") + text

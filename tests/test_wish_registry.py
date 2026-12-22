@@ -423,3 +423,52 @@ def test_no_second_generic_question_when_the_first_did_not_resolve_the_need(monk
     second = dialogue.clarify_wish(turn | {"profile": first["profile"]})
     assert not second.get("asks_tourist") and second["reply"] != first["reply"]
     assert second["actions"][0]["action"] == "/staff"
+
+
+def test_refinement_keeps_the_old_identity_and_the_more_specific_reviewed_wording():
+    profile = apply({}, 4, {"op": "add", "kind": "preferred",
+                            "description": "архитектура"})["profile"]
+    detail = "архитектура, особенно деревянное зодчество"
+    profile = apply(profile, 6, {"op": "add", "kind": "preferred", "description": detail,
+                                 "public_description": detail},
+                    {"op": "add", "kind": "preferred", "description": "народная музыка"})["profile"]
+    preferences.reconcile(profile, [{"keep": 1, "aliases": [2], "wording_from": 2}], 6)
+    first, second, independent = preferences.conditions(profile)
+    assert first.active and first.id == 1 and first.description == first.public_description == detail
+    assert first.created_by == 4 and first.changed_by == 6 and first.history[-1].description == "архитектура"
+    assert second.alias_of == 1 and not second.active
+    assert independent.active and len(assessment.wishes({"profile": profile})) == 2
+
+
+@pytest.mark.parametrize("source", [3, 42])
+def test_refinement_cannot_substitute_an_unrelated_condition(source):
+    profile = apply({}, 5, *[{"op": "add", "kind": "preferred", "description": text}
+                            for text in ("здания", "архитектура", "ручной труд")])["profile"]
+    before = json.dumps(profile)
+    with pytest.raises(ValueError):
+        preferences.reconcile(profile, [{"keep": 1, "aliases": [2], "wording_from": source}], 5)
+    assert json.dumps(profile) == before
+
+
+@pytest.mark.parametrize(("lang", "prior", "translated"), [
+    ("en", "Пешая часть до часа", "Walk for up to one hour"),
+    ("ru", "Indoor workshop", "Мастерская в помещении"),
+])
+def test_retained_label_in_previous_language_requires_correction(monkeypatch, lang, prior, translated):
+    from services.api.viapol import wish_review
+
+    old = apply({}, 8, {"op": "add", "kind": "required", "description": prior})["profile"]
+    turn = {"lang": lang, "message_id": 9, "model_messages": [("...", None)], "profile": old}
+    current = {"profile": old.copy(), "intent": "plan", "lang": lang}
+    monkeypatch.setattr(assessment, "propose",
+                        lambda t, i, c, validate: validate('{"supported":true,"duplicates":[]}'))
+
+    def review(result):
+        return wish_review.review(turn, result, ["..."], lambda _, fields, **kw: fields)
+
+    assert review(current) == "wrong_language"
+    assert not assessment.condition_label(assessment.wishes(current)[0], lang)
+    fixed = apply(old, 9, {"op": "replace", "target": 1, "kind": "required",
+                           "description": prior, "public_description": translated})
+    assert review(fixed) == "ok"
+    assert assessment.condition_label(assessment.wishes(fixed)[0], lang) == translated

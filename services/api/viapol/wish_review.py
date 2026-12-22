@@ -4,7 +4,13 @@ from typing import Literal
 from viapol_mcp.models import MCPModel
 
 from . import assessment
-from .preferences import Group, conditions, passes_public_text_filter, reconcile
+from .preferences import (
+    Group,
+    conditions,
+    has_label_script,
+    passes_public_text_filter,
+    reconcile,
+)
 
 
 class Review(MCPModel):
@@ -41,7 +47,12 @@ description when omitted) is practical, safe, meaningful and in the requested
 language, with the original negation and force. Never infer needs from a diagnosis.
 Reject placeholders and private details. For forbidden items the API adds 'Avoid'.
 List duplicate groups by meaning across languages, keeping the oldest id for
-the same need. Include equivalents of a removed need. Never merge an observation
+the same need. Include equivalents of a removed need. A general interest and
+a refinement of it belong together if the same evidence resolves both. For
+a refinement with the same obligation, set wording_from to the ID in that
+group whose wording fully expresses both the interest and the detail. If no
+single label retains both, reject with altered_meaning so the next edit can
+combine them. Keep independent criteria separate. Never merge an observation
 with personal participation or two related but independent needs. Use clarify for
 unclear contradictions or a need that cannot be determined from safe material."""
 
@@ -102,5 +113,8 @@ def review(turn, result, prepared, approved_fragments):
         return "clarify"
     if not verdict.supported:
         return verdict.reason or "repair"
+    if any(row.active and not has_label_script(row.public_description or row.description, lang)
+           for row in conditions(profile)):
+        return "wrong_language"
     profile.pop("unresolved_condition", None)
     return "ok"

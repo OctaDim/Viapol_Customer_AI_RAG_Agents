@@ -67,6 +67,7 @@ Stored = TypeAdapter(list[Condition])
 class Group(MCPModel):
     keep: PositiveInt
     aliases: list[PositiveInt] = Field(min_length=1)
+    wording_from: PositiveInt | None = None
 
 
 def passes_public_text_filter(value):
@@ -74,6 +75,12 @@ def passes_public_text_filter(value):
         r"[<>@\n]|://|\b(?:condition_id|changed_by|created_by|public_description|special_conditions|"
         r"unresolved_condition|диагноз\w*|diagnos\w*|redacted preference|обезличенное пожелание)\b",
         value, re.IGNORECASE))
+
+
+def has_label_script(text, lang):
+    # A necessary presentation check only. A mixed label may include the
+    # official spelling of a place, so meaning and language still need review.
+    return bool(re.search("[а-яё]" if lang == "ru" else "[a-z]", text, re.IGNORECASE))
 
 
 def conditions(profile):
@@ -130,6 +137,11 @@ def reconcile(profile, groups, message):
         keep = available.pop(group.keep, None)
         if not keep:
             raise ValueError("Invalid canonical condition")
+        if group.wording_from is not None and group.wording_from != keep.id:
+            source = available.get(group.wording_from)
+            if (not source or source.id not in group.aliases or not source.active
+                    or not keep.active or source.kind != keep.kind):
+                raise ValueError("Invalid refinement source")
         for ident in group.aliases:
             other = available.pop(ident, None)
             if not other or ident <= keep.id:
@@ -137,6 +149,9 @@ def reconcile(profile, groups, message):
             if "forbidden" in {keep.kind, other.kind} and keep.kind != other.kind:
                 raise ValueError("Ambiguous polarity")
             record(keep, "merge", message)
+            if ident == group.wording_from:
+                keep.description = other.description
+                keep.public_description = other.public_description
             if other.kind == "required":
                 keep.kind = "required"
             if other.priority:

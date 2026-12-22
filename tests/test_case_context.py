@@ -338,3 +338,22 @@ def test_retry_shares_the_deadline_and_never_resumes_an_expired_result(tools):
         case = db.execute("SELECT * FROM cases WHERE id=%s", (original["case_id"],)).fetchone()
         assert case_context.resume(db, case, expired) is None
         assert "context_stage" not in ingress.held(db, original)["event"]
+
+
+def test_context_commit_keeps_open_period_and_nullable_preferences_over_http(tools):
+    from services.api.viapol import case_context
+
+    item = incoming()
+    profile = {"start": "2032-12-05", "end": None,
+               "date_options": [{"start": "2032-12-05", "end": None}],
+               "budget": {"amount": "95", "currency": "BYN", "basis": None}}
+    turn = {"intent": "plan", "profile": profile, "reply": "Проверю варианты с 5 декабря."}
+    with store.connect() as db:
+        case = db.execute("SELECT * FROM cases WHERE id=%s", (item["case_id"],)).fetchone()
+        args = case_context.stage(db, case, item, turn, True, None, None, False).model_dump()
+    assert tools("update_case_context", args).status == "applied"
+    assert tools("update_case_context", args).status == "already_applied"
+    with store.connect() as db:
+        saved = db.execute("SELECT state FROM cases WHERE id=%s", (item["case_id"],)).fetchone()["state"]
+        assert {key: saved[key] for key in profile} == profile
+        assert db.execute("SELECT count(*) AS n FROM messages WHERE author='ai'").fetchone()["n"] == 1
