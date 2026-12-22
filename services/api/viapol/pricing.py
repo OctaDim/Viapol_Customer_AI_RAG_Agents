@@ -103,9 +103,28 @@ def estimate(card, profile):
         return result
     total = fare.amount * multiplier
     result |= {"amount": str(total), "currency": fare.currency, "basis": basis}
-    if budget and budget.currency == fare.currency and budget.basis == basis:
+    solo = profile.get("people") == 1 and budget and budget.basis is None
+    if budget and budget.currency == fare.currency and (budget.basis == basis or solo):
         result["status"] = "above_budget" if total > budget.amount else "within_budget"
     return result
+
+
+def basis_matters(profile, cards):
+    budget = profile.get("budget")
+    if not budget or budget.get("basis") or not profile.get("people"):
+        return False
+    for size in profile.get("party_sizes") or [profile["people"]]:
+        if size <= 1:
+            continue
+        for card in cards:
+            fare = published_fare(card)
+            if not fare or fare.currency != budget["currency"]:
+                continue
+            cap = Decimal(budget["amount"])
+            total = fare.amount * size if fare.basis == "person" else fare.amount
+            if cap < total <= cap * size:
+                return True
+    return False
 
 
 def unconfirmed_budget(card):

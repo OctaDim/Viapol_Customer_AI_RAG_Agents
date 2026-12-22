@@ -62,6 +62,7 @@ class Interpretation(BaseModel):
     condition_edits: list[preferences.Edit] = Field(default_factory=list)
     clear: list[preferences.ClearField] = Field(default_factory=list)
     same_search: bool | None = None
+    declined_clarification: bool = False
     callback_contact: bool = False
     party_change: bool = False
     clarification: clarifications.Proposal | None = None
@@ -85,9 +86,15 @@ Return only a JSON object. Specify intent: plan, staff, compare, program, progra
 or clarify. Use staff when asked to contact staff or book, program for questions
 about a particular tour or a link (including <ссылка>), move to change an existing
 booking date.
-For a greeting or an undecided traveller, use clarify. Respond warmly in the visitor's
-language with a natural question of your own. If they cannot choose, help them discover
-what appeals to them by offering contrasting possibilities based on their context.
+For a greeting ask a warm, helpful question using clarify. For an undecided traveller
+use plan and request departures to explore real examples, even without dates, group,
+duration, destination or budget. Do the same for a question about typical costs.
+Set declined_clarification true when they decline or cannot answer a planning question.
+Never replace an existing constraint by a suggestion. Do not insist on a group size,
+a date or a budget basis to show examples. Ask a question only when its answer materially
+changes the outcome and no useful options can be shown. Avoid paraphrasing earlier questions.
+For one person a spending limit with no explicit basis stays null. Never infer a new
+basis from a change in group size.
 This is a Belarusian tour operator. Focus on outings in Belarus unless asked otherwise.
 Avoid a questionnaire or a repeated question. Do not infer a destination, dates,
 a new booking or a handoff from past turns. Do not claim that any tour is available.
@@ -252,6 +259,9 @@ def apply(reply, profile, today, routes, *, independent_profile=None, contact=No
     goals = set(data.requested_results)
     if len(goals) != len(data.requested_results):
         return None
+    if data.declined_clarification and intent in {"plan", "clarify"} and not data.tour_choice:
+        intent = "plan"
+        goals.add("departures")
     if goals and intent in {"plan", "program", "program_availability"}:
         if "program" in goals and "departures" not in goals:
             intent = "program_availability" if len(goals) > 1 else "program"
@@ -277,7 +287,11 @@ def apply(reply, profile, today, routes, *, independent_profile=None, contact=No
     if data.party_change:
         result["party_change"] = True
     if goals:
-        result["requested_results"] = data.requested_results
+        result["requested_results"] = list(dict.fromkeys([
+            *data.requested_results, *(["departures"] if "departures" in goals else [])
+        ]))
+    if data.declined_clarification:
+        result["declined_clarification"] = True
     if intent == "program" and (subject := data.program_name or data.route):
         result["program_name"] = subject
         if data.route is not None:

@@ -222,6 +222,9 @@ def test_greeting_then_undecided_traveller_gets_contextual_choices(client, tools
     seen = []
 
     def respond(role, data):
+        if isinstance(data, list):
+            assert proposals[0][1] in str(data) and data[-1] == proposals[1][1]
+            return {"supported": True}
         topic, question = proposals[len(seen)]
         seen.append(data)
         return {"intent": "clarify", "clarification": {"missing": [topic], "question": question}}

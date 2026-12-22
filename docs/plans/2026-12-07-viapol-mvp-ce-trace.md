@@ -35,6 +35,8 @@
 
 Этап 4. [Приватность и переключение моделей](../../harness/project/testing/evidence/work/2026-12-22-viapol-model-recovery.md) охватывают В3–В4, AE32–AE35, AE84, AE168 и AE176–AE177. Внешняя серия остаётся открытой.
 
+Этап 5. [Подбор при открытых условиях](../../harness/project/testing/evidence/work/2026-12-22-viapol-open-selection.md) связывает В5 с AE2–AE4, AE11, AE22, AE165 и AE178.
+
 [2026-12-22-mvp-dialogue-recovery.md](../../harness/project/decisions/2026-12-22-mvp-dialogue-recovery.md) · [Критерии AE172–AE182](2026-12-07-1117-feat-viapol-mvp-full-plan.md#приёмка-решений-в1в7) · [Этапы реализации](2026-12-07-1117-feat-viapol-mvp-full-plan.md#реализация-решений-в1в7) · [Матрица](2026-12-07-1117-feat-viapol-mvp-full-plan.md#acceptance-trace)
 
 | Решение | Наблюдение до изменения | Изменённый контракт | Проверить повторно | Новая проверка |

@@ -226,11 +226,13 @@ def prepare_fragment(text, lang, case_id, cfg, public_routes, *, replacements=No
     # the text after that boundary independently, preserving source offsets.
     boundaries = [0, *(end + 1 for _, end, mask in spans
                        if mask == "<секрет>" and text[end:end + 1] == ";"), len(text)]
-    objects = list(_catalog_spans(text, titles, aliases, cfg))
+    objects = None
     for start, end, kind in _segmented_entities(text, lang, cfg, sorted(set(boundaries))):
         if kind == "DATE_TIME" or _public_entity(text, start, end, kind, public_routes):
             continue
         if kind in {"PERSON", "ORGANIZATION", "LOCATION", "NRP"}:
+            if objects is None:
+                objects = list(_catalog_spans(text, titles, aliases, cfg))
             public = next((obj for obj in objects if obj[0] <= start and end <= obj[1]), None)
             if public:
                 if public[2]:

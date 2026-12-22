@@ -111,6 +111,7 @@ class Turn(TypedDict, total=False):
     telegram: bool
     model_messages: list[tuple[str, datetime]]
     clarification: clarifications.Proposal | None
+    declined_clarification: bool
     provisional_search: bool
     requested_results: list[str]
     same_search: bool | None
@@ -591,12 +592,14 @@ def clarify(t):
     if not p.get('people'): required.append('group size')
     if not p.get('start'): required.append('dates or flexible dates')
     if t.get("model_messages") or t.get("context_read"):
-        if p.get("budget") and not p["budget"]["basis"]:
+        if "departures" in t.get("requested_results", []) or t.get("declined_clarification"):
+            return {}
+        if p.get("budget") and not p["budget"]["basis"] and not p.get("people"):
             required.append("budget basis")
         if required or t.get("clarification"):
             return clarifications.ask(t, "Continue planning. Unresolved constraints: " + ", ".join(required))
         return {}
-    if p.get('budget') and not p["budget"]["basis"]:
+    if p.get('budget') and not p["budget"]["basis"] and p.get("people") != 1:
         return {"asks_tourist": True, "reply": tr(t, "Это бюджет на человека или на всех участников?",
                              "Is this your budget per person or for the whole group?"), "profile":p}
     if not required:
@@ -711,9 +714,27 @@ def meets_transfer(row, profile):
     return bool(re.fullmatch(r"(?:[01]\d|2[0-3]):[0-5]\d", value)) and value >= earliest
 
 
+def diverse_options(cards, limit):
+    """Keep the best match first and vary comparable alternatives."""
+    pool = list(cards)
+    chosen = []
+    while pool and len(chosen) < limit:
+        def priority(card):
+            distinct = sum(
+                bool(card.get(key)) and all(card[key] != picked.get(key) for picked in chosen)
+                for key in ("url", "date", "duration_days", "price", "route")
+            )
+            return (*assessment.rank(card)[:3], -distinct)
+
+        best = min(pool, key=priority) if chosen else pool[0]
+        chosen.append(best)
+        pool.remove(best)
+    return chosen
+
+
 def _matching(rows, profile, limit):
     today = datetime.now(MINSK).date().isoformat()
-    dates = profile.get("date_options") or [{"start": profile["start"], "end": profile.get("end")}]
+    dates = profile.get("date_options") or [{"start": profile.get("start") or today, "end": profile.get("end")}]
     chosen = []
     seen = set()
     for row in sorted(rows, key=lambda r: (r["date"], r["title"], r["key"])):
@@ -730,7 +751,7 @@ def _matching(rows, profile, limit):
             continue
         if not meets_transfer(row, profile):
             continue
-        if too_few(row["seats"], profile["people"]) or _identity(row) in seen:
+        if too_few(row["seats"], profile.get("people", 1)) or _identity(row) in seen:
             continue
         chosen.append(_option(row, profile))
         seen.add(_identity(row))
@@ -826,17 +847,19 @@ def build_graph(db, *, on_interpretation=None, on_reply=None):
     def search(t):
         p = dict(t["profile"])
         p.pop("fare_change", None)
+        p.pop("pending_clarification", None)
         state = t["agenda"].evidence
         planned = state.get("selecting")
         rows = state["rows"] if planned else current_departures(t)
-        limit = t["cfg"]["itinerary"]["recommended_options"]
+        limit = min(3, t["cfg"]["itinerary"]["recommended_options"])
         interests = [item.casefold() for item in p.get("interests", [])]
         requested = assessment.wishes(t) if planned else []
         filters = p
         if planned and (destination := state.get("route_question")):
             requested.insert(0, {"description": destination, "kind": "required", "destination": True})
             filters = {k: v for k, v in p.items() if k != "route"}
-        exhaustive = requested or interests or p.get("budget") or p.get("reference_price")
+        exploring = "departures" in t.get("requested_results", [])
+        exhaustive = exploring or requested or interests or p.get("budget") or p.get("reference_price")
         details = related_tasks.program_details(t["agenda"]) if planned else {}
         incomplete = False
         constraints = ("duration_days", "departure_city", "earliest_departure")
@@ -882,7 +905,7 @@ def build_graph(db, *, on_interpretation=None, on_reply=None):
             cards, limited = assessment.shortlist(t, cards, details, requested)
             if cards is None:
                 return unavailable_reply(t)
-        cards = cards[:limit]
+        cards = diverse_options(cards, limit) if exploring else cards[:limit]
         questions.record_list(p, cards)
         if cards:
             reply = tr(t, "Вот подходящие выезды. Какой хотите обсудить?",
@@ -894,7 +917,7 @@ def build_graph(db, *, on_interpretation=None, on_reply=None):
                 label = p["accommodation"]
                 reply += tr(t, f" Размещение «{label}» нужно уточнить по выбранной программе.",
                             f" Accommodation preference “{label}” needs to be checked for the selected program.")
-        elif rows and source_mcp.enabled() and p.get("end") == p["start"]:
+        elif rows and source_mcp.enabled() and p.get("start") and p.get("end") == p["start"]:
             day = p["start"]
             reply = tr(t, f"На {day} подходящих выездов пока нет. Попробуем другие даты?",
                        f"There are no matching departures for {day}. Shall we try other dates?")
@@ -906,9 +929,9 @@ def build_graph(db, *, on_interpretation=None, on_reply=None):
                        "I could not verify the timetable. A member of staff can check the dates.")
         # Even an insufficient cached departure matters when a tourist asked for
         # that specific day: it is a separate open question, not a recommendation.
-        cached_short = next((r for r in rows if r["date"] == p["start"] and r.get("cached")
+        cached_short = next((r for r in rows if r["date"] == p.get("start") and r.get("cached")
                              and p.get("route", "").casefold() in (r["route"] + " " + r["title"]).casefold()
-                             and too_few(r["seats"], p["people"])), None)
+                             and p.get("people") and too_few(r["seats"], p["people"])), None)
         if cached_short:
             p["unconfirmed_departure"] = cached_short
             reply += tr(t, " По сохранённым данным на ", " The last check on ") + cached_short["checked"]
@@ -951,6 +974,21 @@ def build_graph(db, *, on_interpretation=None, on_reply=None):
             reply = reply + " " + warning if cards or requested else warning
         asks = bool(rows) and not (requested and cards) and not (incomplete and not (cards or requested))
         result = {"profile": p, "cards": cards, "reply": reply, "asks_tourist": asks}
+        if cards and exploring and planned and not requested and not t["agenda"].budget.finishing:
+            if guidance := assessment.guide(t, cards, details):
+                reasons, result["reply_source"] = guidance
+                result["reply"] = reasons + "\n\n" + reply
+            if t["agenda"].budget.privacy_blocked:
+                return unavailable_reply(t)
+        if cards and pricing.basis_matters(p, cards) and not t.get("declined_clarification"):
+            question = clarifications.ask(t | {"profile": p, "clarification": None},
+                                          "Clarify budget_basis for this group size")
+            if question.get("asks_tourist"):
+                if guidance_text := result["reply"].removesuffix(reply).strip():
+                    question["reply"] = guidance_text + "\n\n" + question["reply"]
+                result.update(question)
+            elif t["agenda"].budget.privacy_blocked:
+                return unavailable_reply(t)
         if not rows:
             result["primary_answer"] = False
         if planned:
@@ -978,6 +1016,11 @@ def build_graph(db, *, on_interpretation=None, on_reply=None):
             previous = next((r for r in options if r["key"] == key), None)
         if previous is None:
             return {"reply": tr(t, "Откройте актуальную подборку.", "Please open your latest shortlist.")}
+        if not p.get("people"):
+            question = clarifications.ask(t, "Ask for the group size to check this selected departure")
+            if question.get("asks_tourist"):
+                question["profile"]["pending_clarification"]["departure_key"] = key
+            return question
         choice = p.get("tour_choice", {})
         here = choice.get("here")
         # In a separate discussion the only name can be a destination, not

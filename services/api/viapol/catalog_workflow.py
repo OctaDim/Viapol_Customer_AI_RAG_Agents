@@ -162,7 +162,7 @@ def selection(t):
 
 
 def schedule_programs(t, key, value):
-    from .dialogue import _matching
+    from .dialogue import _matching, diverse_options
 
     flow = t["agenda"]
     rows = [r.model_dump() for r in value.rows]
@@ -192,6 +192,9 @@ def schedule_programs(t, key, value):
         if url := programs.program_url(card["url"]):
             unique.setdefault(url, card)
     limit = t["cfg"]["itinerary"]["recommended_options"]
+    if "departures" in t.get("requested_results", []):
+        related_tasks.request_details(t, diverse_options(list(unique.values()), room), [key])
+        return
     if not flow.evidence.get("route_question") and not any(programs.needs_details(card, profile) for card in candidates) and not (
         "program" in t.get("requested_results", []) or profile.get("budget") or profile.get("interests")
         or profile.get("special_conditions") or profile.get("accommodation") or profile.get("conditions") or profile.get("reference_price")
